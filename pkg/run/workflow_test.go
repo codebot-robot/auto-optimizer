@@ -1046,8 +1046,10 @@ func TestRunWorkflow_Selecting_RefusalsAndDirtyTree(t *testing.T) {
 	const baseSHA = "1234567890abcdef1234567890abcdef12345678"
 	tests := []struct {
 		name        string
+		gitAuthor   string
 		statusOut   string
 		diffOut     string
+		logOut      string
 		wantPhase   state.RunPhase
 		wantKind    string
 		wantMessage string
@@ -1073,6 +1075,15 @@ func TestRunWorkflow_Selecting_RefusalsAndDirtyTree(t *testing.T) {
 			wantKind:    "failed",
 			wantMessage: session.ErrUncommittedChanges.Error(),
 		},
+		{
+			name:        "commit author mismatch",
+			gitAuthor:   "Bot <bot@example.com>",
+			diffOut:     "main.go\x00",
+			logOut:      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tagent@gke-labs.com\tagent@gke-labs.com\n",
+			wantPhase:   state.PhaseFailed,
+			wantKind:    "failed",
+			wantMessage: session.ErrAuthorMismatch.Error(),
+		},
 	}
 
 	for _, tc := range tests {
@@ -1092,8 +1103,9 @@ func TestRunWorkflow_Selecting_RefusalsAndDirtyTree(t *testing.T) {
 
 			procSrv := &scriptedExportServer{
 				commands: map[string]string{
-					"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": tc.statusOut,
-					"git -C /workspace/repo diff --name-only -z " + baseSHA + " HEAD":       tc.diffOut,
+					"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":      tc.statusOut,
+					"git -C /workspace/repo diff --name-only -z " + baseSHA + " HEAD":            tc.diffOut,
+					"git -C /workspace/repo log --format=%H%x09%ae%x09%ce " + baseSHA + "..HEAD": tc.logOut,
 				},
 			}
 			harness, agentsCS, _ := setupTestHarnessWithLLM(t, procSrv, nil)
@@ -1107,9 +1119,10 @@ func TestRunWorkflow_Selecting_RefusalsAndDirtyTree(t *testing.T) {
 
 			now := time.Date(2026, 11, 24, 12, 10, 0, 0, time.UTC)
 			orch := newTestOrchestrator(t, OrchestratorOptions{
-				Store:   store,
-				Harness: harness,
-				Clock:   func() time.Time { return now },
+				Store:     store,
+				Harness:   harness,
+				Clock:     func() time.Time { return now },
+				GitAuthor: tc.gitAuthor,
 			})
 			run := &state.Run{
 				ID:          runID,
@@ -1146,8 +1159,8 @@ func TestRunWorkflow_Selecting_RefusalsAndDirtyTree(t *testing.T) {
 					t.Errorf("wf.end = %+v, want kind=%q msg=%q", wf.end, tc.wantKind, tc.wantMessage)
 				}
 			} else {
-				if wf.run.ErrorKind != tc.wantKind || wf.run.Error != tc.wantMessage {
-					t.Errorf("ErrorKind/Error = %q/%q, want %q/%q", wf.run.ErrorKind, wf.run.Error, tc.wantKind, tc.wantMessage)
+				if wf.run.ErrorKind != tc.wantKind || !strings.Contains(wf.run.Error, tc.wantMessage) {
+					t.Errorf("ErrorKind/Error = %q/%q, want kind %q containing %q", wf.run.ErrorKind, wf.run.Error, tc.wantKind, tc.wantMessage)
 				}
 			}
 			if _, err := agentsCS.AgentsV1beta1().Sandboxes(harness.Namespace()).Get(ctx, sbName, metav1.GetOptions{}); err != nil {
