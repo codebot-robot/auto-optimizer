@@ -32,9 +32,10 @@ var validBaseSHA = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
 
 // ExportOptions holds options for exporting commits from the sandbox.
 type ExportOptions struct {
-	RepoDir string // default /workspace/repo
-	Base    string // base commit SHA
-	DestDir string // local directory for the packfile
+	RepoDir        string // default /workspace/repo
+	Base           string // base commit SHA
+	DestDir        string // local directory for the packfile
+	ExpectedAuthor string // optional expected git author ("Name <email>")
 }
 
 // ExportResult holds the result of exporting commits from the sandbox.
@@ -54,8 +55,9 @@ var (
 	ErrUncommittedChanges = errors.New("uncommitted changes in repository")
 )
 
-// ExportCommits verifies that there are no uncommitted changes and valid changes against
-// base commit (and none under .goals/), and streams a git packfile containing all objects
+// ExportCommits verifies that there are no uncommitted changes, checks that
+// changes against Base exist and do not touch .goals/, verifies commit authors
+// when ExpectedAuthor is set, and streams a git packfile containing all objects
 // between Base and HEAD to a local file in DestDir.
 func (s *Sandbox) ExportCommits(ctx context.Context, opts ExportOptions) (*ExportResult, error) {
 	log := scoped.Log(ctx)
@@ -97,13 +99,20 @@ func (s *Sandbox) ExportCommits(ctx context.Context, opts ExportOptions) (*Expor
 		}
 	}
 
-	// 3. Read Tip with git rev-parse HEAD.
+	// 3. Verify commit author and committer emails when ExpectedAuthor is set.
+	if opts.ExpectedAuthor != "" {
+		if err := git.VerifyCommitAuthors(ctx, opts.Base, opts.ExpectedAuthor); err != nil {
+			return nil, err
+		}
+	}
+
+	// 4. Read Tip with git rev-parse HEAD.
 	tip, err := git.RevParse(ctx, "HEAD")
 	if err != nil {
 		return nil, fmt.Errorf("git rev-parse HEAD: %w", err)
 	}
 
-	// 4. Produce the packfile streaming stdout to a temporary file in DestDir.
+	// 5. Produce the packfile streaming stdout to a temporary file in DestDir.
 	if err := os.MkdirAll(opts.DestDir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create destination directory: %w", err)
 	}

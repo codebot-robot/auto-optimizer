@@ -187,6 +187,31 @@ func TestExportCommits(t *testing.T) {
 			wantErr: ErrGoalsChanged,
 		},
 		{
+			name: "expected author matches",
+			opts: ExportOptions{Base: base, ExpectedAuthor: "Bot <bot@example.com>"},
+			commands: map[string]cmdResult{
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":   {},
+				"git -C /workspace/repo diff --name-only -z " + base + " HEAD":            {stdout: "pkg/session/export.go\x00"},
+				"git -C /workspace/repo log --format=%H%x09%ae%x09%ce " + base + "..HEAD": {stdout: tip + "\tbot@example.com\tbot@example.com\n"},
+				"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                 {stdout: tip + "\n"},
+				"git -C /workspace/repo rev-list --objects " + base + "..HEAD":            {stdout: "obj1\n"},
+				"git -C /workspace/repo pack-objects --stdout --no-thin -q":               {},
+			},
+			startStdout: []byte("PACK-STREAM"),
+			wantTip:     tip,
+			wantPack:    []byte("PACK-STREAM"),
+		},
+		{
+			name: "mismatched commit author returns ErrAuthorMismatch",
+			opts: ExportOptions{Base: base, ExpectedAuthor: "Bot <bot@example.com>"},
+			commands: map[string]cmdResult{
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":   {},
+				"git -C /workspace/repo diff --name-only -z " + base + " HEAD":            {stdout: "main.go\x00"},
+				"git -C /workspace/repo log --format=%H%x09%ae%x09%ce " + base + "..HEAD": {stdout: tip + "\tagent@gke-labs.com\tagent@gke-labs.com\n"},
+			},
+			wantErr: ErrAuthorMismatch,
+		},
+		{
 			name:   "invalid base SHA rejected up front",
 			opts:   ExportOptions{Base: "invalid;injection"},
 			errSub: "invalid base commit SHA",

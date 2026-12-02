@@ -18,10 +18,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/mail"
 	"strings"
 
 	"github.com/gke-labs/auto-optimizer/pkg/tools"
 )
+
+// ErrAuthorMismatch reports that a commit author or committer email does not match the expected git author.
+var ErrAuthorMismatch = errors.New("commit author or committer email does not match expected git author")
 
 // StatusKind identifies the category of entry in git status porcelain v2.
 type StatusKind string
@@ -131,6 +135,47 @@ func (g *Git) RevParse(ctx context.Context, rev string) (string, error) {
 		return "", fmt.Errorf("git rev-parse %s returned empty sha", rev)
 	}
 	return sha, nil
+}
+
+// VerifyCommitAuthors verifies that every commit in base..HEAD has an author
+// email and committer email matching expectedAuthor. It compares email
+// addresses case-insensitively.
+func (g *Git) VerifyCommitAuthors(ctx context.Context, base, expectedAuthor string) error {
+	addr, err := mail.ParseAddress(expectedAuthor)
+	if err != nil {
+		return fmt.Errorf("invalid expected author %q: %w", expectedAuthor, err)
+	}
+	if strings.TrimSpace(base) == "" || strings.HasPrefix(base, "-") {
+		return fmt.Errorf("invalid base revision %q", base)
+	}
+
+	res, err := g.Run(ctx, "log", "--format=%H%x09%ae%x09%ce", base+"..HEAD")
+	if err != nil {
+		return err
+	}
+
+	for line := range strings.SplitSeq(res.Stdout, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) != 3 {
+			return fmt.Errorf("malformed git log output: %q", line)
+		}
+		sha, authorEmail, committerEmail := fields[0], fields[1], fields[2]
+		authorOK := strings.EqualFold(authorEmail, addr.Address)
+		committerOK := strings.EqualFold(committerEmail, addr.Address)
+		switch {
+		case !authorOK && !committerOK:
+			return fmt.Errorf("%w: commit %s has author email %q and committer email %q, expected %q", ErrAuthorMismatch, sha, authorEmail, committerEmail, addr.Address)
+		case !authorOK:
+			return fmt.Errorf("%w: commit %s has author email %q, expected %q", ErrAuthorMismatch, sha, authorEmail, addr.Address)
+		case !committerOK:
+			return fmt.Errorf("%w: commit %s has committer email %q, expected %q", ErrAuthorMismatch, sha, committerEmail, addr.Address)
+		}
+	}
+	return nil
 }
 
 // ParseStatus parses git status --porcelain=v2 -z output into StatusEntry slices.

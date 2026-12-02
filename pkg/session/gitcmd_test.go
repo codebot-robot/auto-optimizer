@@ -250,3 +250,84 @@ func TestGit_NilSandbox(t *testing.T) {
 		t.Errorf("Run with nil sandbox err = %v, want 'sandbox is required'", err)
 	}
 }
+
+func TestGit_VerifyCommitAuthors(t *testing.T) {
+	const (
+		base   = "1111111111111111111111111111111111111111"
+		sha1   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		sha2   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		author = "Bot <bot@example.com>"
+		logCmd = "git -C /workspace/repo log --format=%H%x09%ae%x09%ce " + base + "..HEAD"
+	)
+
+	tests := []struct {
+		name     string
+		expected string
+		res      cmdResult
+		wantErr  error
+		errSub   string
+	}{
+		{
+			name:     "matching author and committer",
+			expected: author,
+			res:      cmdResult{stdout: sha1 + "\tbot@example.com\tbot@example.com\n"},
+		},
+		{
+			name:     "case-insensitive email match",
+			expected: "Bot <BOT@Example.COM>",
+			res:      cmdResult{stdout: sha1 + "\tbot@example.com\tBot@EXAMPLE.com\n"},
+		},
+		{
+			name:     "mismatched author email",
+			expected: author,
+			res:      cmdResult{stdout: sha1 + "\tagent@gke-labs.com\tbot@example.com\n"},
+			wantErr:  ErrAuthorMismatch,
+			errSub:   "author email",
+		},
+		{
+			name:     "mismatched committer email",
+			expected: author,
+			res:      cmdResult{stdout: sha1 + "\tbot@example.com\tagent@gke-labs.com\n"},
+			wantErr:  ErrAuthorMismatch,
+			errSub:   "committer email",
+		},
+		{
+			name:     "multiple commits where one mismatches",
+			expected: author,
+			res: cmdResult{stdout: sha1 + "\tbot@example.com\tbot@example.com\n" +
+				sha2 + "\tagent@gke-labs.com\tagent@gke-labs.com\n"},
+			wantErr: ErrAuthorMismatch,
+			errSub:  sha2,
+		},
+		{
+			name:     "invalid expected author",
+			expected: "bad-author<",
+			errSub:   "invalid expected author",
+		},
+		{
+			name:     "git log error",
+			expected: author,
+			res:      cmdResult{exitCode: 128, stderr: "fatal: bad revision"},
+			errSub:   "fatal: bad revision",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &scriptedProcessServer{commands: map[string]cmdResult{logCmd: tc.res}}
+			sb, cleanup := setupScriptedSandbox(t, srv)
+			defer cleanup()
+
+			err := sb.Git("/workspace/repo").VerifyCommitAuthors(t.Context(), base, tc.expected)
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("VerifyCommitAuthors() err = %v, want %v", err, tc.wantErr)
+			}
+			if tc.errSub != "" && (err == nil || !strings.Contains(err.Error(), tc.errSub)) {
+				t.Fatalf("VerifyCommitAuthors() err = %v, want substring %q", err, tc.errSub)
+			}
+			if tc.wantErr == nil && tc.errSub == "" && err != nil {
+				t.Fatalf("VerifyCommitAuthors() unexpected err = %v", err)
+			}
+		})
+	}
+}

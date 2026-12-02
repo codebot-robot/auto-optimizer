@@ -509,9 +509,10 @@ func (w *runWorkflow) runSelecting(ctx context.Context) (workflowResult, error) 
 	}()
 
 	exportRes, err := sb.ExportCommits(ctx, session.ExportOptions{
-		RepoDir: "/workspace/repo",
-		Base:    w.run.BaseCommit,
-		DestDir: destDir,
+		RepoDir:        "/workspace/repo",
+		Base:           w.run.BaseCommit,
+		DestDir:        destDir,
+		ExpectedAuthor: w.orch.gitAuthor,
 	})
 	if err != nil {
 		now := w.orch.clock().UTC()
@@ -520,7 +521,7 @@ func (w *runWorkflow) runSelecting(ctx context.Context) (workflowResult, error) 
 			return w.noImprovement(now, "no_changes", "no changes against base commit", nil), nil
 		case errors.Is(err, session.ErrGoalsChanged):
 			return w.noImprovement(now, "refused", "changes under .goals/", nil), nil
-		case errors.Is(err, session.ErrUncommittedChanges):
+		case errors.Is(err, session.ErrUncommittedChanges), errors.Is(err, session.ErrAuthorMismatch):
 			return w.failRun(now, err.Error()), nil
 		default:
 			return w.failRun(now, fmt.Sprintf("export commits: %v", err)), nil
