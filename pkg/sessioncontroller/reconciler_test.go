@@ -2190,14 +2190,22 @@ func TestReconcile_ListSessions(t *testing.T) {
 func TestReconcile_Wait(t *testing.T) {
 	t.Run("wakes on message without spending extra model turns and sets Waiting status", func(t *testing.T) {
 		const runID = "run-wait-msg"
-		root := pendingSession("waitroot", herorunv1alpha1.SessionSpec{RunID: runID, InitialPrompt: "Wait for peer."})
+		root := pendingSession("waitroot", herorunv1alpha1.SessionSpec{
+			RunID:         runID,
+			Repository:    "https://github.com/gke-labs/test-repo",
+			InitialPrompt: "Wait for peer.",
+		})
 		root.UID = "waitroot-uid"
 		peer := pendingSession("waitpeer", herorunv1alpha1.SessionSpec{RunID: runID})
 
 		var waitToolResult string
 		var sawDeliveredMsg bool
 		fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
-			toolCallReply("call-w-1", "wait", map[string]any{"timeout": "5s"}),
+			toolCallReply("call-w-1", "wait", map[string]any{
+				"timeout":       "5s",
+				"cron":          "0 */6 * * *",
+				"pull_requests": []int{42},
+			}),
 			func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
 				for _, m := range req.Messages {
 					if m.Role == "tool" && m.ToolCallID == "call-w-1" && m.Content != nil {
@@ -2220,13 +2228,17 @@ func TestReconcile_Wait(t *testing.T) {
 			done <- err
 		}()
 
-		// Wait until root enters Waiting phase with WaitingUntil populated.
+		// Wait until root enters Waiting phase with WaitFor and WaitingUntil populated.
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
 			cur := env.getSession(t, root.Name)
 			if cur.Status.Phase == herorunv1alpha1.SessionPhaseWaiting {
-				if cur.Status.WaitingUntil == nil {
-					t.Errorf("expected WaitingUntil to be set while Waiting")
+				wf := cur.Status.WaitFor
+				if wf == nil || wf.WakeAt == nil || cur.Status.WaitingUntil == nil || !cur.Status.WaitingUntil.Equal(wf.WakeAt) {
+					t.Errorf("WaitFor=%+v WaitingUntil=%v, want matching WakeAt", wf, cur.Status.WaitingUntil)
+				} else if wf.Cron != "0 */6 * * *" || !wf.Messages || !wf.ChildSessions ||
+					!slices.Equal(wf.PullRequests, []herorunv1alpha1.PullRequestWait{{Repository: root.Spec.Repository, Number: 42}}) {
+					t.Errorf("unexpected WaitFor: %+v", wf)
 				}
 				break
 			}
@@ -2254,8 +2266,8 @@ func TestReconcile_Wait(t *testing.T) {
 			t.Errorf("second model call did not receive delivered SessionMessage")
 		}
 		final := env.getSession(t, root.Name)
-		if final.Status.Phase != herorunv1alpha1.SessionPhaseSucceeded || final.Status.WaitingUntil != nil {
-			t.Errorf("final status = %+v, want Succeeded with nil WaitingUntil", final.Status)
+		if final.Status.Phase != herorunv1alpha1.SessionPhaseSucceeded || final.Status.WaitingUntil != nil || final.Status.WaitFor != nil {
+			t.Errorf("final status = %+v, want Succeeded with nil WaitingUntil and WaitFor", final.Status)
 		}
 	})
 
@@ -2279,11 +2291,11 @@ func TestReconcile_Wait(t *testing.T) {
 		parentRes := make(chan res, 1)
 		childARes := make(chan res, 1)
 		go func() {
-			out, err := env.reconciler.waitForEvent(t.Context(), root, seen, 5*time.Second)
+			out, err := env.reconciler.waitForEvent(t.Context(), root, seen, ao.WaitRequest{Timeout: 5 * time.Second})
 			parentRes <- res{out, err}
 		}()
 		go func() {
-			out, err := env.reconciler.waitForEvent(t.Context(), childA, make(map[string]bool), 60*time.Millisecond)
+			out, err := env.reconciler.waitForEvent(t.Context(), childA, make(map[string]bool), ao.WaitRequest{Timeout: 60 * time.Millisecond})
 			childARes <- res{out, err}
 		}()
 
@@ -2319,7 +2331,7 @@ func TestReconcile_Wait(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Reconcile grandchild: %v", err)
 		}
-		out, err := env.reconciler.waitForEvent(t.Context(), root, seen, 30*time.Millisecond)
+		out, err := env.reconciler.waitForEvent(t.Context(), root, seen, ao.WaitRequest{Timeout: 30 * time.Millisecond})
 		if err != nil || !strings.Contains(out, "Timed out") {
 			t.Fatalf("second wait = (%q, %v), want timeout (no repeat of childB, no grandchild wake)", out, err)
 		}
@@ -2328,7 +2340,7 @@ func TestReconcile_Wait(t *testing.T) {
 		dl := metav1.NewTime(env.now.Add(30 * time.Millisecond))
 		root.Spec.Deadline = &dl
 		start := time.Now()
-		out, err = env.reconciler.waitForEvent(t.Context(), root, seen, 10*time.Second)
+		out, err = env.reconciler.waitForEvent(t.Context(), root, seen, ao.WaitRequest{Timeout: 10 * time.Second})
 		if err != nil || out != "Wait ended: run deadline passed." {
 			t.Fatalf("deadline-capped wait = (%q, %v), want Wait ended: run deadline passed.", out, err)
 		}
@@ -2339,9 +2351,48 @@ func TestReconcile_Wait(t *testing.T) {
 		// Already-passed deadline returns immediately.
 		past := metav1.NewTime(env.now.Add(-time.Second))
 		root.Spec.Deadline = &past
-		out, err = env.reconciler.waitForEvent(t.Context(), root, seen, 10*time.Second)
+		out, err = env.reconciler.waitForEvent(t.Context(), root, seen, ao.WaitRequest{Timeout: 10 * time.Second})
 		if err != nil || out != "Wait ended: run deadline passed." {
 			t.Fatalf("past-deadline wait = (%q, %v), want Wait ended: run deadline passed.", out, err)
+		}
+	})
+
+	t.Run("buildWaitFor computes earliest WakeAt across timeout, until, cron, pull_requests, and deadline", func(t *testing.T) {
+		now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+		dl := metav1.NewTime(now.Add(3 * time.Hour))
+		obj := pendingSession("wbuild", herorunv1alpha1.SessionSpec{
+			RunID:      "run-build",
+			Repository: "https://github.com/gke-labs/test-repo",
+		})
+
+		// Empty request defaults to DefaultWaitTimeout.
+		wf, capped, err := buildWaitFor(now, obj, ao.WaitRequest{})
+		if err != nil || capped || wf.WakeAt == nil || !wf.WakeAt.Time.Equal(now.Add(ao.DefaultWaitTimeout)) {
+			t.Fatalf("empty req: wf=%+v capped=%v err=%v", wf, capped, err)
+		}
+
+		// PR-only wait leaves WakeAt nil when no deadline is set.
+		wf, capped, err = buildWaitFor(now, obj, ao.WaitRequest{PullRequests: []int{7}})
+		if err != nil || capped || wf.WakeAt != nil || len(wf.PullRequests) != 1 || wf.PullRequests[0].Number != 7 {
+			t.Fatalf("pr-only req: wf=%+v capped=%v err=%v", wf, capped, err)
+		}
+
+		// Earliest of timeout (4h), until (1h), cron (12:00 = 2h), and deadline (3h) is until (1h).
+		obj.Spec.Deadline = &dl
+		until := now.Add(time.Hour)
+		wf, capped, err = buildWaitFor(now, obj, ao.WaitRequest{
+			Timeout: 4 * time.Hour,
+			Until:   until,
+			Cron:    "0 */6 * * *",
+		})
+		if err != nil || capped || wf.WakeAt == nil || !wf.WakeAt.Time.Equal(until) || wf.Cron != "0 */6 * * *" {
+			t.Fatalf("combined req: wf=%+v capped=%v err=%v", wf, capped, err)
+		}
+
+		// Deadline earlier than cron caps WakeAt and sets cappedByDeadline.
+		wf, capped, err = buildWaitFor(now, obj, ao.WaitRequest{Cron: "0 18 * * *"})
+		if err != nil || !capped || wf.WakeAt == nil || !wf.WakeAt.Time.Equal(dl.Time) {
+			t.Fatalf("deadline-capped cron: wf=%+v capped=%v err=%v", wf, capped, err)
 		}
 	})
 
@@ -2499,8 +2550,8 @@ func TestReconcile_CascadingCancellation(t *testing.T) {
 			if got.Status.Phase != herorunv1alpha1.SessionPhaseCanceled || got.Status.Outcome != herorunv1alpha1.SessionOutcomeCanceled {
 				t.Errorf("%s status = (%q, %q), want (Canceled, Canceled)", name, got.Status.Phase, got.Status.Outcome)
 			}
-			if got.Status.FinishedAt == nil || got.Status.WaitingUntil != nil {
-				t.Errorf("%s FinishedAt=%v WaitingUntil=%v, want non-nil FinishedAt and nil WaitingUntil", name, got.Status.FinishedAt, got.Status.WaitingUntil)
+			if got.Status.FinishedAt == nil || got.Status.WaitingUntil != nil || got.Status.WaitFor != nil {
+				t.Errorf("%s FinishedAt=%v WaitingUntil=%v WaitFor=%v, want non-nil FinishedAt and nil wait fields", name, got.Status.FinishedAt, got.Status.WaitingUntil, got.Status.WaitFor)
 			}
 		}
 		if got := env.getSession(t, doneChild.Name); got.Status.Phase != herorunv1alpha1.SessionPhaseSucceeded || got.Status.Outcome != herorunv1alpha1.SessionOutcomeCompleted {

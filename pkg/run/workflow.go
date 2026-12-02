@@ -440,7 +440,7 @@ func (w *runWorkflow) cancelSession(ctx context.Context, sess *herorunv1alpha1.S
 		}
 		now := metav1.NewTime(w.orch.clock().UTC())
 		current.Status.Phase, current.Status.Outcome = herorunv1alpha1.SessionPhaseCanceled, herorunv1alpha1.SessionOutcomeCanceled
-		current.Status.Error, current.Status.WaitingUntil = "run deadline exceeded", nil
+		current.Status.Error, current.Status.WaitingUntil, current.Status.WaitFor = "run deadline exceeded", nil, nil
 		current.Status.FinishedAt, current.Status.ObservedAt = &now, &now
 		return w.orch.kubeClient.Status().Update(ctx, &current)
 	})
