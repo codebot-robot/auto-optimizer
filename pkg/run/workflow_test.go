@@ -1546,12 +1546,12 @@ func newOpeningPRWorkflowFixture(t *testing.T, forgeFor func(string) (forge.Forg
 
 	now := time.Date(2026, 11, 24, 12, 10, 0, 0, time.UTC)
 	orch := newTestOrchestrator(t, OrchestratorOptions{
-		Store:      store,
-		Harness:    harness,
-		KubeClient: newTestFakeClientBuilder(scheme).WithObjects(hr).Build(),
-		PublicURL:  "https://ao.example.com",
-		Clock:      func() time.Time { return now },
-		ForgeFor:   forgeFor,
+		Store:       store,
+		Harness:     harness,
+		KubeClient:  newTestFakeClientBuilder(scheme).WithObjects(hr).Build(),
+		PRPublicURL: "https://ao.example.com",
+		Clock:       func() time.Time { return now },
+		ForgeFor:    forgeFor,
 	})
 
 	run := &state.Run{

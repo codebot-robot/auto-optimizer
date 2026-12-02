@@ -115,8 +115,8 @@ type OrchestratorOptions struct {
 	// each run's sandbox, as `Name <email>`.
 	GitAuthor string
 
-	// PublicURL is the public base URL of this server, used for links in pull request bodies.
-	PublicURL string
+	// PRPublicURL is the optional public base URL used for run page links in pull request bodies.
+	PRPublicURL string
 
 	ReadyTimeout time.Duration
 
@@ -188,7 +188,7 @@ func (o *OrchestratorOptions) AddFlags(fs *pflag.FlagSet) {
 	fs.IntVar(&o.MaxTurns, "max-turns", o.MaxTurns, "Maximum number of session turns before ending a run")
 	fs.IntVar(&o.MaxConcurrentRuns, "max-concurrent-runs", o.MaxConcurrentRuns, "Maximum number of concurrent runs reconciled")
 	fs.IntVar(&o.MaxSessionDepth, "max-session-depth", o.MaxSessionDepth, "Maximum depth of child sessions in the session tree")
-	fs.StringVar(&o.PublicURL, "public-url", o.PublicURL, "Public base URL of this server, used for links in pull request bodies, for example https://ao.example.com")
+	fs.StringVar(&o.PRPublicURL, "pr-public-url", o.PRPublicURL, "Optional public base URL used for run page links in pull request bodies, for example https://ao.example.com")
 	fs.DurationVar(&o.ReadyTimeout, "ready-timeout", o.ReadyTimeout, "Maximum duration to wait for a sandbox to become ready")
 	fs.DurationVar(&o.VerifyTimeout, "verify-timeout", o.VerifyTimeout, "Maximum duration for running a goal's verify command")
 	fs.DurationVar(&o.DefaultMaxDuration, "max-run-duration", o.DefaultMaxDuration, "Default maximum duration for a run when the goal does not specify budget.maxDuration")
@@ -248,7 +248,7 @@ type Orchestrator struct {
 	maxConcurrentRuns  int
 	maxSessionDepth    int
 	gitAuthor          string
-	publicURL          string
+	prPublicURL        string
 	readyTimeout       time.Duration
 	kubeClient         client.Client
 	verifyTimeout      time.Duration
@@ -341,7 +341,7 @@ func NewOrchestrator(opts OrchestratorOptions) (*Orchestrator, error) {
 		maxConcurrentRuns:     opts.MaxConcurrentRuns,
 		maxSessionDepth:       opts.MaxSessionDepth,
 		gitAuthor:             opts.GitAuthor,
-		publicURL:             strings.TrimRight(opts.PublicURL, "/"),
+		prPublicURL:           strings.TrimRight(opts.PRPublicURL, "/"),
 		readyTimeout:          opts.ReadyTimeout,
 		kubeClient:            opts.KubeClient,
 		verifyTimeout:         opts.VerifyTimeout,
@@ -370,12 +370,12 @@ func (o *Orchestrator) deleteRunIndex(name string) {
 	delete(o.runIndex, name)
 }
 
-// RunPageURL returns the public URL for a run's detail page, or empty when unset.
+// RunPageURL returns the public URL for a run's detail page, or empty when PRPublicURL is unset.
 func (o *Orchestrator) RunPageURL(repo *state.Repo, run *state.Run) string {
-	if o == nil || o.publicURL == "" || run == nil || run.ID == "" {
+	if o == nil || o.prPublicURL == "" || run == nil || run.ID == "" {
 		return ""
 	}
-	return fmt.Sprintf("%s/runs/%s", o.publicURL, run.ID)
+	return fmt.Sprintf("%s/runs/%s", o.prPublicURL, run.ID)
 }
 
 // Notify enqueues a run for reconciliation.
