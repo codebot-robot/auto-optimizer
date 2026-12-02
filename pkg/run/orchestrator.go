@@ -632,8 +632,8 @@ func (e *portalBindError) Unwrap() error {
 
 // prepareSandbox executes the preparation steps on a ready Sandbox: binds portal egress
 // policy if configured, ensures the repository clone is present at the base commit,
-// and configures git identity. It is safe to call again on the same Sandbox.
-// It writes nothing to the run record and knows nothing about deadlines.
+// configures git identity, and seeds default workspace files. It is safe to call again
+// on the same Sandbox. It writes nothing to the run record and knows nothing about deadlines.
 func (o *Orchestrator) prepareSandbox(ctx context.Context, repo *state.Repo, run *state.Run, sb *session.Sandbox) error {
 	if sb == nil {
 		return errors.New("sandbox handle is nil")
@@ -814,6 +814,10 @@ func (o *Orchestrator) prepareSandbox(ctx context.Context, repo *state.Repo, run
 		}); err != nil {
 			scoped.Log(ctx).Error(err, "failed to append git_identity_configured event", "run", run.ID)
 		}
+	}
+
+	if err := seedWorkspace(ctx, sb); err != nil {
+		return err
 	}
 
 	return nil
@@ -1133,7 +1137,9 @@ func buildSystemPrompt(basePrompt string, repo *state.Repo, run *state.Run, goal
 	sb.WriteString("Commit your changes with git before calling open_pull_request; only commits on the branch are pushed, nothing uncommitted is included.\n\n")
 
 	sb.WriteString("# Rules\n\n")
+	sb.WriteString("- Read /workspace/AGENTS.md at the start of every session for operating instructions, memory, and current plans.\n")
 	sb.WriteString("- Never edit .goals/ or the metric script.\n")
+	sb.WriteString("- Never change git user.name or user.email. The harness pre-configures git identity.\n")
 	sb.WriteString("- Keep changes focused.\n")
 	sb.WriteString("- Call the finish tool with a summary written for maintainers when you have nothing more to do.\n")
 

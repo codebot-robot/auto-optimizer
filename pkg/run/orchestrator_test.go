@@ -578,13 +578,13 @@ func TestOrchestrator_PendingToWorking(t *testing.T) {
 		t.Errorf("expected sandbox name %s, got %s", gotRun.SandboxName, sb.Name)
 	}
 
-	// 6. Verify rev-parse, clone, checkout, and git config commands were issued directly without shell
+	// 6. Verify rev-parse, clone, checkout, git config, and workspace seed commands were issued
 	procSrv.mu.Lock()
 	cmds = procSrv.commands
 	procSrv.mu.Unlock()
 
-	if len(cmds) != 5 {
-		t.Fatalf("expected exactly 5 commands executed in sandbox (rev-parse, clone, checkout, 2 git config), got %d: %+v", len(cmds), cmds)
+	if len(cmds) != 6 {
+		t.Fatalf("expected exactly 6 commands executed in sandbox (rev-parse, clone, checkout, 2 git config, workspace seed), got %d: %+v", len(cmds), cmds)
 	}
 
 	revParseCmdStr := strings.Join(cmds[0], " ")
@@ -610,6 +610,10 @@ func TestOrchestrator_PendingToWorking(t *testing.T) {
 	configEmailCmdStr := strings.Join(cmds[4], " ")
 	if configEmailCmdStr != "git -C /workspace/repo config user.email auto-optimizer@users.noreply.github.com" {
 		t.Errorf("expected config user.email command 'git -C /workspace/repo config user.email auto-optimizer@users.noreply.github.com', got: %s", configEmailCmdStr)
+	}
+
+	if len(cmds[5]) < 5 || cmds[5][0] != "sh" || cmds[5][4] != "/workspace" {
+		t.Errorf("expected workspace seed command targeting /workspace, got: %+v", cmds[5])
 	}
 
 	// 7. Verify events.jsonl contains expected events
@@ -915,8 +919,8 @@ func TestOrchestrator_WorkspaceReuse(t *testing.T) {
 		procSrv.mu.Lock()
 		cmds := procSrv.commands
 		procSrv.mu.Unlock()
-		if len(cmds) != 5 {
-			t.Fatalf("expected 5 commands (rev-parse, clone, checkout, 2 git config), got %d: %+v", len(cmds), cmds)
+		if len(cmds) != 6 {
+			t.Fatalf("expected 6 commands (rev-parse, clone, checkout, 2 git config, workspace seed), got %d: %+v", len(cmds), cmds)
 		}
 		if !strings.Contains(cmds[0][4], "--git-dir") || cmds[1][1] != "clone" || cmds[2][3] != "checkout" {
 			t.Errorf("unexpected commands: %+v", cmds)
@@ -948,8 +952,8 @@ func TestOrchestrator_WorkspaceReuse(t *testing.T) {
 		procSrv.mu.Lock()
 		cmds := procSrv.commands
 		procSrv.mu.Unlock()
-		if len(cmds) != 3 {
-			t.Fatalf("expected 3 commands (rev-parse, 2 git config), got %d: %+v", len(cmds), cmds)
+		if len(cmds) != 4 {
+			t.Fatalf("expected 4 commands (rev-parse, 2 git config, workspace seed), got %d: %+v", len(cmds), cmds)
 		}
 		if !strings.Contains(cmds[0][4], "--git-dir") {
 			t.Errorf("expected rev-parse check, got: %+v", cmds[0])
@@ -1003,8 +1007,8 @@ func TestOrchestrator_WorkspaceReuse(t *testing.T) {
 		procSrv.mu.Lock()
 		cmds := procSrv.commands
 		procSrv.mu.Unlock()
-		if len(cmds) != 3 {
-			t.Fatalf("expected 3 commands on second call (rev-parse, 2 git config), got %d: %+v", len(cmds), cmds)
+		if len(cmds) != 4 {
+			t.Fatalf("expected 4 commands on second call (rev-parse, 2 git config, workspace seed), got %d: %+v", len(cmds), cmds)
 		}
 		for _, cmd := range cmds[1:] {
 			cmdStr := strings.Join(cmd, " ")
@@ -3523,6 +3527,8 @@ func TestBuildSystemPrompt(t *testing.T) {
 		"- Working Directory: /workspace/repo",
 		"Commit your changes with git before calling open_pull_request; only commits on the branch are pushed, nothing uncommitted is included.",
 		"# Rules",
+		"/workspace/AGENTS.md",
+		"Never change git user.name or user.email",
 	}
 	for _, expected := range expectedSubstrings {
 		if !strings.Contains(prompt, expected) {
@@ -3705,8 +3711,8 @@ func TestOrchestrator_Preparing_WatchStatusReadyEnqueuesRun(t *testing.T) {
 	procSrv.mu.Lock()
 	finalCmds := len(procSrv.commands)
 	procSrv.mu.Unlock()
-	if finalCmds != 3 {
-		t.Fatalf("expected 3 commands executed after Ready, got %d", finalCmds)
+	if finalCmds != 4 {
+		t.Fatalf("expected 4 commands executed after Ready, got %d", finalCmds)
 	}
 }
 
@@ -7755,8 +7761,8 @@ func TestOrchestrator_PortalBinder_BindBeforeCommands(t *testing.T) {
 	procSrv.mu.Lock()
 	cmds := len(procSrv.commands)
 	procSrv.mu.Unlock()
-	if cmds != 3 {
-		t.Errorf("expected 3 commands executed after bind, got %d", cmds)
+	if cmds != 4 {
+		t.Errorf("expected 4 commands executed after bind, got %d", cmds)
 	}
 
 	events, err := store.ReadEvents(ctx, repo.Key(), runID)
