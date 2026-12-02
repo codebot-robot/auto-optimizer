@@ -194,7 +194,7 @@ To deploy `auto-optimizer` to a real cluster (such as Google Kubernetes Engine):
    IMAGE_PREFIX=us-west1-docker.pkg.dev/gke-labs-corp-dev/images ./dev/tasks/deploy-to-kube --only ao
    ```
 
-   When deploying to non-kind clusters, `deploy-to-kube` creates the `ao-system` and `ao-sandboxes` namespaces, pushes the `ao` and `geminicli-toolbox` images to `IMAGE_PREFIX`, deploys manifests using `ap deploy`, and sets `SANDBOX_IMAGE` to `${IMAGE_PREFIX}/geminicli-toolbox:${IMAGE_TAG}` in `ao-config`. You can pass `OPENAI_MODEL` to specify the model to use (for example, `OPENAI_MODEL=gemini-2.5-flash`), `AO_REPOS` to configure the repositories to watch (comma-separated URLs), and `AO_PUBLIC_URL` for links in pull request bodies. The sandbox image must exist in `IMAGE_PREFIX` for sandboxes to pull; you can verify it is present in the registry with:
+   When deploying to non-kind clusters, `deploy-to-kube` creates the `ao-system` and `ao-sandboxes` namespaces, pushes the `ao` and `geminicli-toolbox` images to `IMAGE_PREFIX`, deploys manifests using `ap deploy`, and sets `SANDBOX_IMAGE` to `${IMAGE_PREFIX}/geminicli-toolbox:${IMAGE_TAG}` in `ao-config`. You can pass `OPENAI_MODEL` to specify the model to use (for example, `OPENAI_MODEL=gemini-2.5-flash`), `AO_REPOS` to configure the repositories to watch (comma-separated URLs), `AO_PUBLIC_URL` for the web UI and GitHub OAuth callback URL, and `AO_PR_PUBLIC_URL` for run page links in pull request bodies. The sandbox image must exist in `IMAGE_PREFIX` for sandboxes to pull; you can verify it is present in the registry with:
    ```bash
    gcloud artifacts docker images list ${IMAGE_PREFIX}
    ```

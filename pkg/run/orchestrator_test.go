@@ -3546,17 +3546,17 @@ func TestOrchestrator_GitAuthor(t *testing.T) {
 	}
 }
 
-func TestOrchestrator_PublicURL(t *testing.T) {
+func TestOrchestrator_PRPublicURL(t *testing.T) {
 	store := state.NewFileStore(t.TempDir())
 	harness, _, _ := setupTestHarness(t, nil)
 
 	orch := newTestOrchestrator(t, OrchestratorOptions{
-		Store:     store,
-		Harness:   harness,
-		PublicURL: "https://ao.example.com/",
+		Store:       store,
+		Harness:     harness,
+		PRPublicURL: "https://ao.example.com/",
 	})
-	if want := "https://ao.example.com"; orch.publicURL != want {
-		t.Errorf("orch.publicURL = %q, want %q", orch.publicURL, want)
+	if want := "https://ao.example.com"; orch.prPublicURL != want {
+		t.Errorf("orch.prPublicURL = %q, want %q", orch.prPublicURL, want)
 	}
 }
 
@@ -3565,23 +3565,23 @@ func TestOrchestrator_RunPageURL(t *testing.T) {
 	run := &state.Run{ID: "20261105T120000Z-abcd", Repo: repo.Key()}
 
 	tests := []struct {
-		name      string
-		publicURL string
-		orchNil   bool
-		run       *state.Run
-		want      string
+		name        string
+		prPublicURL string
+		orchNil     bool
+		run         *state.Run
+		want        string
 	}{
 		{
-			name:      "configured",
-			publicURL: "https://ao.example.com",
-			run:       run,
-			want:      "https://ao.example.com/runs/20261105T120000Z-abcd",
+			name:        "configured",
+			prPublicURL: "https://ao.example.com",
+			run:         run,
+			want:        "https://ao.example.com/runs/20261105T120000Z-abcd",
 		},
 		{
-			name:      "trailing slash stripped",
-			publicURL: "https://ao.example.com/",
-			run:       run,
-			want:      "https://ao.example.com/runs/20261105T120000Z-abcd",
+			name:        "trailing slash stripped",
+			prPublicURL: "https://ao.example.com/",
+			run:         run,
+			want:        "https://ao.example.com/runs/20261105T120000Z-abcd",
 		},
 		{
 			name: "unset",
@@ -3595,10 +3595,10 @@ func TestOrchestrator_RunPageURL(t *testing.T) {
 			want:    "",
 		},
 		{
-			name:      "nil run",
-			publicURL: "https://ao.example.com",
-			run:       nil,
-			want:      "",
+			name:        "nil run",
+			prPublicURL: "https://ao.example.com",
+			run:         nil,
+			want:        "",
 		},
 	}
 
@@ -3606,7 +3606,7 @@ func TestOrchestrator_RunPageURL(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var orch *Orchestrator
 			if !tc.orchNil {
-				orch = &Orchestrator{publicURL: strings.TrimRight(tc.publicURL, "/")}
+				orch = &Orchestrator{prPublicURL: strings.TrimRight(tc.prPublicURL, "/")}
 			}
 			if got := orch.RunPageURL(repo, tc.run); got != tc.want {
 				t.Errorf("RunPageURL() = %q, want %q", got, tc.want)
@@ -5647,7 +5647,7 @@ func setupOpeningPRTest(t *testing.T, forgeFor func(string) (forge.Forge, error)
 		Store:        store,
 		SessionStore: sessionStore,
 		Harness:      harness,
-		PublicURL:    "https://ao.example.com",
+		PRPublicURL:  "https://ao.example.com",
 		Clock:        func() time.Time { return fixedTime },
 		ForgeFor:     forgeFor,
 	})
@@ -7054,7 +7054,7 @@ func TestOrchestratorOptions_AddFlags(t *testing.T) {
 	if err := fs.Parse([]string{
 		"--max-turns", "25",
 		"--max-concurrent-runs", "3",
-		"--public-url", "https://flag.example.com",
+		"--pr-public-url", "https://flag.example.com",
 		"--ready-timeout", "2m",
 		"--verify-timeout", "5m",
 		"--max-run-duration", "30m",
@@ -7070,8 +7070,8 @@ func TestOrchestratorOptions_AddFlags(t *testing.T) {
 	if opts.MaxConcurrentRuns != 3 {
 		t.Errorf("MaxConcurrentRuns = %d, want 3", opts.MaxConcurrentRuns)
 	}
-	if opts.PublicURL != "https://flag.example.com" {
-		t.Errorf("PublicURL = %q, want 'https://flag.example.com'", opts.PublicURL)
+	if opts.PRPublicURL != "https://flag.example.com" {
+		t.Errorf("PRPublicURL = %q, want 'https://flag.example.com'", opts.PRPublicURL)
 	}
 	if opts.ReadyTimeout != 2*time.Minute {
 		t.Errorf("ReadyTimeout = %v, want 2m", opts.ReadyTimeout)

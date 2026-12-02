@@ -113,8 +113,10 @@ data:
   VERTEX_LOCATION: ""
   # Comma-separated repository URLs.
   AO_REPOS: ""
-  # The base URL used in pull request bodies.
+  # Base URL of the web UI for GitHub OAuth callbacks.
   AO_PUBLIC_URL: ""
+  # Optional base URL for run page links in pull request bodies. Leave empty to omit the links.
+  AO_PR_PUBLIC_URL: ""
   # Comma-separated list of GitHub logins allowed to sign in.
   AO_GITHUB_ALLOWED_USERS: ""
   # Maximum number of session turns per run. Leave empty to use the server default.

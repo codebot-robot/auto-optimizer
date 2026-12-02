@@ -163,6 +163,12 @@ func TestServeFlags(t *testing.T) {
 	} else if publicURLFlag.DefValue != "" {
 		t.Errorf("expected default public-url to be empty, got %s", publicURLFlag.DefValue)
 	}
+	prPublicURLFlag := cmd.Flag("pr-public-url")
+	if prPublicURLFlag == nil {
+		t.Error("expected --pr-public-url flag on ao serve")
+	} else if prPublicURLFlag.DefValue != "" {
+		t.Errorf("expected default pr-public-url to be empty, got %s", prPublicURLFlag.DefValue)
+	}
 	if cmd.Flag("insecure-no-auth") == nil {
 		t.Error("expected --insecure-no-auth flag on ao serve")
 	}
@@ -235,6 +241,22 @@ func TestServeAuthValidation(t *testing.T) {
 			t.Errorf("expected valid, got %v", err)
 		}
 	})
+
+	t.Run("pr-public-url does not satisfy github public URL", func(t *testing.T) {
+		t.Setenv("AO_SESSION_KEY", "session-signing-key-32-bytes-long!")
+		var opts serveOptions
+		opts.InitDefaults()
+		opts.orchestrator.PRPublicURL = "https://pr.example.com"
+		opts.github = auth.GitHubOptions{
+			ClientID:     "id",
+			ClientSecret: "secret",
+			AllowedUsers: []string{"octocat"},
+		}
+		opts.github.InitDefaults()
+		if err := opts.Validate(); err == nil {
+			t.Error("expected error when github.PublicURL is empty even if orchestrator.PRPublicURL is set")
+		}
+	})
 }
 
 func TestServeGitAuthorValidation(t *testing.T) {
@@ -301,79 +323,130 @@ func TestServeGitAuthorValidation(t *testing.T) {
 }
 
 func TestServePublicURLValidation(t *testing.T) {
-	t.Run("default empty", func(t *testing.T) {
-		cmd := newServeCommand()
-		if err := cmd.ParseFlags([]string{}); err != nil {
-			t.Fatalf("ParseFlags: %v", err)
-		}
-		if err := cmd.PreRunE(cmd, nil); err != nil {
-			t.Fatalf("PreRunE failed unexpectedly: %v", err)
-		}
-		if got := cmd.Flag("public-url").Value.String(); got != "" {
-			t.Errorf("expected empty public-url, got %q", got)
-		}
-	})
+	cases := []struct {
+		flag  string
+		env   string
+		get   func(*serveOptions) string
+		other func(*serveOptions) string
+	}{
+		{
+			flag:  "--public-url",
+			env:   "AO_PUBLIC_URL",
+			get:   func(o *serveOptions) string { return o.github.PublicURL },
+			other: func(o *serveOptions) string { return o.orchestrator.PRPublicURL },
+		},
+		{
+			flag:  "--pr-public-url",
+			env:   "AO_PR_PUBLIC_URL",
+			get:   func(o *serveOptions) string { return o.orchestrator.PRPublicURL },
+			other: func(o *serveOptions) string { return o.github.PublicURL },
+		},
+	}
 
-	t.Run("valid URL accepted with slash stripped", func(t *testing.T) {
-		cmd := newServeCommand()
-		if err := cmd.ParseFlags([]string{"--public-url", "https://ao.example.com/"}); err != nil {
-			t.Fatalf("ParseFlags: %v", err)
-		}
-		if err := cmd.PreRunE(cmd, nil); err != nil {
-			t.Fatalf("PreRunE failed unexpectedly: %v", err)
-		}
-		if got := cmd.Flag("public-url").Value.String(); got != "https://ao.example.com" {
-			t.Errorf("got public-url %q, want %q", got, "https://ao.example.com")
-		}
-	})
+	for _, tc := range cases {
+		t.Run(tc.flag, func(t *testing.T) {
+			t.Run("default empty", func(t *testing.T) {
+				t.Setenv("AO_PUBLIC_URL", "")
+				t.Setenv("AO_PR_PUBLIC_URL", "")
+				var opts serveOptions
+				cmd := newServeCommandWithOptions(&opts)
+				if err := cmd.ParseFlags(nil); err != nil {
+					t.Fatalf("ParseFlags: %v", err)
+				}
+				if err := cmd.PreRunE(cmd, nil); err != nil {
+					t.Fatalf("PreRunE failed unexpectedly: %v", err)
+				}
+				if got := tc.get(&opts); got != "" {
+					t.Errorf("got %q, want empty", got)
+				}
+			})
 
-	t.Run("invalid value rejected", func(t *testing.T) {
-		for _, invalid := range []string{
-			"not-a-valid-url",
-			"ftp://ao.example.com",
-			"http://",
-			"https://",
-			"://bad-url",
-		} {
-			t.Run(invalid, func(t *testing.T) {
+			t.Run("valid flag accepted with slash stripped and does not set other URL", func(t *testing.T) {
+				t.Setenv("AO_PUBLIC_URL", "")
+				t.Setenv("AO_PR_PUBLIC_URL", "")
+				var opts serveOptions
+				cmd := newServeCommandWithOptions(&opts)
+				if err := cmd.ParseFlags([]string{tc.flag, "https://ao.example.com/"}); err != nil {
+					t.Fatalf("ParseFlags: %v", err)
+				}
+				if err := cmd.PreRunE(cmd, nil); err != nil {
+					t.Fatalf("PreRunE failed unexpectedly: %v", err)
+				}
+				if got := tc.get(&opts); got != "https://ao.example.com" {
+					t.Errorf("got %q, want %q", got, "https://ao.example.com")
+				}
+				if got := tc.other(&opts); got != "" {
+					t.Errorf("other URL = %q, want empty", got)
+				}
+			})
+
+			t.Run("invalid value rejected", func(t *testing.T) {
+				for _, invalid := range []string{
+					"not-a-valid-url",
+					"ftp://ao.example.com",
+					"http://",
+					"https://",
+					"://bad-url",
+				} {
+					t.Run(invalid, func(t *testing.T) {
+						cmd := newServeCommand()
+						if err := cmd.ParseFlags([]string{tc.flag, invalid}); err != nil {
+							t.Fatalf("ParseFlags: %v", err)
+						}
+						if err := cmd.PreRunE(cmd, nil); err == nil {
+							t.Errorf("expected error for invalid %s %q, got nil", tc.flag, invalid)
+						}
+					})
+				}
+			})
+
+			t.Run("environment variable accepted when flag unset", func(t *testing.T) {
+				t.Setenv("AO_PUBLIC_URL", "")
+				t.Setenv("AO_PR_PUBLIC_URL", "")
+				t.Setenv(tc.env, "https://ao-env.example.com/")
+				var opts serveOptions
+				cmd := newServeCommandWithOptions(&opts)
+				if err := cmd.ParseFlags(nil); err != nil {
+					t.Fatalf("ParseFlags: %v", err)
+				}
+				if err := cmd.PreRunE(cmd, nil); err != nil {
+					t.Fatalf("PreRunE failed unexpectedly: %v", err)
+				}
+				if got := tc.get(&opts); got != "https://ao-env.example.com" {
+					t.Errorf("got %q, want %q", got, "https://ao-env.example.com")
+				}
+				if got := tc.other(&opts); got != "" {
+					t.Errorf("other URL = %q, want empty", got)
+				}
+			})
+
+			t.Run("flag overrides environment variable", func(t *testing.T) {
+				t.Setenv(tc.env, "https://ao-env.example.com/")
+				var opts serveOptions
+				cmd := newServeCommandWithOptions(&opts)
+				if err := cmd.ParseFlags([]string{tc.flag, "https://ao-flag.example.com/"}); err != nil {
+					t.Fatalf("ParseFlags: %v", err)
+				}
+				if err := cmd.PreRunE(cmd, nil); err != nil {
+					t.Fatalf("PreRunE failed unexpectedly: %v", err)
+				}
+				if got := tc.get(&opts); got != "https://ao-flag.example.com" {
+					t.Errorf("got %q, want %q", got, "https://ao-flag.example.com")
+				}
+			})
+
+			t.Run("invalid environment variable rejected", func(t *testing.T) {
+				t.Setenv(tc.env, "ftp://ao.example.com")
 				cmd := newServeCommand()
-				if err := cmd.ParseFlags([]string{"--public-url", invalid}); err != nil {
+				if err := cmd.ParseFlags(nil); err != nil {
 					t.Fatalf("ParseFlags: %v", err)
 				}
 				if err := cmd.PreRunE(cmd, nil); err == nil {
-					t.Errorf("expected error for invalid --public-url %q, got nil", invalid)
+					t.Errorf("expected error for invalid %s, got nil", tc.env)
 				}
 			})
-		}
-	})
-
-	t.Run("environment variable accepted when flag unset", func(t *testing.T) {
-		t.Setenv("AO_PUBLIC_URL", "https://ao-env.example.com/")
-		cmd := newServeCommand()
-		if err := cmd.ParseFlags([]string{}); err != nil {
-			t.Fatalf("ParseFlags: %v", err)
-		}
-		if err := cmd.PreRunE(cmd, nil); err != nil {
-			t.Fatalf("PreRunE failed unexpectedly: %v", err)
-		}
-		if got := cmd.Flag("public-url").Value.String(); got != "https://ao-env.example.com" {
-			t.Errorf("got public-url %q, want %q", got, "https://ao-env.example.com")
-		}
-	})
-
-	t.Run("flag overrides environment variable", func(t *testing.T) {
-		t.Setenv("AO_PUBLIC_URL", "https://ao-env.example.com/")
-		cmd := newServeCommand()
-		if err := cmd.ParseFlags([]string{"--public-url", "https://ao-flag.example.com/"}); err != nil {
-			t.Fatalf("ParseFlags: %v", err)
-		}
-		if err := cmd.PreRunE(cmd, nil); err != nil {
-			t.Fatalf("PreRunE failed unexpectedly: %v", err)
-		}
-		if got := cmd.Flag("public-url").Value.String(); got != "https://ao-flag.example.com" {
-			t.Errorf("got public-url %q, want %q", got, "https://ao-flag.example.com")
-		}
-	})
+		})
+	}
 }
 
 func TestServeMaxTurnsValidation(t *testing.T) {
@@ -843,6 +916,7 @@ func TestServeFlags_DirectBinding(t *testing.T) {
 		"--max-concurrent-runs", "8",
 		"--git-author", "Test Author <test@example.com>",
 		"--public-url", "https://custom.example.com",
+		"--pr-public-url", "https://pr.example.com",
 		"--ready-timeout", "5m",
 		"--verify-timeout", "15m",
 		"--max-run-duration", "2h",
@@ -866,8 +940,11 @@ func TestServeFlags_DirectBinding(t *testing.T) {
 	if opts.git.Author != "Test Author <test@example.com>" {
 		t.Errorf("git.Author = %q, want 'Test Author <test@example.com>'", opts.git.Author)
 	}
-	if opts.orchestrator.PublicURL != "https://custom.example.com" {
-		t.Errorf("orchestrator.PublicURL = %q, want 'https://custom.example.com'", opts.orchestrator.PublicURL)
+	if opts.github.PublicURL != "https://custom.example.com" {
+		t.Errorf("github.PublicURL = %q, want 'https://custom.example.com'", opts.github.PublicURL)
+	}
+	if opts.orchestrator.PRPublicURL != "https://pr.example.com" {
+		t.Errorf("orchestrator.PRPublicURL = %q, want 'https://pr.example.com'", opts.orchestrator.PRPublicURL)
 	}
 	if opts.orchestrator.ReadyTimeout != 5*time.Minute {
 		t.Errorf("orchestrator.ReadyTimeout = %v, want 5m", opts.orchestrator.ReadyTimeout)

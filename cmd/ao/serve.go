@@ -79,9 +79,6 @@ func (opts *serveOptions) Validate() error {
 		return errors.New("GitHub client ID is required unless --insecure-no-auth is set")
 	}
 	if opts.github.ClientID != "" {
-		if opts.github.PublicURL == "" {
-			opts.github.PublicURL = opts.orchestrator.PublicURL
-		}
 		if err := opts.github.Validate(); err != nil {
 			return fmt.Errorf("invalid GitHub auth configuration: %w", err)
 		}
@@ -186,27 +183,28 @@ func newServeCommandWithOptions(opts *serveOptions) *cobra.Command {
 			}
 			if !cmd.Flags().Changed("public-url") {
 				if envPublicURL := os.Getenv("AO_PUBLIC_URL"); envPublicURL != "" {
-					opts.orchestrator.PublicURL = envPublicURL
+					opts.github.PublicURL = envPublicURL
 				}
 			}
-			if opts.orchestrator.PublicURL != "" {
-				u, err := url.Parse(opts.orchestrator.PublicURL)
-				if err != nil {
-					return fmt.Errorf("invalid --public-url: %w", err)
-				}
-				if u.Scheme != "http" && u.Scheme != "https" {
-					return fmt.Errorf("invalid --public-url: scheme must be http or https, got %q", u.Scheme)
-				}
-				if u.Host == "" {
-					return fmt.Errorf("invalid --public-url: host must not be empty")
-				}
-				opts.orchestrator.PublicURL = strings.TrimRight(opts.orchestrator.PublicURL, "/")
+			publicURL, err := validateHTTPURL("--public-url", opts.github.PublicURL)
+			if err != nil {
+				return err
 			}
+			opts.github.PublicURL = publicURL
+
+			if !cmd.Flags().Changed("pr-public-url") {
+				if envPRPublicURL := os.Getenv("AO_PR_PUBLIC_URL"); envPRPublicURL != "" {
+					opts.orchestrator.PRPublicURL = envPRPublicURL
+				}
+			}
+			prPublicURL, err := validateHTTPURL("--pr-public-url", opts.orchestrator.PRPublicURL)
+			if err != nil {
+				return err
+			}
+			opts.orchestrator.PRPublicURL = prPublicURL
+
 			if err := opts.portal.Validate(); err != nil {
 				return fmt.Errorf("invalid portal configuration: %w", err)
-			}
-			if opts.github.PublicURL == "" {
-				opts.github.PublicURL = opts.orchestrator.PublicURL
 			}
 			return nil
 		},
@@ -221,6 +219,7 @@ func newServeCommandWithOptions(opts *serveOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir, "Directory where session state and snapshots are saved")
 	cmd.Flags().StringArrayVar(&opts.repos, "repo", nil, "Repository URL to register with the forge (repeatable, or AO_REPOS env var)")
 	cmd.Flags().BoolVar(&opts.insecureNoAuth, "insecure-no-auth", false, "Disable authentication for the web UI (insecure; for development and testing only)")
+	cmd.Flags().StringVar(&opts.github.PublicURL, "public-url", opts.github.PublicURL, "Public base URL of the web UI, used for GitHub OAuth callbacks, for example https://ao.example.com")
 
 	opts.sandbox.AddFlags(cmd.Flags())
 	opts.git.AddFlags(cmd.Flags())
@@ -229,6 +228,23 @@ func newServeCommandWithOptions(opts *serveOptions) *cobra.Command {
 	opts.github.AddFlags(cmd.Flags())
 
 	return cmd
+}
+
+func validateHTTPURL(flagName, raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid %s: %w", flagName, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", fmt.Errorf("invalid %s: scheme must be http or https, got %q", flagName, u.Scheme)
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("invalid %s: host must not be empty", flagName)
+	}
+	return strings.TrimRight(raw, "/"), nil
 }
 
 func runServe(ctx context.Context, opts serveOptions) error {
