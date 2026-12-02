@@ -256,6 +256,44 @@ spec:
                 description: Turns is the number of LLM turns executed by this session
                   so far.
                 type: integer
+              waitFor:
+                description: WaitFor records the conditions that wake a waiting session.
+                properties:
+                  childSessions:
+                    description: ChildSessions reports whether a direct child Session
+                      reaching a terminal phase wakes the session.
+                    type: boolean
+                  cron:
+                    description: Cron is an optional 5-field UTC cron schedule expression.
+                    type: string
+                  messages:
+                    description: Messages reports whether arriving SessionMessages
+                      wake the session.
+                    type: boolean
+                  pullRequests:
+                    description: PullRequests lists pull requests whose updates wake
+                      the session.
+                    items:
+                      description: PullRequestWait identifies a pull request that
+                        a waiting session monitors for updates.
+                      properties:
+                        number:
+                          description: Number is the pull request number in the repository.
+                          type: integer
+                        repository:
+                          description: Repository is the forge URL of the repository
+                            containing the pull request.
+                          type: string
+                      required:
+                      - number
+                      type: object
+                    type: array
+                  wakeAt:
+                    description: WakeAt is the next scheduled wakeup time computed
+                      from timeout, until, or cron.
+                    format: date-time
+                    type: string
+                type: object
               waitingUntil:
                 description: WaitingUntil records when a waiting session's wait timeout
                   expires.
