@@ -2447,6 +2447,7 @@ func TestRunWorkflow_Working_DeadlineHandling(t *testing.T) {
 			Spec:       herorunv1alpha1.SessionSpec{RunID: runID},
 			Status: herorunv1alpha1.SessionStatus{
 				Phase:        herorunv1alpha1.SessionPhaseWaiting,
+				WaitFor:      &herorunv1alpha1.SessionWaitFor{WakeAt: &waitUntil, Messages: true},
 				WaitingUntil: &waitUntil,
 			},
 		})
@@ -2462,7 +2463,7 @@ func TestRunWorkflow_Working_DeadlineHandling(t *testing.T) {
 		if gotSess.Status.Phase != herorunv1alpha1.SessionPhaseCanceled || gotSess.Status.Outcome != herorunv1alpha1.SessionOutcomeCanceled {
 			t.Errorf("Session status = %s/%s, want Canceled/Canceled", gotSess.Status.Phase, gotSess.Status.Outcome)
 		}
-		if gotSess.Status.WaitingUntil != nil || gotSess.Status.FinishedAt == nil || gotSess.Status.ObservedAt == nil {
+		if gotSess.Status.WaitingUntil != nil || gotSess.Status.WaitFor != nil || gotSess.Status.FinishedAt == nil || gotSess.Status.ObservedAt == nil {
 			t.Errorf("unexpected Session timestamps/wait: %+v", gotSess.Status)
 		}
 

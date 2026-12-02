@@ -115,6 +115,15 @@ func TestSession_JSONRoundTrip(t *testing.T) {
 			PRBody:       "Reduces allocations by 30%.",
 			Summary:      "Completed optimization and requested pull request.",
 			Error:        "",
+			WaitFor: &herorunv1alpha1.SessionWaitFor{
+				WakeAt: &waitUntil,
+				Cron:   "0 */6 * * *",
+				PullRequests: []herorunv1alpha1.PullRequestWait{
+					{Repository: "https://github.com/gke-labs/test-repo", Number: 42},
+				},
+				Messages:      true,
+				ChildSessions: true,
+			},
 			WaitingUntil: &waitUntil,
 			StartedAt:    &now,
 			FinishedAt:   &later,
@@ -212,6 +221,15 @@ func TestSession_DeepCopy(t *testing.T) {
 					Reason:             "WaitTool",
 				},
 			},
+			WaitFor: &herorunv1alpha1.SessionWaitFor{
+				WakeAt: &later,
+				Cron:   "0 */6 * * *",
+				PullRequests: []herorunv1alpha1.PullRequestWait{
+					{Repository: "https://github.com/gke-labs/test-repo", Number: 42},
+				},
+				Messages:      true,
+				ChildSessions: true,
+			},
 			WaitingUntil: &later,
 			StartedAt:    &now,
 			FinishedAt:   &later,
@@ -227,6 +245,8 @@ func TestSession_DeepCopy(t *testing.T) {
 	copied.Spec.Ancestors[0] = "mutated-root"
 	*copied.Spec.Deadline = now
 	copied.Status.Conditions[0].Reason = "Mutated"
+	*copied.Status.WaitFor.WakeAt = now
+	copied.Status.WaitFor.PullRequests[0].Number = 99
 	*copied.Status.WaitingUntil = now
 	*copied.Status.StartedAt = later
 	*copied.Status.FinishedAt = now
@@ -240,6 +260,12 @@ func TestSession_DeepCopy(t *testing.T) {
 	}
 	if original.Status.Conditions[0].Reason == copied.Status.Conditions[0].Reason {
 		t.Errorf("mutating copy modified original Status.Conditions")
+	}
+	if original.Status.WaitFor.WakeAt.Equal(copied.Status.WaitFor.WakeAt) {
+		t.Errorf("mutating copy modified original Status.WaitFor.WakeAt")
+	}
+	if original.Status.WaitFor.PullRequests[0].Number == copied.Status.WaitFor.PullRequests[0].Number {
+		t.Errorf("mutating copy modified original Status.WaitFor.PullRequests")
 	}
 	if original.Status.WaitingUntil.Equal(copied.Status.WaitingUntil) {
 		t.Errorf("mutating copy modified original Status.WaitingUntil")

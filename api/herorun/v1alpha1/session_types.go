@@ -133,6 +133,34 @@ func (s SessionSpec) Depth() int {
 	return 0
 }
 
+// PullRequestWait identifies a pull request that a waiting session monitors for updates.
+type PullRequestWait struct {
+	// Repository is the forge URL of the repository containing the pull request.
+	// +optional
+	Repository string `json:"repository,omitempty"`
+	// Number is the pull request number in the repository.
+	Number int `json:"number"`
+}
+
+// SessionWaitFor describes the conditions that wake a waiting Session.
+type SessionWaitFor struct {
+	// WakeAt is the next scheduled wakeup time computed from timeout, until, or cron.
+	// +optional
+	WakeAt *metav1.Time `json:"wakeAt,omitempty"`
+	// Cron is an optional 5-field UTC cron schedule expression.
+	// +optional
+	Cron string `json:"cron,omitempty"`
+	// PullRequests lists pull requests whose updates wake the session.
+	// +optional
+	PullRequests []PullRequestWait `json:"pullRequests,omitempty"`
+	// Messages reports whether arriving SessionMessages wake the session.
+	// +optional
+	Messages bool `json:"messages,omitempty"`
+	// ChildSessions reports whether a direct child Session reaching a terminal phase wakes the session.
+	// +optional
+	ChildSessions bool `json:"childSessions,omitempty"`
+}
+
 // SessionStatus defines the observed progress and outcome of a Session.
 type SessionStatus struct {
 	// Phase is the current lifecycle phase of the session.
@@ -165,6 +193,9 @@ type SessionStatus struct {
 	// Error holds the error message when the session failed or was canceled.
 	// +optional
 	Error string `json:"error,omitempty"`
+	// WaitFor records the conditions that wake a waiting session.
+	// +optional
+	WaitFor *SessionWaitFor `json:"waitFor,omitempty"`
 	// WaitingUntil records when a waiting session's wait timeout expires.
 	// +optional
 	WaitingUntil *metav1.Time `json:"waitingUntil,omitempty"`
