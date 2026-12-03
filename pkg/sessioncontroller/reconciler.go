@@ -83,8 +83,15 @@ type Reconciler struct {
 
 	handlesMu sync.Mutex
 	active    map[types.NamespacedName]*context.CancelFunc
-	waiters   map[types.NamespacedName]chan struct{}
 }
+
+type runState int
+
+const (
+	runTerminal runState = iota
+	runCanceled
+	runWaiting
+)
 
 // NewReconciler validates opts and constructs a Session Reconciler.
 func NewReconciler(opts Options) (*Reconciler, error) {
@@ -104,7 +111,6 @@ func NewReconciler(opts Options) (*Reconciler, error) {
 		opts:       opts,
 		runBudgets: make(map[string]*session.TurnBudget),
 		active:     make(map[types.NamespacedName]*context.CancelFunc),
-		waiters:    make(map[types.NamespacedName]chan struct{}),
 	}, nil
 }
 
@@ -130,32 +136,17 @@ func (r *Reconciler) childSessionPredicate() predicate.Predicate {
 			if prev, ok := e.ObjectOld.(*herorunv1alpha1.Session); ok && prev.Status.Phase.IsTerminal() {
 				return false
 			}
-			r.wakeParent(next)
 			return true
 		},
 		DeleteFunc: func(e event.DeleteEvent) bool {
-			if s, ok := e.Object.(*herorunv1alpha1.Session); ok && s.Spec.Parent != "" {
-				r.wakeParent(s)
-				return true
-			}
-			return false
+			s, ok := e.Object.(*herorunv1alpha1.Session)
+			return ok && s.Spec.Parent != ""
 		},
 	}
 }
 
 func (r *Reconciler) sessionMessagePredicate() predicate.Predicate {
-	gen := predicate.GenerationChangedPredicate{}
-	return predicate.Funcs{
-		CreateFunc: func(e event.CreateEvent) bool {
-			if m, ok := e.Object.(*herorunv1alpha1.SessionMessage); ok && !m.IsDelivered() && m.Spec.SessionName != "" {
-				r.wakeWaiter(types.NamespacedName{Namespace: m.Namespace, Name: m.Spec.SessionName})
-			}
-			return gen.Create(e)
-		},
-		UpdateFunc:  gen.Update,
-		DeleteFunc:  gen.Delete,
-		GenericFunc: gen.Generic,
-	}
+	return predicate.GenerationChangedPredicate{}
 }
 
 // Reconcile drives a Session resource from Pending through Running to a terminal status.
@@ -204,6 +195,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 		return reconcile.Result{}, r.handleTerminal(ctx, &obj)
 	}
+	if obj.Status.Phase == herorunv1alpha1.SessionPhaseWaiting && obj.Status.WaitFor != nil {
+		resume, res, err := r.checkOrResumeWait(ctx, &obj)
+		if err != nil || !resume {
+			return res, err
+		}
+	}
 	if obj.Status.Phase != herorunv1alpha1.SessionPhaseRunning || obj.Status.StartedAt == nil {
 		if err := r.updateStatus(ctx, &obj, func(st *herorunv1alpha1.SessionStatus, now metav1.Time) {
 			st.Phase, st.WaitingUntil, st.WaitFor = herorunv1alpha1.SessionPhaseRunning, nil, nil
@@ -213,17 +210,26 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}); err != nil {
 			return reconcile.Result{}, err
 		}
+		if obj.Status.Phase.IsTerminal() {
+			return reconcile.Result{}, r.handleTerminal(ctx, &obj)
+		}
 	}
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 	defer r.trackActive(req.NamespacedName, cancelRun)()
 
-	applyTerminal, canceled := r.runSession(runCtx, &obj)
+	applyTerminal, state := r.runSession(runCtx, &obj)
 	if ctx.Err() != nil {
 		return reconcile.Result{}, nil
 	}
-	if canceled {
+	switch state {
+	case runWaiting:
+		if obj.Status.Phase.IsTerminal() {
+			return reconcile.Result{}, r.handleTerminal(ctx, &obj)
+		}
+		return r.waitRequeueResult(&obj), nil
+	case runCanceled:
 		var latest herorunv1alpha1.Session
 		if err := r.opts.Client.Get(ctx, req.NamespacedName, &latest); err != nil {
 			return reconcile.Result{}, client.IgnoreNotFound(err)
@@ -249,14 +255,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	return reconcile.Result{}, r.handleTerminal(ctx, &obj)
 }
 
-func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Session) (func(*herorunv1alpha1.SessionStatus), bool) {
-	fail := func(err error) (func(*herorunv1alpha1.SessionStatus), bool) {
+func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Session) (func(*herorunv1alpha1.SessionStatus), runState) {
+	fail := func(err error) (func(*herorunv1alpha1.SessionStatus), runState) {
 		deadlineExceeded := errors.Is(err, context.DeadlineExceeded) || r.deadlinePassed(obj)
 		if !deadlineExceeded && isCanceled(err) {
 			scoped.Log(ctx).V(1).Info("session interrupted by cancellation; will resume", "session", obj.Name, "error", err)
-			return nil, true
+			return nil, runCanceled
 		}
-		return func(st *herorunv1alpha1.SessionStatus) { applyOutcome(st, err, nil, nil, deadlineExceeded) }, false
+		return func(st *herorunv1alpha1.SessionStatus) { applyOutcome(st, err, nil, nil, deadlineExceeded) }, runTerminal
 	}
 	toolset := cmp.Or(obj.Spec.Toolset, r.opts.DefaultToolset)
 	harness, err := r.opts.HarnessFactory(toolset)
@@ -303,7 +309,6 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 		extra = append(extra, prTool)
 	}
 	if obj.Spec.RunID != "" {
-		seenStopped := make(map[string]bool)
 		extra = append(extra,
 			ao.NewStartSessionTool(func(toolCtx context.Context, task string) (string, error) {
 				return r.startChildSession(toolCtx, obj, task)
@@ -315,7 +320,7 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 				return r.sendMessage(toolCtx, obj, recipient, message)
 			}),
 			ao.NewWaitTool(func(toolCtx context.Context, req ao.WaitRequest) (string, error) {
-				return r.waitForEvent(toolCtx, obj, seenStopped, req)
+				return r.waitForEvent(toolCtx, obj, sess, req)
 			}),
 		)
 		harness = harness.WithMessageSource(func(msgCtx context.Context, s *session.Session) error {
@@ -382,17 +387,20 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 			break
 		}
 	}
+	if errors.Is(err, session.ErrSessionWaiting) {
+		return nil, runWaiting
+	}
 	deadlineExceeded := err != nil && (errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(turnCtx.Err(), context.DeadlineExceeded) ||
 		r.deadlinePassed(obj))
 	if err != nil && !deadlineExceeded && isCanceled(err) {
 		scoped.Log(ctx).V(1).Info("session turn interrupted by cancellation; will resume", "session", obj.Name, "error", err)
-		return nil, true
+		return nil, runCanceled
 	}
 	return func(st *herorunv1alpha1.SessionStatus) {
 		r.recordMetrics(st, sess, model)
 		applyOutcome(st, err, prTool, finishTool, deadlineExceeded)
-	}, false
+	}, runTerminal
 }
 
 func (r *Reconciler) deliverPendingMessages(ctx context.Context, obj *herorunv1alpha1.Session, sess *session.Session) error {
@@ -511,7 +519,6 @@ func (r *Reconciler) sendMessage(ctx context.Context, sender *herorunv1alpha1.Se
 	if err := r.opts.Client.Create(ctx, msg); err != nil {
 		return fmt.Errorf("creating session message: %w", err)
 	}
-	r.wakeWaiter(types.NamespacedName{Namespace: target.Namespace, Name: target.Name})
 	return nil
 }
 
@@ -653,7 +660,7 @@ func buildWaitFor(now time.Time, obj *herorunv1alpha1.Session, req ao.WaitReques
 	return wf, cappedByDeadline, nil
 }
 
-func (r *Reconciler) waitForEvent(ctx context.Context, obj *herorunv1alpha1.Session, seenStopped map[string]bool, req ao.WaitRequest) (string, error) {
+func (r *Reconciler) waitForEvent(ctx context.Context, obj *herorunv1alpha1.Session, sess *session.Session, req ao.WaitRequest) (string, error) {
 	if obj.Spec.RunID == "" {
 		return "", errors.New("cannot call wait: session belongs to no run")
 	}
@@ -668,93 +675,92 @@ func (r *Reconciler) waitForEvent(ctx context.Context, obj *herorunv1alpha1.Sess
 	if err != nil {
 		return "", err
 	}
-
-	var timerCh <-chan time.Time
-	if wf.WakeAt != nil {
-		waitDur := wf.WakeAt.Time.Sub(now)
-		if waitDur <= 0 {
-			if cappedByDeadline {
-				return "Wait ended: run deadline passed.", nil
-			}
-			return fmt.Sprintf("Wait ended: wakeup time %s already passed.", wf.WakeAt.UTC().Format(time.RFC3339)), nil
+	if wf.WakeAt != nil && !wf.WakeAt.Time.After(now) {
+		if cappedByDeadline {
+			return "Wait ended: run deadline passed.", nil
 		}
-		timer := time.NewTimer(waitDur)
-		defer timer.Stop()
-		timerCh = timer.C
+		return fmt.Sprintf("Wait ended: wakeup time %s already passed.", wf.WakeAt.UTC().Format(time.RFC3339)), nil
 	}
-
-	key := types.NamespacedName{Namespace: obj.Namespace, Name: obj.Name}
-	setPhase := func(phase herorunv1alpha1.SessionPhase, waitFor *herorunv1alpha1.SessionWaitFor) {
-		if err := r.updateStatus(ctx, obj, func(st *herorunv1alpha1.SessionStatus, _ metav1.Time) {
-			st.Phase, st.WaitFor = phase, waitFor.DeepCopy()
-			if waitFor != nil && waitFor.WakeAt != nil {
-				st.WaitingUntil = waitFor.WakeAt.DeepCopy()
-			} else {
-				st.WaitingUntil = nil
-			}
-		}); err != nil {
-			scoped.Log(ctx).V(1).Info("failed to update Session wait status", "session", obj.Name, "phase", phase, "error", err)
-		}
+	msg, ready, err := r.checkWaitEvents(ctx, obj, wf, seenStoppedChildren(sess.Messages()))
+	if err != nil || ready {
+		return msg, err
 	}
-	waiting := false
-	defer func() {
-		if waiting && ctx.Err() == nil {
-			setPhase(herorunv1alpha1.SessionPhaseRunning, nil)
-		}
-	}()
-
-	for {
-		ch := r.waitChan(key)
-		msg, ready, err := r.checkWaitEvents(ctx, obj, seenStopped)
-		if err != nil || ready {
-			r.clearWaiter(key, ch)
-			return msg, err
-		}
-		if !waiting {
-			waiting = true
-			setPhase(herorunv1alpha1.SessionPhaseWaiting, wf)
-		}
-		select {
-		case <-ctx.Done():
-			r.clearWaiter(key, ch)
-			return "", ctx.Err()
-		case <-ch:
-		case <-timerCh:
-			r.clearWaiter(key, ch)
-			if cappedByDeadline {
-				return "Wait ended: run deadline passed.", nil
-			}
-			if req.Timeout > 0 && req.Until.IsZero() && req.Cron == "" {
-				return fmt.Sprintf("Timed out after %s with no new messages or stopped child sessions.", req.Timeout), nil
-			}
-			return fmt.Sprintf("Timed out at %s with no new messages or stopped child sessions.", wf.WakeAt.UTC().Format(time.RFC3339)), nil
-		}
+	if err := r.updateStatus(ctx, obj, func(st *herorunv1alpha1.SessionStatus, _ metav1.Time) {
+		st.Phase, st.WaitFor = herorunv1alpha1.SessionPhaseWaiting, wf.DeepCopy()
+		st.WaitingUntil = wf.WakeAt.DeepCopy()
+	}); err != nil {
+		return "", fmt.Errorf("updating Session wait status: %w", err)
 	}
+	return "", session.ErrSessionWaiting
 }
 
-func (r *Reconciler) checkWaitEvents(ctx context.Context, parent *herorunv1alpha1.Session, seen map[string]bool) (string, bool, error) {
-	pending, err := r.listPendingMessages(ctx, parent)
-	if err != nil {
-		return "", false, fmt.Errorf("checking pending messages: %w", err)
+func (r *Reconciler) checkOrResumeWait(ctx context.Context, obj *herorunv1alpha1.Session) (bool, reconcile.Result, error) {
+	msgs, _, err := r.opts.SessionStore.LoadSession(ctx, obj.Name)
+	if err != nil && !errors.Is(err, session.ErrNotFound) {
+		return false, reconcile.Result{}, fmt.Errorf("loading session transcript: %w", err)
 	}
-	var list herorunv1alpha1.SessionList
-	if err := r.opts.Client.List(ctx, &list, client.InNamespace(parent.Namespace)); err != nil {
-		return "", false, fmt.Errorf("checking child sessions: %w", err)
+	wf := obj.Status.WaitFor
+	wakeMsg, ready, err := r.checkWaitEvents(ctx, obj, wf, seenStoppedChildren(msgs))
+	if err != nil {
+		return false, reconcile.Result{}, err
+	}
+	if !ready {
+		now := r.opts.Clock().UTC()
+		if wf.WakeAt != nil && !wf.WakeAt.Time.After(now) {
+			wakeMsg = fmt.Sprintf("Timed out at %s with no new messages or stopped child sessions.", wf.WakeAt.UTC().Format(time.RFC3339))
+			ready = true
+		}
+	}
+	if !ready {
+		return false, r.waitRequeueResult(obj), nil
+	}
+	if callID := pendingWaitToolCallID(msgs); callID != "" {
+		msg := llm.Message{Role: "tool", ToolCallID: callID, Content: &wakeMsg}
+		if err := r.opts.SessionStore.AppendMessages(ctx, obj.Name, msg); err != nil {
+			return false, reconcile.Result{}, fmt.Errorf("appending wait tool result: %w", err)
+		}
+	}
+	return true, reconcile.Result{}, nil
+}
+
+func (r *Reconciler) waitRequeueResult(obj *herorunv1alpha1.Session) reconcile.Result {
+	var wakeAt time.Time
+	if obj.Status.WaitFor != nil && obj.Status.WaitFor.WakeAt != nil {
+		wakeAt = obj.Status.WaitFor.WakeAt.Time
+	} else if obj.Spec.Deadline != nil {
+		wakeAt = obj.Spec.Deadline.Time
+	} else {
+		return reconcile.Result{}
+	}
+	return reconcile.Result{RequeueAfter: max(wakeAt.Sub(r.opts.Clock().UTC()), time.Millisecond)}
+}
+
+func (r *Reconciler) checkWaitEvents(ctx context.Context, parent *herorunv1alpha1.Session, wf *herorunv1alpha1.SessionWaitFor, seen map[string]bool) (string, bool, error) {
+	var pending []herorunv1alpha1.SessionMessage
+	if wf == nil || wf.Messages {
+		var err error
+		pending, err = r.listPendingMessages(ctx, parent)
+		if err != nil {
+			return "", false, fmt.Errorf("checking pending messages: %w", err)
+		}
 	}
 	var stopped []string
-	for i := range list.Items {
-		c := &list.Items[i]
-		if c.Spec.RunID == parent.Spec.RunID && c.Spec.Parent == parent.Name && c.Status.Phase.IsTerminal() && !seen[c.Name] {
-			stopped = append(stopped, c.Name)
+	if wf == nil || wf.ChildSessions {
+		var list herorunv1alpha1.SessionList
+		if err := r.opts.Client.List(ctx, &list, client.InNamespace(parent.Namespace)); err != nil {
+			return "", false, fmt.Errorf("checking child sessions: %w", err)
+		}
+		for i := range list.Items {
+			c := &list.Items[i]
+			if c.Spec.RunID == parent.Spec.RunID && c.Spec.Parent == parent.Name && c.Status.Phase.IsTerminal() && !seen[c.Name] {
+				stopped = append(stopped, c.Name)
+			}
 		}
 	}
 	if len(pending) == 0 && len(stopped) == 0 {
 		return "", false, nil
 	}
 	slices.Sort(stopped)
-	for _, name := range stopped {
-		seen[name] = true
-	}
 	var parts []string
 	if len(pending) > 0 {
 		parts = append(parts, "A message arrived.")
@@ -767,9 +773,71 @@ func (r *Reconciler) checkWaitEvents(ctx context.Context, parent *herorunv1alpha
 	return strings.Join(parts, " "), true, nil
 }
 
+func pendingWaitToolCallID(msgs []llm.Message) string {
+	lastAssistantIdx := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "assistant" {
+			lastAssistantIdx = i
+			break
+		}
+		if msgs[i].Role == "user" {
+			break
+		}
+	}
+	if lastAssistantIdx < 0 {
+		return ""
+	}
+	existing := make(map[string]bool)
+	for j := lastAssistantIdx + 1; j < len(msgs); j++ {
+		if msgs[j].Role == "tool" && msgs[j].ToolCallID != "" {
+			existing[msgs[j].ToolCallID] = true
+		}
+	}
+	for _, tc := range msgs[lastAssistantIdx].ToolCalls {
+		if tc.Function.Name == "wait" && tc.ID != "" && !existing[tc.ID] {
+			return tc.ID
+		}
+	}
+	return ""
+}
+
+func seenStoppedChildren(msgs []llm.Message) map[string]bool {
+	waitIDs := make(map[string]bool)
+	for _, m := range msgs {
+		if m.Role == "assistant" {
+			for _, tc := range m.ToolCalls {
+				if tc.Function.Name == "wait" {
+					waitIDs[tc.ID] = true
+				}
+			}
+		}
+	}
+	seen := make(map[string]bool)
+	for _, m := range msgs {
+		if m.Role != "tool" || !waitIDs[m.ToolCallID] || m.Content == nil {
+			continue
+		}
+		text := *m.Content
+		if _, rest, ok := strings.Cut(text, "Child session "); ok {
+			if name, _, ok := strings.Cut(rest, " stopped."); ok && name != "" {
+				seen[name] = true
+			}
+		}
+		if _, rest, ok := strings.Cut(text, "Child sessions stopped: "); ok {
+			if list, _, ok := strings.Cut(rest, "."); ok {
+				for name := range strings.SplitSeq(list, ",") {
+					if name = strings.TrimSpace(name); name != "" {
+						seen[name] = true
+					}
+				}
+			}
+		}
+	}
+	return seen
+}
+
 func (r *Reconciler) handleTerminal(ctx context.Context, obj *herorunv1alpha1.Session) error {
 	r.releaseRunBudgetIfRoot(obj)
-	r.wakeParent(obj)
 	return r.cancelChildren(ctx, obj)
 }
 
@@ -806,9 +874,6 @@ func (r *Reconciler) cancelChildren(ctx context.Context, parent *herorunv1alpha1
 			continue
 		}
 		r.cancelActive(types.NamespacedName{Namespace: child.Namespace, Name: child.Name})
-		if child.Spec.Parent != parent.Name {
-			r.wakeParent(&child)
-		}
 	}
 	return firstErr
 }
@@ -834,40 +899,6 @@ func (r *Reconciler) cancelActive(key types.NamespacedName) {
 	if h != nil {
 		(*h)()
 	}
-}
-
-func (r *Reconciler) waitChan(key types.NamespacedName) <-chan struct{} {
-	r.handlesMu.Lock()
-	defer r.handlesMu.Unlock()
-	if ch := r.waiters[key]; ch != nil {
-		return ch
-	}
-	ch := make(chan struct{})
-	r.waiters[key] = ch
-	return ch
-}
-
-func (r *Reconciler) clearWaiter(key types.NamespacedName, ch <-chan struct{}) {
-	r.handlesMu.Lock()
-	if r.waiters[key] == ch {
-		delete(r.waiters, key)
-	}
-	r.handlesMu.Unlock()
-}
-
-func (r *Reconciler) wakeParent(obj *herorunv1alpha1.Session) {
-	if obj.Spec.Parent != "" {
-		r.wakeWaiter(types.NamespacedName{Namespace: obj.Namespace, Name: obj.Spec.Parent})
-	}
-}
-
-func (r *Reconciler) wakeWaiter(key types.NamespacedName) {
-	r.handlesMu.Lock()
-	if ch := r.waiters[key]; ch != nil {
-		delete(r.waiters, key)
-		close(ch)
-	}
-	r.handlesMu.Unlock()
 }
 
 func (r *Reconciler) newSessionMessageName(targetName string) (string, error) {

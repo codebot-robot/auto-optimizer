@@ -2004,34 +2004,32 @@ func TestReconcile_StartSessionAndDepthLimit(t *testing.T) {
 			}
 		})
 
-		rootDone := make(chan error, 1)
-		go func() {
-			_, err := env.reconciler.Reconcile(t.Context(), reconcile.Request{
-				NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: root.Name},
-			})
-			rootDone <- err
-		}()
+		rootReq := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: root.Name}}
+		res, err := env.reconciler.Reconcile(t.Context(), rootReq)
+		if err != nil {
+			t.Fatalf("Reconcile root (yield): %v", err)
+		}
+		if res.RequeueAfter <= 0 {
+			t.Fatalf("Reconcile root RequeueAfter = %v, want > 0 while waiting for child", res.RequeueAfter)
+		}
+		if cur := env.getSession(t, root.Name); cur.Status.Phase != herorunv1alpha1.SessionPhaseWaiting {
+			t.Fatalf("root phase = %q, want Waiting", cur.Status.Phase)
+		}
 
-		// Wait until child Session is created by root's start_session call.
+		// Find child Session created by root's start_session call.
 		var child herorunv1alpha1.Session
-		deadlineWait := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadlineWait) {
-			var list herorunv1alpha1.SessionList
-			if err := env.client.List(t.Context(), &list, client.InNamespace("ao-sandboxes")); err == nil {
-				for i := range list.Items {
-					if list.Items[i].Spec.Parent == root.Name {
-						child = list.Items[i]
-						break
-					}
-				}
-			}
-			if child.Name != "" {
+		var list herorunv1alpha1.SessionList
+		if err := env.client.List(t.Context(), &list, client.InNamespace("ao-sandboxes")); err != nil {
+			t.Fatalf("List sessions: %v", err)
+		}
+		for i := range list.Items {
+			if list.Items[i].Spec.Parent == root.Name {
+				child = list.Items[i]
 				break
 			}
-			time.Sleep(5 * time.Millisecond)
 		}
 		if child.Name == "" {
-			t.Fatal("timed out waiting for child Session to be created")
+			t.Fatal("expected child Session to be created")
 		}
 
 		// Verify child Session metadata, owner ref, and spec.
@@ -2058,14 +2056,6 @@ func TestReconcile_StartSessionAndDepthLimit(t *testing.T) {
 			t.Errorf("child Deadline = %v, want %v", child.Spec.Deadline, deadline)
 		}
 
-		// Wait until root finishes start_session and enters Waiting before reconciling child.
-		for time.Now().Before(deadlineWait) {
-			if env.getSession(t, root.Name).Status.Phase == herorunv1alpha1.SessionPhaseWaiting {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-
 		// Verify session_started event was appended to StateStore.
 		repoKey, err := state.ParseRepoURL(repoURL)
 		if err != nil {
@@ -2085,15 +2075,15 @@ func TestReconcile_StartSessionAndDepthLimit(t *testing.T) {
 			t.Errorf("expected session_started event for child %s, got %+v", child.Name, events)
 		}
 
-		// Reconcile the child session; finishing it should wake root's wait.
+		// Reconcile the child session; then reconciling root resumes and completes.
 		childStarted <- child.Name
 		if _, err := env.reconciler.Reconcile(t.Context(), reconcile.Request{
 			NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: child.Name},
 		}); err != nil {
 			t.Fatalf("Reconcile child: %v", err)
 		}
-		if err := <-rootDone; err != nil {
-			t.Fatalf("Reconcile root: %v", err)
+		if _, err := env.reconciler.Reconcile(t.Context(), rootReq); err != nil {
+			t.Fatalf("Reconcile root (resume): %v", err)
 		}
 
 		if startReply != fmt.Sprintf("Started child session %s.", child.Name) {
@@ -2224,7 +2214,7 @@ func TestReconcile_ListSessions(t *testing.T) {
 }
 
 func TestReconcile_Wait(t *testing.T) {
-	t.Run("wakes on message without spending extra model turns and sets Waiting status", func(t *testing.T) {
+	t.Run("yields durably with RequeueAfter, skips LLM before WakeAt, and wakes on message across restart", func(t *testing.T) {
 		const runID = "run-wait-msg"
 		root := pendingSession("waitroot", herorunv1alpha1.SessionSpec{
 			RunID:         runID,
@@ -2256,44 +2246,54 @@ func TestReconcile_Wait(t *testing.T) {
 		}}
 
 		env := newTestEnv(t, fakeLLM, []client.Object{root, peer})
-		done := make(chan error, 1)
-		go func() {
-			_, err := env.reconciler.Reconcile(t.Context(), reconcile.Request{
-				NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: root.Name},
-			})
-			done <- err
-		}()
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: root.Name}}
 
-		// Wait until root enters Waiting phase with WaitFor and WaitingUntil populated.
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			cur := env.getSession(t, root.Name)
-			if cur.Status.Phase == herorunv1alpha1.SessionPhaseWaiting {
-				wf := cur.Status.WaitFor
-				if wf == nil || wf.WakeAt == nil || cur.Status.WaitingUntil == nil || !cur.Status.WaitingUntil.Equal(wf.WakeAt) {
-					t.Errorf("WaitFor=%+v WaitingUntil=%v, want matching WakeAt", wf, cur.Status.WaitingUntil)
-				} else if wf.Cron != "0 */6 * * *" || !wf.Messages || !wf.ChildSessions ||
-					!slices.Equal(wf.PullRequests, []herorunv1alpha1.PullRequestWait{{Repository: root.Spec.Repository, Number: 42}}) {
-					t.Errorf("unexpected WaitFor: %+v", wf)
-				}
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
+		res, err := env.reconciler.Reconcile(t.Context(), req)
+		if err != nil {
+			t.Fatalf("Reconcile (yield): %v", err)
 		}
-		if cur := env.getSession(t, root.Name); cur.Status.Phase != herorunv1alpha1.SessionPhaseWaiting {
-			t.Fatalf("root phase = %q, want Waiting", cur.Status.Phase)
+		if res.RequeueAfter != 5*time.Second {
+			t.Errorf("RequeueAfter = %v, want 5s", res.RequeueAfter)
+		}
+		cur := env.getSession(t, root.Name)
+		if cur.Status.Phase != herorunv1alpha1.SessionPhaseWaiting {
+			t.Fatalf("phase = %q, want Waiting", cur.Status.Phase)
+		}
+		wf := cur.Status.WaitFor
+		if wf == nil || wf.WakeAt == nil || cur.Status.WaitingUntil == nil || !cur.Status.WaitingUntil.Equal(wf.WakeAt) {
+			t.Fatalf("WaitFor=%+v WaitingUntil=%v, want matching WakeAt", wf, cur.Status.WaitingUntil)
+		}
+		if wf.Cron != "0 */6 * * *" || !wf.Messages || !wf.ChildSessions ||
+			!slices.Equal(wf.PullRequests, []herorunv1alpha1.PullRequestWait{{Repository: root.Spec.Repository, Number: 42}}) {
+			t.Errorf("unexpected WaitFor: %+v", wf)
 		}
 
-		// Sending a SessionMessage wakes waitroot immediately.
+		// Subsequent Reconcile before WakeAt with no events returns remaining RequeueAfter without calling LLM.
+		env.now = env.now.Add(2 * time.Second)
+		res, err = env.reconciler.Reconcile(t.Context(), req)
+		if err != nil {
+			t.Fatalf("Reconcile (still waiting): %v", err)
+		}
+		if res.RequeueAfter != 3*time.Second {
+			t.Errorf("RequeueAfter before WakeAt = %v, want 3s", res.RequeueAfter)
+		}
+		if fakeLLM.calls != 1 {
+			t.Fatalf("LLM calls while waiting = %d, want 1", fakeLLM.calls)
+		}
+
+		// Deliver a SessionMessage and reconcile with a fresh Reconciler (simulating control-plane restart).
 		if err := env.reconciler.sendMessage(t.Context(), peer, root.Name, "benchmark ready"); err != nil {
 			t.Fatalf("sendMessage: %v", err)
 		}
-		if err := <-done; err != nil {
-			t.Fatalf("Reconcile root: %v", err)
+		fresh, err := NewReconciler(env.reconciler.opts)
+		if err != nil {
+			t.Fatalf("NewReconciler (fresh): %v", err)
 		}
-
+		if res, err = fresh.Reconcile(t.Context(), req); err != nil || res != (reconcile.Result{}) {
+			t.Fatalf("fresh Reconcile = (%+v, %v), want empty result and nil error", res, err)
+		}
 		if fakeLLM.calls != 2 {
-			t.Errorf("LLM calls = %d, want 2 (no extra turns spent while waiting)", fakeLLM.calls)
+			t.Errorf("LLM calls = %d, want 2", fakeLLM.calls)
 		}
 		if waitToolResult != "A message arrived." {
 			t.Errorf("wait tool result = %q, want %q", waitToolResult, "A message arrived.")
@@ -2307,89 +2307,172 @@ func TestReconcile_Wait(t *testing.T) {
 		}
 	})
 
-	t.Run("wakes only on direct child terminal phase, reports once, and respects timeout and deadline", func(t *testing.T) {
+	t.Run("wakes on WakeAt timeout across restart and omits RequeueAfter for PR-only wait", func(t *testing.T) {
+		const runID = "run-wait-timeout"
+		root := pendingSession("waittimeout", herorunv1alpha1.SessionSpec{
+			RunID:         runID,
+			Repository:    "https://github.com/gke-labs/test-repo",
+			InitialPrompt: "Wait for timeout then PR.",
+		})
+		root.UID = "waittimeout-uid"
+		peer := pendingSession("waitpeer2", herorunv1alpha1.SessionSpec{RunID: runID})
+
+		var firstWaitResult, secondWaitResult string
+		fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			toolCallReply("call-w-1", "wait", map[string]any{"timeout": "1h"}),
+			func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+				for _, m := range req.Messages {
+					if m.Role == "tool" && m.ToolCallID == "call-w-1" && m.Content != nil {
+						firstWaitResult = *m.Content
+					}
+				}
+				return toolCallReply("call-w-2", "wait", map[string]any{"pull_requests": []int{7}})(ctx, req)
+			},
+			func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+				for _, m := range req.Messages {
+					if m.Role == "tool" && m.ToolCallID == "call-w-2" && m.Content != nil {
+						secondWaitResult = *m.Content
+					}
+				}
+				return textReply("All done.")(ctx, req)
+			},
+		}}
+
+		env := newTestEnv(t, fakeLLM, []client.Object{root, peer})
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: root.Name}}
+
+		res, err := env.reconciler.Reconcile(t.Context(), req)
+		if err != nil || res.RequeueAfter != time.Hour {
+			t.Fatalf("first Reconcile = (%+v, %v), want RequeueAfter=1h", res, err)
+		}
+
+		// Advance clock past WakeAt and resume with a fresh Reconciler.
+		env.now = env.now.Add(time.Hour)
+		fresh, err := NewReconciler(env.reconciler.opts)
+		if err != nil {
+			t.Fatalf("NewReconciler: %v", err)
+		}
+		res, err = fresh.Reconcile(t.Context(), req)
+		if err != nil || res != (reconcile.Result{}) {
+			t.Fatalf("PR-only wait Reconcile = (%+v, %v), want empty result (WakeAt nil)", res, err)
+		}
+		if !strings.Contains(firstWaitResult, "Timed out at") {
+			t.Errorf("firstWaitResult = %q, want Timed out at ...", firstWaitResult)
+		}
+		cur := env.getSession(t, root.Name)
+		if cur.Status.Phase != herorunv1alpha1.SessionPhaseWaiting || cur.Status.WaitFor == nil || cur.Status.WaitFor.WakeAt != nil {
+			t.Fatalf("PR-only status = %+v, want Waiting with nil WakeAt", cur.Status)
+		}
+
+		// Reconciling again with no events returns empty result without calling LLM.
+		if res, err = fresh.Reconcile(t.Context(), req); err != nil || res != (reconcile.Result{}) {
+			t.Fatalf("idle PR-only Reconcile = (%+v, %v), want empty result", res, err)
+		}
+		if fakeLLM.calls != 2 {
+			t.Fatalf("LLM calls = %d, want 2", fakeLLM.calls)
+		}
+
+		// Message wakes the PR-only wait and finishes cleanly.
+		if err := fresh.sendMessage(t.Context(), peer, root.Name, "pr merged"); err != nil {
+			t.Fatalf("sendMessage: %v", err)
+		}
+		if res, err = fresh.Reconcile(t.Context(), req); err != nil || res != (reconcile.Result{}) {
+			t.Fatalf("final Reconcile = (%+v, %v), want empty result", res, err)
+		}
+		if secondWaitResult != "A message arrived." {
+			t.Errorf("secondWaitResult = %q, want A message arrived.", secondWaitResult)
+		}
+		if got := env.getSession(t, root.Name); got.Status.Phase != herorunv1alpha1.SessionPhaseSucceeded {
+			t.Errorf("final phase = %q, want Succeeded", got.Status.Phase)
+		}
+	})
+
+	t.Run("wakes only on direct child terminal phase, reports once across restart, and respects deadline", func(t *testing.T) {
 		const runID = "run-wait-child"
-		root := pendingSession("wparent", herorunv1alpha1.SessionSpec{RunID: runID})
+		t0 := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+		dl := metav1.NewTime(t0.Add(10 * time.Second))
+		root := pendingSession("wparent", herorunv1alpha1.SessionSpec{RunID: runID, InitialPrompt: "Wait for children.", Deadline: &dl})
 		childA := pendingSession("wchilda", herorunv1alpha1.SessionSpec{RunID: runID, Parent: root.Name, Ancestors: []string{root.Name}, InitialPrompt: "A"})
 		childB := pendingSession("wchildb", herorunv1alpha1.SessionSpec{RunID: runID, Parent: root.Name, Ancestors: []string{root.Name}, InitialPrompt: "B"})
 		grandchild := pendingSession("wgrand", herorunv1alpha1.SessionSpec{RunID: runID, Parent: childA.Name, Ancestors: []string{root.Name, childA.Name}, InitialPrompt: "G"})
 
-		fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
-			textReply("Done."),
+		var firstWaitResult string
+		routerLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+				var prompt string
+				for _, m := range req.Messages {
+					if m.Role == "user" && m.Content != nil {
+						prompt = *m.Content
+						break
+					}
+				}
+				if prompt != "Wait for children." {
+					return textReply("Done.")(ctx, req)
+				}
+				for _, m := range req.Messages {
+					if m.Role == "tool" && m.ToolCallID == "call-wc-1" && m.Content != nil {
+						firstWaitResult = *m.Content
+						return toolCallReply("call-wc-2", "wait", map[string]any{"timeout": "30s"})(ctx, req)
+					}
+				}
+				return toolCallReply("call-wc-1", "wait", map[string]any{"timeout": "5s"})(ctx, req)
+			},
 		}}
-		env := newTestEnv(t, fakeLLM, []client.Object{root, childA, childB, grandchild})
+		env := newTestEnv(t, routerLLM, []client.Object{root, childA, childB, grandchild})
+		rootReq := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: root.Name}}
 
-		seen := make(map[string]bool)
-		type res struct {
-			out string
-			err error
+		// Root yields on first wait.
+		res, err := env.reconciler.Reconcile(t.Context(), rootReq)
+		if err != nil || res.RequeueAfter != 5*time.Second {
+			t.Fatalf("first root Reconcile = (%+v, %v), want RequeueAfter=5s", res, err)
 		}
-		parentRes := make(chan res, 1)
-		childARes := make(chan res, 1)
-		go func() {
-			out, err := env.reconciler.waitForEvent(t.Context(), root, seen, ao.WaitRequest{Timeout: 5 * time.Second})
-			parentRes <- res{out, err}
-		}()
-		go func() {
-			out, err := env.reconciler.waitForEvent(t.Context(), childA, make(map[string]bool), ao.WaitRequest{Timeout: 60 * time.Millisecond})
-			childARes <- res{out, err}
-		}()
 
-		// Wait briefly for both waiters to arm.
-		time.Sleep(15 * time.Millisecond)
-
-		// Reconciling childB wakes wparent (direct child) but NOT wchilda (sibling).
+		// Reconciling direct childB wakes root across a fresh Reconciler; root calls wait again (capped to deadline).
 		if _, err := env.reconciler.Reconcile(t.Context(), reconcile.Request{
 			NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: childB.Name},
 		}); err != nil {
 			t.Fatalf("Reconcile childB: %v", err)
 		}
-		select {
-		case r := <-parentRes:
-			if r.err != nil || r.out != "Child session wchildb stopped." {
-				t.Fatalf("parent wait = (%q, %v), want Child session wchildb stopped.", r.out, r.err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for wparent to wake on childB")
+		fresh, err := NewReconciler(env.reconciler.opts)
+		if err != nil {
+			t.Fatalf("NewReconciler: %v", err)
 		}
-		select {
-		case r := <-childARes:
-			if r.err != nil || !strings.Contains(r.out, "Timed out") {
-				t.Fatalf("childA wait = (%q, %v), want timeout", r.out, r.err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for childA timeout")
+		res, err = fresh.Reconcile(t.Context(), rootReq)
+		if err != nil || res.RequeueAfter != 10*time.Second {
+			t.Fatalf("second root Reconcile = (%+v, %v), want RequeueAfter=10s (capped by deadline)", res, err)
+		}
+		if firstWaitResult != "Child session wchildb stopped." {
+			t.Errorf("firstWaitResult = %q, want Child session wchildb stopped.", firstWaitResult)
 		}
 
-		// Reconciling grandchild does NOT wake wparent (not a direct child), and childB is not reported twice.
-		if _, err := env.reconciler.Reconcile(t.Context(), reconcile.Request{
+		// Reconciling grandchild does NOT wake root, and childB is not reported a second time.
+		if _, err := fresh.Reconcile(t.Context(), reconcile.Request{
 			NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: grandchild.Name},
 		}); err != nil {
 			t.Fatalf("Reconcile grandchild: %v", err)
 		}
-		out, err := env.reconciler.waitForEvent(t.Context(), root, seen, ao.WaitRequest{Timeout: 30 * time.Millisecond})
-		if err != nil || !strings.Contains(out, "Timed out") {
-			t.Fatalf("second wait = (%q, %v), want timeout (no repeat of childB, no grandchild wake)", out, err)
+		callsBefore := routerLLM.calls
+		env.now = env.now.Add(2 * time.Second)
+		res, err = fresh.Reconcile(t.Context(), rootReq)
+		if err != nil || res.RequeueAfter != 8*time.Second {
+			t.Fatalf("root Reconcile after grandchild = (%+v, %v), want RequeueAfter=8s", res, err)
+		}
+		if routerLLM.calls != callsBefore {
+			t.Errorf("LLM called %d times after grandchild stopped, want 0", routerLLM.calls-callsBefore)
 		}
 
-		// Deadline capping: remaining time shorter than requested timeout returns deadline message.
-		dl := metav1.NewTime(env.now.Add(30 * time.Millisecond))
-		root.Spec.Deadline = &dl
-		start := time.Now()
-		out, err = env.reconciler.waitForEvent(t.Context(), root, seen, ao.WaitRequest{Timeout: 10 * time.Second})
-		if err != nil || out != "Wait ended: run deadline passed." {
-			t.Fatalf("deadline-capped wait = (%q, %v), want Wait ended: run deadline passed.", out, err)
+		// Passing spec.deadline fails the waiting session with DeadlineExceeded without calling LLM.
+		env.now = dl.Time
+		res, err = fresh.Reconcile(t.Context(), rootReq)
+		if err != nil || res != (reconcile.Result{}) {
+			t.Fatalf("deadline Reconcile = (%+v, %v), want empty result", res, err)
 		}
-		if elapsed := time.Since(start); elapsed > time.Second {
-			t.Errorf("deadline-capped wait took %v, expected ~30ms", elapsed)
+		if routerLLM.calls != callsBefore {
+			t.Errorf("LLM called after deadline passed")
 		}
-
-		// Already-passed deadline returns immediately.
-		past := metav1.NewTime(env.now.Add(-time.Second))
-		root.Spec.Deadline = &past
-		out, err = env.reconciler.waitForEvent(t.Context(), root, seen, ao.WaitRequest{Timeout: 10 * time.Second})
-		if err != nil || out != "Wait ended: run deadline passed." {
-			t.Fatalf("past-deadline wait = (%q, %v), want Wait ended: run deadline passed.", out, err)
+		final := env.getSession(t, root.Name)
+		if final.Status.Phase != herorunv1alpha1.SessionPhaseFailed || final.Status.Outcome != herorunv1alpha1.SessionOutcomeDeadlineExceeded || final.Status.WaitFor != nil || final.Status.WaitingUntil != nil {
+			t.Errorf("final status = %+v, want Failed/DeadlineExceeded with nil wait fields", final.Status)
 		}
 	})
 
@@ -2432,48 +2515,30 @@ func TestReconcile_Wait(t *testing.T) {
 		}
 	})
 
-	t.Run("watch predicates wake waiters on child terminal transition and message creation", func(t *testing.T) {
+	t.Run("watch predicates enqueue parent on child terminal transition and message creation", func(t *testing.T) {
 		env := newTestEnv(t, &scriptedLLM{}, nil)
-		parentKey := types.NamespacedName{Namespace: "ao-sandboxes", Name: "predparent"}
 		childPred := env.reconciler.childSessionPredicate()
 		msgPred := env.reconciler.sessionMessagePredicate()
 
-		// Non-terminal child update does not trigger reconcile or wake parent.
-		ch := env.reconciler.waitChan(parentKey)
+		// Non-terminal child update does not trigger reconcile.
 		oldChild := pendingSession("predchild", herorunv1alpha1.SessionSpec{Parent: "predparent"})
 		runningChild := oldChild.DeepCopy()
 		runningChild.Status.Phase = herorunv1alpha1.SessionPhaseRunning
 		if childPred.Update(event.UpdateEvent{ObjectOld: oldChild, ObjectNew: runningChild}) {
 			t.Errorf("non-terminal child update should not pass childSessionPredicate")
 		}
-		select {
-		case <-ch:
-			t.Fatal("non-terminal child update should not wake parent")
-		default:
-		}
 
-		// Terminal child update passes predicate and wakes parent.
+		// Terminal child update passes predicate so Owns(&Session{}) enqueues parent.
 		doneChild := runningChild.DeepCopy()
 		doneChild.Status.Phase = herorunv1alpha1.SessionPhaseSucceeded
 		if !childPred.Update(event.UpdateEvent{ObjectOld: runningChild, ObjectNew: doneChild}) {
 			t.Errorf("terminal child update should pass childSessionPredicate")
 		}
-		select {
-		case <-ch:
-		default:
-			t.Fatal("terminal child update did not wake parent waiter")
-		}
 
-		// Undelivered SessionMessage creation passes predicate and wakes target waiter.
-		ch = env.reconciler.waitChan(parentKey)
+		// SessionMessage creation passes predicate so Owns(&SessionMessage{}) enqueues target.
 		msg := newSessionMessage("predmsg", env.now, herorunv1alpha1.SessionMessageSpec{SessionName: "predparent", Text: "hi"})
 		if !msgPred.Create(event.CreateEvent{Object: msg}) {
 			t.Errorf("SessionMessage create should pass sessionMessagePredicate")
-		}
-		select {
-		case <-ch:
-		default:
-			t.Fatal("SessionMessage create did not wake target waiter")
 		}
 	})
 }
@@ -2493,7 +2558,6 @@ func TestReconcile_CascadingCancellation(t *testing.T) {
 
 		activeEntered := make(chan struct{})
 		activeCtxCanceled := make(chan struct{})
-		waitingEntered := make(chan struct{})
 
 		// Route LLM behavior by initial prompt so concurrent reconciles are deterministic.
 		routerLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
@@ -2512,7 +2576,6 @@ func TestReconcile_CascadingCancellation(t *testing.T) {
 					close(activeCtxCanceled)
 					return nil, ctx.Err()
 				case "Block in wait.":
-					close(waitingEntered)
 					return toolCallReply("call-w-casc", "wait", map[string]any{"timeout": "30s"})(ctx, req)
 				default:
 					return textReply("Parent done.")(ctx, req)
@@ -2522,35 +2585,30 @@ func TestReconcile_CascadingCancellation(t *testing.T) {
 
 		env := newTestEnv(t, routerLLM, []client.Object{parent, activeChild, waitingChild, pendingChild, grandchild, doneChild, otherRun})
 
+		// waitingChild yields immediately without holding a goroutine.
+		res, err := env.reconciler.Reconcile(t.Context(), reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: waitingChild.Name},
+		})
+		if err != nil || res.RequeueAfter != 30*time.Second {
+			t.Fatalf("waitingChild Reconcile = (%+v, %v), want RequeueAfter=30s", res, err)
+		}
+		if cur := env.getSession(t, waitingChild.Name); cur.Status.Phase != herorunv1alpha1.SessionPhaseWaiting {
+			t.Fatalf("waitingChild phase = %q, want Waiting", cur.Status.Phase)
+		}
+
 		type recRes struct {
 			res reconcile.Result
 			err error
 		}
 		activeDone := make(chan recRes, 1)
-		waitingDone := make(chan recRes, 1)
 		go func() {
 			res, err := env.reconciler.Reconcile(t.Context(), reconcile.Request{
 				NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: activeChild.Name},
 			})
 			activeDone <- recRes{res, err}
 		}()
-		go func() {
-			res, err := env.reconciler.Reconcile(t.Context(), reconcile.Request{
-				NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: waitingChild.Name},
-			})
-			waitingDone <- recRes{res, err}
-		}()
 
 		<-activeEntered
-		<-waitingEntered
-		// Wait until waitingChild transitions to Waiting phase.
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			if env.getSession(t, waitingChild.Name).Status.Phase == herorunv1alpha1.SessionPhaseWaiting {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
 
 		// Parent finishes; cascading cancellation must cancel all non-terminal descendants.
 		if _, err := env.reconciler.Reconcile(t.Context(), reconcile.Request{
@@ -2564,21 +2622,13 @@ func TestReconcile_CascadingCancellation(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("active child context was not canceled when parent finished")
 		}
-		for _, tc := range []struct {
-			name string
-			ch   chan recRes
-		}{
-			{name: "activeChild", ch: activeDone},
-			{name: "waitingChild", ch: waitingDone},
-		} {
-			select {
-			case r := <-tc.ch:
-				if r.err != nil || r.res != (reconcile.Result{}) {
-					t.Errorf("%s Reconcile = (%+v, %v), want empty result and nil error", tc.name, r.res, r.err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatalf("timed out waiting for %s Reconcile to exit", tc.name)
+		select {
+		case r := <-activeDone:
+			if r.err != nil || r.res != (reconcile.Result{}) {
+				t.Errorf("activeChild Reconcile = (%+v, %v), want empty result and nil error", r.res, r.err)
 			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for activeChild Reconcile to exit")
 		}
 
 		for _, name := range []string{activeChild.Name, waitingChild.Name, pendingChild.Name, grandchild.Name} {
