@@ -2674,6 +2674,104 @@ func TestReconcile_Wait(t *testing.T) {
 			t.Errorf("final phase = %q, want Succeeded", got.Status.Phase)
 		}
 	})
+
+	t.Run("enqueues prEvents on PR update and stops after resume or termination", func(t *testing.T) {
+		const repoURL = "https://github.com/gke-labs/test-repo"
+		fakeForge := forge.NewFake()
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{Number: 42, State: "open", HeadSHA: "sha-v1"}})
+		poller := forge.NewPRPoller(forge.PRPollerOptions{
+			ForgeFor: func(string) (forge.Forge, error) { return fakeForge, nil },
+		})
+		if err := poller.PollRepo(t.Context(), repoURL); err != nil {
+			t.Fatalf("PollRepo: %v", err)
+		}
+
+		dl := metav1.NewTime(time.Date(2026, 11, 24, 12, 10, 0, 0, time.UTC))
+		sessResume := pendingSession("waitnotify", herorunv1alpha1.SessionSpec{
+			RunID: "run-pr-ev", Repository: repoURL, InitialPrompt: "Resume session.",
+		})
+		sessTerm := pendingSession("waitterm", herorunv1alpha1.SessionSpec{
+			RunID: "run-pr-ev", Repository: repoURL, InitialPrompt: "Terminate session.", Deadline: &dl,
+		})
+		routerLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+				for _, m := range req.Messages {
+					if m.Role == "tool" && m.ToolCallID == "call-w-ev" {
+						return toolCallReply("call-w-timer", "wait", map[string]any{"timeout": "1h"})(ctx, req)
+					}
+				}
+				return toolCallReply("call-w-ev", "wait", map[string]any{"pull_requests": []int{42}})(ctx, req)
+			},
+		}}
+		env := newTestEnv(t, routerLLM, []client.Object{sessResume, sessTerm}, func(opts *Options) {
+			opts.PRPoller = poller
+		})
+		drainEvents := func() []types.NamespacedName {
+			var got []types.NamespacedName
+			for {
+				select {
+				case ev := <-env.reconciler.prEvents:
+					got = append(got, client.ObjectKeyFromObject(ev.Object))
+				default:
+					return got
+				}
+			}
+		}
+
+		resumeReq := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: sessResume.Name}}
+		termReq := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: sessTerm.Name}}
+		for _, req := range []reconcile.Request{resumeReq, termReq} {
+			if _, err := env.reconciler.Reconcile(t.Context(), req); err != nil {
+				t.Fatalf("Reconcile(%s): %v", req.Name, err)
+			}
+		}
+
+		// Unchanged poll emits no events.
+		if err := poller.PollOnce(t.Context()); err != nil {
+			t.Fatalf("unchanged PollOnce: %v", err)
+		}
+		if got := drainEvents(); len(got) != 0 {
+			t.Fatalf("events on unchanged poll = %v, want none", got)
+		}
+
+		// PR update enqueues both waiting sessions.
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{Number: 42, State: "open", HeadSHA: "sha-v2"}})
+		if err := poller.PollOnce(t.Context()); err != nil {
+			t.Fatalf("updated PollOnce: %v", err)
+		}
+		wantBoth := []types.NamespacedName{resumeReq.NamespacedName, termReq.NamespacedName}
+		if got := drainEvents(); !slices.Equal(got, wantBoth) {
+			t.Fatalf("events after PR update = %v, want %v", got, wantBoth)
+		}
+
+		// Resuming waitnotify into a non-PR wait stops future PR events for it.
+		if _, err := env.reconciler.Reconcile(t.Context(), resumeReq); err != nil {
+			t.Fatalf("Reconcile resume: %v", err)
+		}
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{Number: 42, State: "open", HeadSHA: "sha-v3"}})
+		if err := poller.PollOnce(t.Context()); err != nil {
+			t.Fatalf("PollOnce after resume: %v", err)
+		}
+		if got := drainEvents(); !slices.Equal(got, []types.NamespacedName{termReq.NamespacedName}) {
+			t.Fatalf("events after waitnotify resumed = %v, want [%v]", got, termReq.NamespacedName)
+		}
+
+		// Reaching a terminal phase (deadline exceeded) stops future PR events for waitterm.
+		env.now = dl.Time
+		if _, err := env.reconciler.Reconcile(t.Context(), termReq); err != nil {
+			t.Fatalf("Reconcile terminal: %v", err)
+		}
+		if got := env.getSession(t, sessTerm.Name); got.Status.Phase != herorunv1alpha1.SessionPhaseFailed {
+			t.Fatalf("waitterm phase = %q, want Failed", got.Status.Phase)
+		}
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{Number: 42, State: "open", HeadSHA: "sha-v4"}})
+		if err := poller.PollOnce(t.Context()); err != nil {
+			t.Fatalf("PollOnce after terminal: %v", err)
+		}
+		if got := drainEvents(); len(got) != 0 {
+			t.Fatalf("events after terminal = %v, want none", got)
+		}
+	})
 }
 
 func TestReconcile_CascadingCancellation(t *testing.T) {
