@@ -1051,3 +1051,90 @@ func TestScheduler_StartRun(t *testing.T) {
 		t.Errorf("expected no 'by' in event data, got %v", events2[0].Data)
 	}
 }
+
+func TestScheduler_EternalGoal(t *testing.T) {
+	ctx := t.Context()
+	store := state.NewFileStore(t.TempDir())
+
+	repo := &state.Repo{
+		URL:           "https://github.com/gke-labs/example-repo",
+		Host:          "github.com",
+		Owner:         "gke-labs",
+		Name:          "example-repo",
+		DefaultBranch: "main",
+	}
+	if err := store.PutRepo(ctx, repo); err != nil {
+		t.Fatalf("PutRepo: %v", err)
+	}
+
+	goalRec := &state.GoalRecord{
+		Goal: &goals.Goal{
+			Name:     "always-on",
+			Body:     "Continuously improve repo",
+			Hash:     "hash-v1",
+			Schedule: "on-change",
+			Eternal:  true,
+		},
+		Hash:       "hash-v1",
+		BaseCommit: "commit-aaa",
+	}
+	if err := store.PutGoal(ctx, repo.Key(), goalRec); err != nil {
+		t.Fatalf("PutGoal: %v", err)
+	}
+
+	fakeForge := forge.NewFake()
+	fakeForge.SetPullRequests(repo.URL, []forge.PullRequest{
+		{Number: 1, Head: "auto-optimizer/always-on/run-0", State: "open", URL: repo.URL + "/pull/1"},
+	})
+
+	now := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
+	scheduler := newTestScheduler(t, SchedulerOptions{
+		Store:    store,
+		Clock:    func() time.Time { return now },
+		ForgeFor: func(string) (forge.Forge, error) { return fakeForge, nil },
+	})
+
+	// 1. Initial tick creates a Pending run with nil Deadline even with an open PR.
+	if err := scheduler.Tick(ctx); err != nil {
+		t.Fatalf("Tick 1: %v", err)
+	}
+	runs, err := scheduler.listRuns(ctx, repo)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("expected 1 run, got %d (err: %v)", len(runs), err)
+	}
+	if runs[0].Phase != state.PhasePending {
+		t.Errorf("run 1 phase = %s, want Pending", runs[0].Phase)
+	}
+	if runs[0].Deadline != nil {
+		t.Errorf("run 1 Deadline = %v, want nil", runs[0].Deadline)
+	}
+	if runs[0].Goal == nil || !runs[0].Goal.Eternal {
+		t.Errorf("run 1 Goal.Eternal = false, want true")
+	}
+
+	// 2. While run 1 is active, another tick does not create a second run.
+	now = now.Add(time.Minute)
+	if err := scheduler.Tick(ctx); err != nil {
+		t.Fatalf("Tick 2: %v", err)
+	}
+	runs, err = scheduler.listRuns(ctx, repo)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("expected still 1 run while active, got %d (err: %v)", len(runs), err)
+	}
+
+	// 3. Once run 1 terminates, tick schedules a new Pending run even on the same hash/commit and with an open PR.
+	runs[0].SetPhase(state.PhaseFailed, now)
+	saveTestHeroRun(t, ctx, scheduler.Orchestrator, runs[0])
+
+	now = now.Add(time.Minute)
+	if err := scheduler.Tick(ctx); err != nil {
+		t.Fatalf("Tick 3: %v", err)
+	}
+	runs, err = scheduler.listRuns(ctx, repo)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("expected 2 runs after prior eternal run terminated, got %d (err: %v)", len(runs), err)
+	}
+	if runs[1].Phase != state.PhasePending || runs[1].Deadline != nil {
+		t.Errorf("run 2 phase=%s deadline=%v, want Pending and nil", runs[1].Phase, runs[1].Deadline)
+	}
+}

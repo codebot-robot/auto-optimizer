@@ -50,6 +50,7 @@ type Goal struct {
 	Budget   *Budget  `json:"budget,omitempty"`
 	Schedule string   `json:"schedule,omitempty"`
 	Agents   []string `json:"agents,omitempty"`
+	Eternal  bool     `json:"eternal,omitempty"`
 }
 
 // Kind returns KindMetric if the goal has a Metric section, or KindJudged otherwise.
@@ -82,6 +83,7 @@ type rawGoal struct {
 	Budget   *rawBudget `json:"budget"`
 	Schedule string     `json:"schedule"`
 	Agents   []string   `json:"agents"`
+	Eternal  bool       `json:"eternal"`
 }
 
 type rawMetric struct {
@@ -142,6 +144,7 @@ func Parse(name string, data []byte) (*Goal, error) {
 
 	g.Verify = raw.Verify
 	g.Agents = raw.Agents
+	g.Eternal = raw.Eternal
 
 	if raw.Budget != nil {
 		b := &Budget{

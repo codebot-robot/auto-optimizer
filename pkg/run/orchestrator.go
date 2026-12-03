@@ -89,6 +89,10 @@ const (
 	// SandboxShutdownGrace is the grace period added to a run's deadline when computing its Sandbox shutdown time.
 	SandboxShutdownGrace = 15 * time.Minute
 
+	// EternalSandboxLifetime is the bounded safety-net lifetime for a Sandbox pod in an eternal goal run.
+	// Expired sandboxes are recreated on the next tool call over the persistent workspace.
+	EternalSandboxLifetime = 24 * time.Hour
+
 	// readySafetyRequeueInterval is the slow safety requeue interval when waiting for a Sandbox to become ready.
 	readySafetyRequeueInterval = 1 * time.Minute
 
