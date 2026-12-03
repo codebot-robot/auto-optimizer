@@ -143,6 +143,9 @@ type PullRequestWait struct {
 	Repository string `json:"repository,omitempty"`
 	// Number is the pull request number in the repository.
 	Number int `json:"number"`
+	// ObservedVersion is the last-observed version token for the pull request.
+	// +optional
+	ObservedVersion string `json:"observedVersion,omitempty"`
 }
 
 // SessionWaitFor describes the conditions that wake a waiting Session.

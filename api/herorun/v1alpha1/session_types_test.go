@@ -119,7 +119,7 @@ func TestSession_JSONRoundTrip(t *testing.T) {
 				WakeAt: &waitUntil,
 				Cron:   "0 */6 * * *",
 				PullRequests: []herorunv1alpha1.PullRequestWait{
-					{Repository: "https://github.com/gke-labs/test-repo", Number: 42},
+					{Repository: "https://github.com/gke-labs/test-repo", Number: 42, ObservedVersion: "abc123"},
 				},
 				Messages:      true,
 				ChildSessions: true,
@@ -225,7 +225,7 @@ func TestSession_DeepCopy(t *testing.T) {
 				WakeAt: &later,
 				Cron:   "0 */6 * * *",
 				PullRequests: []herorunv1alpha1.PullRequestWait{
-					{Repository: "https://github.com/gke-labs/test-repo", Number: 42},
+					{Repository: "https://github.com/gke-labs/test-repo", Number: 42, ObservedVersion: "abc123"},
 				},
 				Messages:      true,
 				ChildSessions: true,
