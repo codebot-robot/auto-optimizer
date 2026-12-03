@@ -379,13 +379,15 @@ func (f *Forge) ListPullRequests(ctx context.Context, repoURL, headPrefix string
 			continue
 		}
 		pr := forge.PullRequest{
-			Number: ghPR.Number,
-			Title:  ghPR.Title,
-			Body:   ghPR.Body,
-			Head:   ref,
-			Base:   ghPR.Base.Ref,
-			URL:    ghPR.HTMLURL,
-			State:  ghPR.State,
+			Number:    ghPR.Number,
+			Title:     ghPR.Title,
+			Body:      ghPR.Body,
+			Head:      ref,
+			HeadSHA:   ghPR.Head.SHA,
+			Base:      ghPR.Base.Ref,
+			URL:       ghPR.HTMLURL,
+			State:     ghPR.State,
+			UpdatedAt: ghPR.UpdatedAt,
 		}
 		if pr.URL == "" {
 			pr.URL = ghPR.URL
@@ -448,13 +450,15 @@ func (f *Forge) OpenPullRequest(ctx context.Context, repoURL, head, base, title,
 			return nil, fmt.Errorf("parsing pull request response JSON: %w", err)
 		}
 		pr := &forge.PullRequest{
-			Number: ghPR.Number,
-			Title:  ghPR.Title,
-			Body:   ghPR.Body,
-			Head:   ghPR.Head.Ref,
-			Base:   ghPR.Base.Ref,
-			URL:    ghPR.HTMLURL,
-			State:  ghPR.State,
+			Number:    ghPR.Number,
+			Title:     ghPR.Title,
+			Body:      ghPR.Body,
+			Head:      ghPR.Head.Ref,
+			HeadSHA:   ghPR.Head.SHA,
+			Base:      ghPR.Base.Ref,
+			URL:       ghPR.HTMLURL,
+			State:     ghPR.State,
+			UpdatedAt: ghPR.UpdatedAt,
 		}
 		if pr.URL == "" {
 			pr.URL = ghPR.URL
@@ -508,13 +512,14 @@ func (f *Forge) OpenPullRequest(ctx context.Context, repoURL, head, base, title,
 }
 
 type githubPullRequest struct {
-	Number  int    `json:"number"`
-	Title   string `json:"title"`
-	Body    string `json:"body"`
-	HTMLURL string `json:"html_url"`
-	URL     string `json:"url"`
-	State   string `json:"state"`
-	Head    struct {
+	Number    int       `json:"number"`
+	Title     string    `json:"title"`
+	Body      string    `json:"body"`
+	HTMLURL   string    `json:"html_url"`
+	URL       string    `json:"url"`
+	State     string    `json:"state"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Head      struct {
 		Ref string `json:"ref"`
 		SHA string `json:"sha"`
 	} `json:"head"`
