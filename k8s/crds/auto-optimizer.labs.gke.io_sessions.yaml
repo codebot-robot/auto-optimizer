@@ -109,7 +109,7 @@ spec:
                 type: integer
               maxTurns:
                 description: MaxTurns limits the number of LLM turns for this session
-                  (0 uses the controller default).
+                  (0 uses the controller default; negative means unlimited).
                 type: integer
               model:
                 description: Model overrides the LLM model name used for this session;
