@@ -128,6 +128,7 @@ func HeroRunToRun(hr *herorunv1alpha1.HeroRun) (*state.Run, error) {
 			Verify:   hr.Spec.GoalDefinition.Verify,
 			Schedule: hr.Spec.GoalDefinition.Schedule,
 			Agents:   slices.Clone(hr.Spec.GoalDefinition.Agents),
+			Eternal:  hr.Spec.GoalDefinition.Eternal,
 		}
 		if hr.Spec.GoalDefinition.Metric != nil {
 			m := hr.Spec.GoalDefinition.Metric
@@ -211,6 +212,7 @@ func HeroRunFromRun(run *state.Run) *herorunv1alpha1.HeroRun {
 			Verify:   run.Goal.Verify,
 			Schedule: run.Goal.Schedule,
 			Agents:   slices.Clone(run.Goal.Agents),
+			Eternal:  run.Goal.Eternal,
 		}
 		if run.Goal.Metric != nil {
 			m := run.Goal.Metric

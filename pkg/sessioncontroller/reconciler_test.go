@@ -450,6 +450,42 @@ func TestReconcile_MaxTurns(t *testing.T) {
 	}
 }
 
+func TestReconcile_MaxTurnsUnlimited(t *testing.T) {
+	fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+		toolCallReply("call-1", "run_command", map[string]any{"command": "echo 1"}),
+		toolCallReply("call-2", "run_command", map[string]any{"command": "echo 2"}),
+		textReply("All done after three turns."),
+	}}
+	sessObj := pendingSession("sessunlimited", herorunv1alpha1.SessionSpec{
+		InitialPrompt: "Keep running commands.",
+		MaxTurns:      herorunv1alpha1.UnlimitedMaxTurns,
+	})
+	env := newTestEnv(t, fakeLLM, []client.Object{sessObj}, func(o *Options) {
+		o.DefaultMaxTurns = 1
+		baseFactory := o.HarnessFactory
+		o.HarnessFactory = func(toolset string) (*session.Harness, error) {
+			h, err := baseFactory(toolset)
+			if err != nil {
+				return nil, err
+			}
+			return h.WithMaxTurns(1), nil
+		}
+	})
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: "sessunlimited"}}
+	if _, err := env.reconciler.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	got := env.getSession(t, "sessunlimited")
+	if got.Status.Phase != herorunv1alpha1.SessionPhaseSucceeded || got.Status.Outcome != herorunv1alpha1.SessionOutcomeCompleted {
+		t.Fatalf("got Phase=%q Outcome=%q, want Succeeded/Completed", got.Status.Phase, got.Status.Outcome)
+	}
+	if got.Status.Turns != 3 || fakeLLM.calls != 3 {
+		t.Errorf("Turns=%d LLM calls=%d, want 3 and 3", got.Status.Turns, fakeLLM.calls)
+	}
+}
+
 func TestReconcile_DeadlineExceeded(t *testing.T) {
 	t.Run("expired before start", func(t *testing.T) {
 		fakeLLM := &scriptedLLM{}

@@ -50,6 +50,7 @@ func sampleGoal() *goals.Goal {
 		},
 		Schedule: "on-change",
 		Agents:   []string{"coder", "reviewer"},
+		Eternal:  true,
 	}
 }
 

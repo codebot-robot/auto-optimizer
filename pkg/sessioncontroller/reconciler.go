@@ -324,12 +324,16 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 	}
 	harness = harness.WithExtraTools(extra...)
 	maxTurns := cmp.Or(obj.Spec.MaxTurns, r.opts.DefaultMaxTurns, harness.RunOptions().MaxTurns)
-	budget, err := r.turnBudgetFor(ctx, obj, sess, maxTurns)
-	if err != nil {
-		return fail(err)
-	}
-	if budget != nil {
-		harness = harness.WithTurnBudget(budget)
+	if maxTurns < 0 {
+		harness = harness.WithTurnBudget(session.NewTurnBudget(0))
+	} else {
+		budget, err := r.turnBudgetFor(ctx, obj, sess, maxTurns)
+		if err != nil {
+			return fail(err)
+		}
+		if budget != nil {
+			harness = harness.WithTurnBudget(budget)
+		}
 	}
 
 	turnCtx := ctx

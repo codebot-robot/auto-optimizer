@@ -107,6 +107,10 @@ spec:
                           for the run.
                         type: string
                     type: object
+                  eternal:
+                    description: Eternal marks the goal as running continuously without
+                      a finite deadline or turn cap.
+                    type: boolean
                   hash:
                     description: Hash is the content hash of the goal file.
                     type: string

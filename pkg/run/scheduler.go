@@ -222,10 +222,12 @@ func (s *Scheduler) tickRepo(ctx context.Context, repo *state.Repo) error {
 			continue
 		}
 
-		// Create a new run when there is no run yet, or when hash or base commit differs.
+		// Create a new run when there is no run yet, for eternal goals, or when hash or base commit differs.
 		var reason string
 		if latestRun == nil {
 			reason = "new goal"
+		} else if g.Eternal {
+			reason = "eternal goal"
 		} else {
 			var latestGoalHash string
 			if latestRun.Goal != nil {
@@ -309,11 +311,13 @@ func (s *Scheduler) StartRun(ctx context.Context, repo *state.Repo, goalName str
 		return nil, fmt.Errorf("%w: goal %q has run %s in phase %s", ErrActiveRun, goalName, latestRun.ID, latestRun.Phase)
 	}
 
-	openPR, err := s.findOpenPullRequest(ctx, repo, goalName)
-	if err != nil {
-		scoped.Log(ctx).Error(err, "listing pull requests; continuing", "repo", repo.URL, "goal", goalName)
-	} else if openPR != nil {
-		return nil, fmt.Errorf("%w: goal %q has pull request %s", ErrOpenPullRequest, goalName, openPR.URL)
+	if !goalRec.Goal.Eternal {
+		openPR, err := s.findOpenPullRequest(ctx, repo, goalName)
+		if err != nil {
+			scoped.Log(ctx).Error(err, "listing pull requests; continuing", "repo", repo.URL, "goal", goalName)
+		} else if openPR != nil {
+			return nil, fmt.Errorf("%w: goal %q has pull request %s", ErrOpenPullRequest, goalName, openPR.URL)
+		}
 	}
 
 	now := s.now()
@@ -323,19 +327,23 @@ func (s *Scheduler) StartRun(ctx context.Context, repo *state.Repo, goalName str
 	}
 
 	frozenGoal := cloneGoal(goalRec.Goal)
-	runDeadline := now.Add(DefaultMaxDuration)
-	if frozenGoal != nil && frozenGoal.Budget != nil && frozenGoal.Budget.MaxDuration != "" {
-		d, err := time.ParseDuration(frozenGoal.Budget.MaxDuration)
-		if err != nil || d <= 0 {
-			msg := fmt.Sprintf("invalid budget.maxDuration %q: %v", frozenGoal.Budget.MaxDuration, err)
-			if err == nil {
-				msg = fmt.Sprintf("invalid budget.maxDuration %q: duration must be positive", frozenGoal.Budget.MaxDuration)
+	var deadline *time.Time
+	if frozenGoal == nil || !frozenGoal.Eternal {
+		runDeadline := now.Add(DefaultMaxDuration)
+		if frozenGoal != nil && frozenGoal.Budget != nil && frozenGoal.Budget.MaxDuration != "" {
+			d, err := time.ParseDuration(frozenGoal.Budget.MaxDuration)
+			if err != nil || d <= 0 {
+				msg := fmt.Sprintf("invalid budget.maxDuration %q: %v", frozenGoal.Budget.MaxDuration, err)
+				if err == nil {
+					msg = fmt.Sprintf("invalid budget.maxDuration %q: duration must be positive", frozenGoal.Budget.MaxDuration)
+				}
+				return nil, errors.New(msg)
 			}
-			return nil, errors.New(msg)
+			runDeadline = now.Add(d)
+		} else if s.Orchestrator.defaultMaxDuration > 0 {
+			runDeadline = now.Add(s.Orchestrator.defaultMaxDuration)
 		}
-		runDeadline = now.Add(d)
-	} else if s.Orchestrator.defaultMaxDuration > 0 {
-		runDeadline = now.Add(s.Orchestrator.defaultMaxDuration)
+		deadline = &runDeadline
 	}
 
 	run := &state.Run{
@@ -343,7 +351,7 @@ func (s *Scheduler) StartRun(ctx context.Context, repo *state.Repo, goalName str
 		Repo:       key,
 		GoalName:   goalName,
 		BaseCommit: goalRec.BaseCommit,
-		Deadline:   &runDeadline,
+		Deadline:   deadline,
 		Goal:       frozenGoal,
 	}
 	run.SetPhase(state.PhasePending, now)

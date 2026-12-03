@@ -156,6 +156,17 @@ func (w *runWorkflow) runPending(ctx context.Context) (workflowResult, error) {
 	return workflowResult{requeueAfter: requeueAfter}, nil
 }
 
+func (w *runWorkflow) isEternal() bool {
+	return w.run != nil && w.run.Goal != nil && w.run.Goal.Eternal
+}
+
+func (w *runWorkflow) effectiveDeadline() *time.Time {
+	if w.isEternal() {
+		return nil
+	}
+	return w.run.Deadline
+}
+
 // buildCreateSandboxOptions builds the session.CreateSandboxOptions for the run,
 // including labels, annotations, HeroRun owner reference, shutdown time, and workspace claim.
 func (w *runWorkflow) buildCreateSandboxOptions() session.CreateSandboxOptions {
@@ -172,7 +183,9 @@ func (w *runWorkflow) buildCreateSandboxOptions() session.CreateSandboxOptions {
 		AnnotationRepo: w.repo.Key().String(),
 	}
 	var sbShutdown time.Time
-	if w.run.Deadline != nil {
+	if w.isEternal() {
+		sbShutdown = w.orch.clock().UTC().Add(EternalSandboxLifetime + SandboxShutdownGrace)
+	} else if w.run.Deadline != nil {
 		sbShutdown = w.run.Deadline.Add(SandboxShutdownGrace)
 	}
 
@@ -317,6 +330,7 @@ func (w *runWorkflow) runWorking(ctx context.Context) (workflowResult, error) {
 		ns = w.hr.Namespace
 	}
 	sessionID := topLevelSessionID(w.run.ID, w.run.SessionID)
+	deadline := w.effectiveDeadline()
 
 	var sess herorunv1alpha1.Session
 	err := w.orch.kubeClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: sessionID}, &sess)
@@ -330,7 +344,7 @@ func (w *runWorkflow) runWorking(ctx context.Context) (workflowResult, error) {
 		if sess.Status.Phase.IsTerminal() {
 			return w.handleSessionOutcome(ctx, now, &sess), nil
 		}
-		if w.run.Deadline != nil && !now.Before(*w.run.Deadline) {
+		if deadline != nil && !now.Before(*deadline) {
 			if err := w.cancelSession(ctx, &sess); err != nil {
 				return workflowResult{}, fmt.Errorf("canceling session %s: %w", sessionID, err)
 			}
@@ -342,7 +356,7 @@ func (w *runWorkflow) runWorking(ctx context.Context) (workflowResult, error) {
 		return workflowResult{}, fmt.Errorf("getting session %s: %w", sessionID, err)
 	}
 
-	if w.run.Deadline != nil && !now.Before(*w.run.Deadline) {
+	if deadline != nil && !now.Before(*deadline) {
 		return w.failDeadlineExceeded(now), nil
 	}
 	if w.run.SandboxName == "" {
@@ -356,6 +370,10 @@ func (w *runWorkflow) runWorking(ctx context.Context) (workflowResult, error) {
 	hrName := sandboxNameForRun(w.run.ID)
 	if w.hr != nil && w.hr.Name != "" {
 		hrName = w.hr.Name
+	}
+	maxTurns := w.orch.maxTurns
+	if w.isEternal() {
+		maxTurns = herorunv1alpha1.UnlimitedMaxTurns
 	}
 	root := &herorunv1alpha1.Session{
 		ObjectMeta: metav1.ObjectMeta{
@@ -373,9 +391,9 @@ func (w *runWorkflow) runWorking(ctx context.Context) (workflowResult, error) {
 			InitialPrompt:      "Please work on the goal.",
 			SandboxName:        w.run.SandboxName,
 			WorkspaceClaimName: w.run.WorkspaceClaimName,
-			MaxTurns:           w.orch.maxTurns,
+			MaxTurns:           maxTurns,
 			MaxDepth:           w.orch.maxSessionDepth,
-			Deadline:           toMetaTime(w.run.Deadline),
+			Deadline:           toMetaTime(deadline),
 			AllowPullRequest:   true,
 		},
 	}
@@ -392,6 +410,7 @@ func (w *runWorkflow) runWorking(ctx context.Context) (workflowResult, error) {
 }
 
 func (w *runWorkflow) handleSessionOutcome(ctx context.Context, now time.Time, sess *herorunv1alpha1.Session) workflowResult {
+	deadline := w.effectiveDeadline()
 	switch sess.Status.Outcome {
 	case herorunv1alpha1.SessionOutcomePullRequest:
 		w.run.PRTitle, w.run.PRBody = sess.Status.PRTitle, sess.Status.PRBody
@@ -407,7 +426,7 @@ func (w *runWorkflow) handleSessionOutcome(ctx context.Context, now time.Time, s
 	case herorunv1alpha1.SessionOutcomeDeadlineExceeded:
 		return w.failDeadlineExceeded(now)
 	case herorunv1alpha1.SessionOutcomeCanceled:
-		if w.run.Deadline != nil && !now.Before(*w.run.Deadline) {
+		if deadline != nil && !now.Before(*deadline) {
 			return w.failDeadlineExceeded(now)
 		}
 		if sess.Status.Error != "" {
@@ -415,7 +434,7 @@ func (w *runWorkflow) handleSessionOutcome(ctx context.Context, now time.Time, s
 		}
 		return w.failRun(now, "session canceled")
 	default:
-		if sess.Status.Phase == herorunv1alpha1.SessionPhaseCanceled && w.run.Deadline != nil && !now.Before(*w.run.Deadline) {
+		if sess.Status.Phase == herorunv1alpha1.SessionPhaseCanceled && deadline != nil && !now.Before(*deadline) {
 			return w.failDeadlineExceeded(now)
 		}
 		if sess.Status.Error != "" {
@@ -462,8 +481,8 @@ func (w *runWorkflow) failDeadlineExceeded(now time.Time) workflowResult {
 
 func (w *runWorkflow) workingWaitResult(now time.Time) workflowResult {
 	var requeueAfter time.Duration
-	if w.run.Deadline != nil {
-		requeueAfter = w.run.Deadline.Sub(now)
+	if deadline := w.effectiveDeadline(); deadline != nil {
+		requeueAfter = deadline.Sub(now)
 	}
 	return workflowResult{wait: true, requeueAfter: requeueAfter}
 }

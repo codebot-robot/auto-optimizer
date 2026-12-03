@@ -2617,3 +2617,56 @@ func TestRunWorkflow_Working_EdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestRunWorkflow_EternalGoal(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	past := now.Add(-1 * time.Hour)
+
+	f := newWorkingWorkflowFixture(t, "20261126T120000Z-wfeternal", now, &past, func(o *OrchestratorOptions, r *state.Run) {
+		o.MaxTurns = 25
+		r.Goal.Eternal = true
+	})
+
+	wf := newRunWorkflow(f.orch, f.repo, f.run, f.hr)
+
+	// Sandbox gets a bounded safety-net shutdownTime (24h + grace).
+	sbOpts := wf.buildCreateSandboxOptions()
+	wantShutdown := now.Add(EternalSandboxLifetime + SandboxShutdownGrace)
+	if !sbOpts.ShutdownTime.Equal(wantShutdown) {
+		t.Errorf("ShutdownTime = %v, want %v", sbOpts.ShutdownTime, wantShutdown)
+	}
+
+	// Working creates root Session with nil Deadline and UnlimitedMaxTurns, ignoring any run deadline.
+	res, err := wf.Run(ctx)
+	if err != nil {
+		t.Fatalf("wf.Run: %v", err)
+	}
+	if !res.wait || res.done || res.requeueAfter != 0 {
+		t.Fatalf("got res=%+v, want {done:false wait:true requeueAfter:0}", res)
+	}
+
+	var sess herorunv1alpha1.Session
+	if err := f.kubeClient.Get(ctx, client.ObjectKey{Namespace: f.harness.Namespace(), Name: generateSessionID(f.run.ID)}, &sess); err != nil {
+		t.Fatalf("getting created Session: %v", err)
+	}
+	if sess.Spec.Deadline != nil {
+		t.Errorf("Session Spec.Deadline = %v, want nil", sess.Spec.Deadline)
+	}
+	if sess.Spec.MaxTurns != herorunv1alpha1.UnlimitedMaxTurns {
+		t.Errorf("Session Spec.MaxTurns = %d, want %d", sess.Spec.MaxTurns, herorunv1alpha1.UnlimitedMaxTurns)
+	}
+
+	// Re-reconciling while the session is active keeps waiting and does not cancel it.
+	sess.Status.Phase = herorunv1alpha1.SessionPhaseRunning
+	if err := f.kubeClient.Status().Update(ctx, &sess); err != nil {
+		t.Fatalf("updating Session status: %v", err)
+	}
+	res, err = wf.Run(ctx)
+	if err != nil {
+		t.Fatalf("wf.Run (active): %v", err)
+	}
+	if !res.wait || res.done || res.requeueAfter != 0 {
+		t.Fatalf("got res=%+v, want {done:false wait:true requeueAfter:0}", res)
+	}
+}

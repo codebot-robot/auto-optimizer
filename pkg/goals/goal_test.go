@@ -454,3 +454,39 @@ func TestLoadDir_RepoGoals(t *testing.T) {
 		t.Errorf("improve-doc-comments budget = %+v, want maxDuration 15m", docGoal.Budget)
 	}
 }
+
+func TestParse_Eternal(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+		want bool
+	}{
+		{
+			name: "eternal true",
+			data: "---\neternal: true\n---\n# Eternal goal\n",
+			want: true,
+		},
+		{
+			name: "eternal false",
+			data: "---\neternal: false\n---\n# Finite goal\n",
+			want: false,
+		},
+		{
+			name: "omitted defaults to false",
+			data: "---\nverify: go test ./...\n---\n# Default goal\n",
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g, err := goals.Parse("test-goal", []byte(tc.data))
+			if err != nil {
+				t.Fatalf("Parse failed: %v", err)
+			}
+			if g.Eternal != tc.want {
+				t.Errorf("Eternal = %v, want %v", g.Eternal, tc.want)
+			}
+		})
+	}
+}
