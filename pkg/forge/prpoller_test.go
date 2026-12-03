@@ -213,3 +213,69 @@ func TestPRPoller_RunPollsNewlyWatchedRepoAndStopsOnCancel(t *testing.T) {
 		t.Errorf("Run exit error = %v, want context.Canceled", err)
 	}
 }
+
+func TestPRPoller_Subscribe(t *testing.T) {
+	const repoURL = "https://github.com/gke-labs/repo-sub"
+	t0 := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	now := t0
+
+	fake := NewFake()
+	fake.SetPullRequests(repoURL, []PullRequest{
+		{Number: 1, State: "open", HeadSHA: "aaa", UpdatedAt: t0},
+		{Number: 2, State: "open", HeadSHA: "bbb", UpdatedAt: t0},
+	})
+	poller := NewPRPoller(PRPollerOptions{
+		ForgeFor: func(string) (Forge, error) { return fake, nil },
+		Clock:    func() time.Time { return now },
+	})
+
+	type event struct {
+		repo    string
+		number  int
+		version string
+	}
+	var events []event
+	poller.Subscribe(nil)
+	poller.Subscribe(func(repo string, number int, snap PRSnapshot) {
+		// Calling Get and Watch from a listener must not deadlock and must see the cached snapshot.
+		got, ok := poller.Get(repo, number)
+		if !ok || got.Version != snap.Version {
+			t.Errorf("Get(%s, %d) inside listener = (%+v, %v), want version %q", repo, number, got, ok, snap.Version)
+		}
+		poller.Watch(repo, 99)
+		events = append(events, event{repo: repo, number: number, version: snap.Version})
+	})
+
+	// Initial cache population fires for each cached PR.
+	poller.Watch(repoURL, 1)
+	if err := poller.PollOnce(t.Context()); err != nil {
+		t.Fatalf("initial PollOnce: %v", err)
+	}
+	if len(events) != 2 || events[0].number != 1 || events[1].number != 2 {
+		t.Fatalf("initial events = %+v, want PRs 1 and 2", events)
+	}
+	v1 := events[0].version
+
+	// Unchanged versions stay silent even as the clock advances.
+	events = nil
+	now = t0.Add(time.Minute)
+	if err := poller.PollOnce(t.Context()); err != nil {
+		t.Fatalf("unchanged PollOnce: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("events on unchanged poll = %+v, want none", events)
+	}
+
+	// Updating PR #1 and adding PR #3 notifies only #1 and #3.
+	fake.SetPullRequests(repoURL, []PullRequest{
+		{Number: 1, State: "open", HeadSHA: "aaa2", UpdatedAt: t0},
+		{Number: 2, State: "open", HeadSHA: "bbb", UpdatedAt: t0},
+		{Number: 3, State: "open", HeadSHA: "ccc", UpdatedAt: t0},
+	})
+	if err := poller.PollOnce(t.Context()); err != nil {
+		t.Fatalf("updated PollOnce: %v", err)
+	}
+	if len(events) != 2 || events[0].number != 1 || events[0].version == v1 || events[1].number != 3 {
+		t.Fatalf("updated events = %+v, want PR #1 (new version) and PR #3", events)
+	}
+}
