@@ -280,6 +280,10 @@ spec:
                         number:
                           description: Number is the pull request number in the repository.
                           type: integer
+                        observedVersion:
+                          description: ObservedVersion is the last-observed version
+                            token for the pull request.
+                          type: string
                         repository:
                           description: Repository is the forge URL of the repository
                             containing the pull request.
