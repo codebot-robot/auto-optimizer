@@ -83,6 +83,12 @@ const (
 	// DefaultMaxDuration is the default maximum duration for a run when the goal does not specify budget.maxDuration.
 	DefaultMaxDuration = 1 * time.Hour
 
+	// DefaultSessionRotation is the default interval after which an eternal goal's root Session is rotated.
+	DefaultSessionRotation = 24 * time.Hour
+
+	// RotationGrace is the grace period given to an eternal goal's root Session to finish after a rotation message is sent.
+	RotationGrace = 15 * time.Minute
+
 	// DefaultWorkspaceSize is the default storage request size for run workspace claims.
 	DefaultWorkspaceSize = "10Gi"
 
@@ -133,6 +139,10 @@ type OrchestratorOptions struct {
 	// DefaultMaxDuration is the default maximum duration for a run when the goal does not specify budget.maxDuration.
 	// When unset or <= 0, defaults to DefaultMaxDuration (1 hour).
 	DefaultMaxDuration time.Duration
+
+	// SessionRotation is the interval after which an eternal goal's root Session is rotated.
+	// Zero disables rotation. AddFlags defaults --session-rotation to DefaultSessionRotation (24h).
+	SessionRotation time.Duration
 
 	// ForgeFor returns the Forge for a repository URL.
 	// If nil or returns an error, push operations in Selecting fail.
@@ -196,6 +206,11 @@ func (o *OrchestratorOptions) AddFlags(fs *pflag.FlagSet) {
 	fs.DurationVar(&o.ReadyTimeout, "ready-timeout", o.ReadyTimeout, "Maximum duration to wait for a sandbox to become ready")
 	fs.DurationVar(&o.VerifyTimeout, "verify-timeout", o.VerifyTimeout, "Maximum duration for running a goal's verify command")
 	fs.DurationVar(&o.DefaultMaxDuration, "max-run-duration", o.DefaultMaxDuration, "Default maximum duration for a run when the goal does not specify budget.maxDuration")
+	defaultRotation := o.SessionRotation
+	if defaultRotation == 0 {
+		defaultRotation = DefaultSessionRotation
+	}
+	fs.DurationVar(&o.SessionRotation, "session-rotation", defaultRotation, "Interval after which an eternal goal's root session is rotated (0 disables rotation)")
 	fs.StringVar(&o.WorkspaceStorageClass, "workspace-storage-class", o.WorkspaceStorageClass, "StorageClass for run workspace claims (empty to use emptyDir)")
 	fs.StringVar(&o.WorkspaceSize, "workspace-size", o.WorkspaceSize, "Storage request size for run workspace claims")
 }
@@ -232,6 +247,9 @@ func (o *OrchestratorOptions) Validate() error {
 	if o.DefaultMaxDuration <= 0 {
 		return errors.New("DefaultMaxDuration must be positive")
 	}
+	if o.SessionRotation < 0 {
+		return errors.New("SessionRotation must not be negative")
+	}
 	if o.PortalBinder != nil && o.PolicyFactory == nil {
 		return errors.New("policy factory is required when portal binder is set")
 	}
@@ -257,6 +275,7 @@ type Orchestrator struct {
 	kubeClient         client.Client
 	verifyTimeout      time.Duration
 	defaultMaxDuration time.Duration
+	sessionRotation    time.Duration
 	forgeFor           func(repoURL string) (forge.Forge, error)
 	portalBinder       portal.Binder
 	policyFactory      portal.PolicyFactory
@@ -350,6 +369,7 @@ func NewOrchestrator(opts OrchestratorOptions) (*Orchestrator, error) {
 		kubeClient:            opts.KubeClient,
 		verifyTimeout:         opts.VerifyTimeout,
 		defaultMaxDuration:    opts.DefaultMaxDuration,
+		sessionRotation:       opts.SessionRotation,
 		forgeFor:              opts.ForgeFor,
 		portalBinder:          opts.PortalBinder,
 		policyFactory:         opts.PolicyFactory,
@@ -896,6 +916,10 @@ func (o *Orchestrator) createSessionMessage(ctx context.Context, target *herorun
 	if err != nil {
 		return err
 	}
+	return o.createNamedSessionMessage(ctx, target, name, runID, text)
+}
+
+func (o *Orchestrator) createNamedSessionMessage(ctx context.Context, target *herorunv1alpha1.Session, name, runID, text string) error {
 	spec := herorunv1alpha1.SessionMessageSpec{
 		SessionName: target.Name,
 		RunID:       cmp.Or(target.Spec.RunID, runID),

@@ -2670,3 +2670,194 @@ func TestRunWorkflow_EternalGoal(t *testing.T) {
 		t.Fatalf("got res=%+v, want {done:false wait:true requeueAfter:0}", res)
 	}
 }
+
+func TestRunWorkflow_EternalSessionRotation(t *testing.T) {
+	started := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
+	rotation := 24 * time.Hour
+
+	t.Run("requeues until rotation interval elapses for active sessions", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			phase       herorunv1alpha1.SessionPhase
+			startedAt   *metav1.Time
+			wantRequeue time.Duration
+		}{
+			{name: "running", phase: herorunv1alpha1.SessionPhaseRunning, startedAt: &metav1.Time{Time: started}, wantRequeue: 14 * time.Hour},
+			{name: "waiting", phase: herorunv1alpha1.SessionPhaseWaiting, startedAt: &metav1.Time{Time: started}, wantRequeue: 14 * time.Hour},
+			{name: "pending", phase: herorunv1alpha1.SessionPhasePending, startedAt: &metav1.Time{Time: started}, wantRequeue: 0},
+			{name: "nil startedAt", phase: herorunv1alpha1.SessionPhaseRunning, startedAt: nil, wantRequeue: 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				now := started.Add(10 * time.Hour)
+				runID := "20261126T000000Z-rotreq"
+				f := newWorkingWorkflowFixture(t, runID, now, nil, func(o *OrchestratorOptions, r *state.Run) {
+					o.SessionRotation = rotation
+					r.Goal.Eternal = true
+				})
+				sessID := generateSessionID(runID)
+				createTestSession(t, ctx, f.kubeClient, &herorunv1alpha1.Session{
+					ObjectMeta: metav1.ObjectMeta{Name: sessID, Namespace: f.harness.Namespace(), UID: "sess-uid"},
+					Spec:       herorunv1alpha1.SessionSpec{RunID: runID},
+					Status:     herorunv1alpha1.SessionStatus{Phase: tc.phase, StartedAt: tc.startedAt},
+				})
+
+				res, err := newRunWorkflow(f.orch, f.repo, f.run, f.hr).Run(ctx)
+				if err != nil {
+					t.Fatalf("wf.Run: %v", err)
+				}
+				if !res.wait || res.done || res.requeueAfter != tc.wantRequeue {
+					t.Fatalf("got res=%+v, want {wait:true done:false requeueAfter:%v}", res, tc.wantRequeue)
+				}
+				var msgs herorunv1alpha1.SessionMessageList
+				if err := f.kubeClient.List(ctx, &msgs); err != nil {
+					t.Fatalf("List SessionMessages: %v", err)
+				}
+				if len(msgs.Items) != 0 {
+					t.Errorf("expected 0 rotation messages before interval, got %d", len(msgs.Items))
+				}
+			})
+		}
+	})
+
+	t.Run("sends idempotent rotation message and requeues for grace period", func(t *testing.T) {
+		ctx := t.Context()
+		now := started.Add(rotation)
+		runID := "20261126T000000Z-rotmsg"
+		f := newWorkingWorkflowFixture(t, runID, now, nil, func(o *OrchestratorOptions, r *state.Run) {
+			o.Clock = func() time.Time { return now }
+			o.SessionRotation = rotation
+			r.Goal.Eternal = true
+		})
+		sessID := generateSessionID(runID)
+		createTestSession(t, ctx, f.kubeClient, &herorunv1alpha1.Session{
+			ObjectMeta: metav1.ObjectMeta{Name: sessID, Namespace: f.harness.Namespace(), UID: "sess-uid"},
+			Spec:       herorunv1alpha1.SessionSpec{RunID: runID},
+			Status:     herorunv1alpha1.SessionStatus{Phase: herorunv1alpha1.SessionPhaseWaiting, StartedAt: &metav1.Time{Time: started}},
+		})
+
+		wf := newRunWorkflow(f.orch, f.repo, f.run, f.hr)
+		res, err := wf.Run(ctx)
+		if err != nil {
+			t.Fatalf("wf.Run (first): %v", err)
+		}
+		if !res.wait || res.done || res.requeueAfter != RotationGrace {
+			t.Fatalf("first res=%+v, want wait with requeueAfter=%v", res, RotationGrace)
+		}
+
+		// Reconciling again during the grace period is idempotent and shrinks requeueAfter.
+		now = now.Add(5 * time.Minute)
+		res, err = wf.Run(ctx)
+		if err != nil {
+			t.Fatalf("wf.Run (second): %v", err)
+		}
+		if !res.wait || res.done || res.requeueAfter != RotationGrace-5*time.Minute {
+			t.Fatalf("second res=%+v, want wait with requeueAfter=%v", res, RotationGrace-5*time.Minute)
+		}
+
+		var msgs herorunv1alpha1.SessionMessageList
+		if err := f.kubeClient.List(ctx, &msgs); err != nil {
+			t.Fatalf("List SessionMessages: %v", err)
+		}
+		if len(msgs.Items) != 1 {
+			t.Fatalf("got %d SessionMessages, want 1", len(msgs.Items))
+		}
+		msg := msgs.Items[0]
+		if msg.Name != rotationMessageName(sessID) || msg.Spec.SessionName != sessID || msg.Spec.RunID != runID {
+			t.Errorf("unexpected SessionMessage identity: name=%q spec=%+v", msg.Name, msg.Spec)
+		}
+		if len(msg.OwnerReferences) != 1 || msg.OwnerReferences[0].UID != "sess-uid" {
+			t.Errorf("unexpected OwnerReferences: %+v", msg.OwnerReferences)
+		}
+		for _, want := range []string{"/workspace/MEMORY.md", "/workspace/PLAN.md", "finish"} {
+			if !strings.Contains(msg.Spec.Text, want) {
+				t.Errorf("rotation message %q missing %q", msg.Spec.Text, want)
+			}
+		}
+	})
+
+	t.Run("cancels session and finishes cleanly after grace period", func(t *testing.T) {
+		ctx := t.Context()
+		now := started.Add(rotation + RotationGrace)
+		runID := "20261126T000000Z-rotcancel"
+		f := newWorkingWorkflowFixture(t, runID, now, nil, func(o *OrchestratorOptions, r *state.Run) {
+			o.SessionRotation = rotation
+			r.Goal.Eternal = true
+		})
+		sessID := generateSessionID(runID)
+		createTestSession(t, ctx, f.kubeClient, &herorunv1alpha1.Session{
+			ObjectMeta: metav1.ObjectMeta{Name: sessID, Namespace: f.harness.Namespace(), UID: "sess-uid"},
+			Spec:       herorunv1alpha1.SessionSpec{RunID: runID},
+			Status:     herorunv1alpha1.SessionStatus{Phase: herorunv1alpha1.SessionPhaseRunning, StartedAt: &metav1.Time{Time: started}},
+		})
+
+		wf := newRunWorkflow(f.orch, f.repo, f.run, f.hr)
+		res, err := wf.Run(ctx)
+		if err != nil {
+			t.Fatalf("wf.Run: %v", err)
+		}
+		if !res.done || wf.run.Phase != state.PhaseNoImprovement {
+			t.Fatalf("got res=%+v phase=%s, want done PhaseNoImprovement", res, wf.run.Phase)
+		}
+
+		var got herorunv1alpha1.Session
+		if err := f.kubeClient.Get(ctx, client.ObjectKey{Namespace: f.harness.Namespace(), Name: sessID}, &got); err != nil {
+			t.Fatalf("Get Session: %v", err)
+		}
+		if got.Status.Phase != herorunv1alpha1.SessionPhaseCanceled || got.Status.Outcome != herorunv1alpha1.SessionOutcomeCanceled {
+			t.Errorf("Session status = (%q, %q), want (Canceled, Canceled)", got.Status.Phase, got.Status.Outcome)
+		}
+
+		// Retrying after Session was already canceled past grace also finishes cleanly.
+		f.run.Phase = state.PhaseWorking
+		res, err = newRunWorkflow(f.orch, f.repo, f.run, f.hr).Run(ctx)
+		if err != nil {
+			t.Fatalf("wf.Run (retry): %v", err)
+		}
+		if !res.done || f.run.Phase != state.PhaseNoImprovement {
+			t.Errorf("retry got res=%+v phase=%s, want done PhaseNoImprovement", res, f.run.Phase)
+		}
+	})
+
+	t.Run("does not rotate when disabled or non-eternal", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			eternal         bool
+			sessionRotation time.Duration
+		}{
+			{name: "rotation disabled", eternal: true, sessionRotation: 0},
+			{name: "non-eternal goal", eternal: false, sessionRotation: rotation},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				now := started.Add(rotation + 2*RotationGrace)
+				runID := "20261126T000000Z-rotno"
+				f := newWorkingWorkflowFixture(t, runID, now, nil, func(o *OrchestratorOptions, r *state.Run) {
+					o.SessionRotation = tc.sessionRotation
+					r.Goal.Eternal = tc.eternal
+				})
+				sessID := generateSessionID(runID)
+				createTestSession(t, ctx, f.kubeClient, &herorunv1alpha1.Session{
+					ObjectMeta: metav1.ObjectMeta{Name: sessID, Namespace: f.harness.Namespace(), UID: "sess-uid"},
+					Spec:       herorunv1alpha1.SessionSpec{RunID: runID},
+					Status:     herorunv1alpha1.SessionStatus{Phase: herorunv1alpha1.SessionPhaseRunning, StartedAt: &metav1.Time{Time: started}},
+				})
+
+				res, err := newRunWorkflow(f.orch, f.repo, f.run, f.hr).Run(ctx)
+				if err != nil {
+					t.Fatalf("wf.Run: %v", err)
+				}
+				if !res.wait || res.done || res.requeueAfter != 0 {
+					t.Fatalf("got res=%+v, want {wait:true done:false requeueAfter:0}", res)
+				}
+				var msgs herorunv1alpha1.SessionMessageList
+				if err := f.kubeClient.List(ctx, &msgs); err != nil {
+					t.Fatalf("List SessionMessages: %v", err)
+				}
+				if len(msgs.Items) != 0 {
+					t.Errorf("expected 0 rotation messages, got %d", len(msgs.Items))
+				}
+			})
+		}
+	})
+}

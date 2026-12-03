@@ -316,9 +316,17 @@ func (w *runWorkflow) runPreparing(ctx context.Context) (workflowResult, error) 
 	return workflowResult{}, nil
 }
 
+const rotationMessageText = "This session has reached its rotation interval. " +
+	"Save durable lessons to /workspace/MEMORY.md and current state to /workspace/PLAN.md, " +
+	"then call the finish tool so a fresh session can start."
+
+func rotationMessageName(sessionName string) string {
+	return fmt.Sprintf("%s-rotate", sessionName)
+}
+
 // runWorking ensures the run's root Session resource exists, waits via Owns(&Session{})
-// while it is active, enforces the run deadline, and maps terminal Session outcomes
-// onto the next HeroRun phase.
+// while it is active, enforces the run deadline and eternal session rotation, and maps
+// terminal Session outcomes onto the next HeroRun phase.
 func (w *runWorkflow) runWorking(ctx context.Context) (workflowResult, error) {
 	if ctx.Err() != nil {
 		return workflowResult{}, nil
@@ -345,12 +353,23 @@ func (w *runWorkflow) runWorking(ctx context.Context) (workflowResult, error) {
 			return w.handleSessionOutcome(ctx, now, &sess), nil
 		}
 		if deadline != nil && !now.Before(*deadline) {
-			if err := w.cancelSession(ctx, &sess); err != nil {
+			if err := w.cancelSession(ctx, &sess, "run deadline exceeded"); err != nil {
 				return workflowResult{}, fmt.Errorf("canceling session %s: %w", sessionID, err)
 			}
 			return w.failDeadlineExceeded(now), nil
 		}
-		return w.workingWaitResult(now), nil
+		if rotateAt, cancelAt, ok := w.rotationTimes(&sess); ok && !now.Before(rotateAt) {
+			if !now.Before(cancelAt) {
+				if err := w.cancelSession(ctx, &sess, "session rotation grace period exceeded"); err != nil {
+					return workflowResult{}, fmt.Errorf("canceling session %s: %w", sessionID, err)
+				}
+				return w.noImprovement(now, "session_rotated", "session rotated after grace period", nil), nil
+			}
+			if err := w.ensureRotationMessage(ctx, now, &sess); err != nil {
+				return workflowResult{}, err
+			}
+		}
+		return w.workingWaitResult(now, &sess), nil
 	}
 	if !k8serrors.IsNotFound(err) {
 		return workflowResult{}, fmt.Errorf("getting session %s: %w", sessionID, err)
@@ -406,7 +425,7 @@ func (w *runWorkflow) runWorking(ctx context.Context) (workflowResult, error) {
 
 	w.run.SessionID = sessionID
 	w.appendEvent(ctx, now, state.PhaseWorking, "session_started", fmt.Sprintf("Started session %s", sessionID), map[string]any{"session_id": sessionID})
-	return w.workingWaitResult(now), nil
+	return w.workingWaitResult(now, nil), nil
 }
 
 func (w *runWorkflow) handleSessionOutcome(ctx context.Context, now time.Time, sess *herorunv1alpha1.Session) workflowResult {
@@ -429,6 +448,9 @@ func (w *runWorkflow) handleSessionOutcome(ctx context.Context, now time.Time, s
 		if deadline != nil && !now.Before(*deadline) {
 			return w.failDeadlineExceeded(now)
 		}
+		if w.isRotationExpired(now, sess) {
+			return w.noImprovement(now, "session_rotated", "session rotated after grace period", nil)
+		}
 		if sess.Status.Error != "" {
 			return w.failRun(now, fmt.Sprintf("session canceled: %s", sess.Status.Error))
 		}
@@ -436,6 +458,9 @@ func (w *runWorkflow) handleSessionOutcome(ctx context.Context, now time.Time, s
 	default:
 		if sess.Status.Phase == herorunv1alpha1.SessionPhaseCanceled && deadline != nil && !now.Before(*deadline) {
 			return w.failDeadlineExceeded(now)
+		}
+		if sess.Status.Phase == herorunv1alpha1.SessionPhaseCanceled && w.isRotationExpired(now, sess) {
+			return w.noImprovement(now, "session_rotated", "session rotated after grace period", nil)
 		}
 		if sess.Status.Error != "" {
 			return w.failRun(now, fmt.Sprintf("session error: %s", sess.Status.Error))
@@ -447,7 +472,38 @@ func (w *runWorkflow) handleSessionOutcome(ctx context.Context, now time.Time, s
 	}
 }
 
-func (w *runWorkflow) cancelSession(ctx context.Context, sess *herorunv1alpha1.Session) error {
+func (w *runWorkflow) rotationTimes(sess *herorunv1alpha1.Session) (rotateAt, cancelAt time.Time, ok bool) {
+	if !w.isEternal() || w.orch.sessionRotation <= 0 || sess == nil || sess.Status.StartedAt == nil {
+		return time.Time{}, time.Time{}, false
+	}
+	if sess.Status.Phase != herorunv1alpha1.SessionPhaseRunning && sess.Status.Phase != herorunv1alpha1.SessionPhaseWaiting {
+		return time.Time{}, time.Time{}, false
+	}
+	rotateAt = sess.Status.StartedAt.Time.Add(w.orch.sessionRotation)
+	cancelAt = rotateAt.Add(RotationGrace)
+	return rotateAt, cancelAt, true
+}
+
+func (w *runWorkflow) isRotationExpired(now time.Time, sess *herorunv1alpha1.Session) bool {
+	if !w.isEternal() || w.orch.sessionRotation <= 0 || sess == nil || sess.Status.StartedAt == nil {
+		return false
+	}
+	return !now.Before(sess.Status.StartedAt.Time.Add(w.orch.sessionRotation + RotationGrace))
+}
+
+func (w *runWorkflow) ensureRotationMessage(ctx context.Context, now time.Time, sess *herorunv1alpha1.Session) error {
+	name := rotationMessageName(sess.Name)
+	if err := w.orch.createNamedSessionMessage(ctx, sess, name, w.run.ID, rotationMessageText); err != nil {
+		if k8serrors.IsAlreadyExists(err) {
+			return nil
+		}
+		return fmt.Errorf("creating rotation message %s: %w", name, err)
+	}
+	w.appendEvent(ctx, now, state.PhaseWorking, "session_rotation_requested", fmt.Sprintf("Requested rotation for session %s", sess.Name), map[string]any{"session_id": sess.Name, "message": name})
+	return nil
+}
+
+func (w *runWorkflow) cancelSession(ctx context.Context, sess *herorunv1alpha1.Session, reason string) error {
 	key := client.ObjectKeyFromObject(sess)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var current herorunv1alpha1.Session
@@ -459,7 +515,7 @@ func (w *runWorkflow) cancelSession(ctx context.Context, sess *herorunv1alpha1.S
 		}
 		now := metav1.NewTime(w.orch.clock().UTC())
 		current.Status.Phase, current.Status.Outcome = herorunv1alpha1.SessionPhaseCanceled, herorunv1alpha1.SessionOutcomeCanceled
-		current.Status.Error, current.Status.WaitingUntil, current.Status.WaitFor = "run deadline exceeded", nil, nil
+		current.Status.Error, current.Status.WaitingUntil, current.Status.WaitFor = reason, nil, nil
 		current.Status.FinishedAt, current.Status.ObservedAt = &now, &now
 		return w.orch.kubeClient.Status().Update(ctx, &current)
 	})
@@ -479,10 +535,16 @@ func (w *runWorkflow) failDeadlineExceeded(now time.Time) workflowResult {
 	return res
 }
 
-func (w *runWorkflow) workingWaitResult(now time.Time) workflowResult {
+func (w *runWorkflow) workingWaitResult(now time.Time, sess *herorunv1alpha1.Session) workflowResult {
 	var requeueAfter time.Duration
 	if deadline := w.effectiveDeadline(); deadline != nil {
 		requeueAfter = deadline.Sub(now)
+	} else if rotateAt, cancelAt, ok := w.rotationTimes(sess); ok {
+		if now.Before(rotateAt) {
+			requeueAfter = rotateAt.Sub(now)
+		} else {
+			requeueAfter = cancelAt.Sub(now)
+		}
 	}
 	return workflowResult{wait: true, requeueAfter: requeueAfter}
 }
