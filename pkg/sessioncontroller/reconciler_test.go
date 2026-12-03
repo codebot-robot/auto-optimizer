@@ -49,6 +49,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	herorunv1alpha1 "github.com/gke-labs/auto-optimizer/api/herorun/v1alpha1"
+	"github.com/gke-labs/auto-optimizer/pkg/forge"
 	"github.com/gke-labs/auto-optimizer/pkg/llm"
 	"github.com/gke-labs/auto-optimizer/pkg/session"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
@@ -2503,6 +2504,113 @@ func TestReconcile_Wait(t *testing.T) {
 		msg := newSessionMessage("predmsg", env.now, herorunv1alpha1.SessionMessageSpec{SessionName: "predparent", Text: "hi"})
 		if !msgPred.Create(event.CreateEvent{Object: msg}) {
 			t.Errorf("SessionMessage create should pass sessionMessagePredicate")
+		}
+	})
+
+	t.Run("polls watched pull requests at PRPollInterval, tolerates errors, and wakes on close or merge", func(t *testing.T) {
+		const repoURL = "https://github.com/gke-labs/test-repo"
+		captureWaitResult := func(callID string, out *string) func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+			return func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+				for _, m := range req.Messages {
+					if m.Role == "tool" && m.ToolCallID == callID && m.Content != nil {
+						*out = *m.Content
+					}
+				}
+				return textReply("Done.")(ctx, req)
+			}
+		}
+
+		// Case 1: PR-only wait (WakeAt == nil) polls at defaultPRPollInterval while open and wakes on close.
+		fakeForge := forge.NewFake()
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{Number: 42, State: "open"}})
+		root := pendingSession("waitpr", herorunv1alpha1.SessionSpec{
+			RunID: "run-wait-pr", Repository: repoURL, InitialPrompt: "Wait for PR #42.",
+		})
+		var waitResult string
+		fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			toolCallReply("call-w-pr", "wait", map[string]any{"pull_requests": []int{42}}),
+			captureWaitResult("call-w-pr", &waitResult),
+		}}
+		env := newTestEnv(t, fakeLLM, []client.Object{root}, func(opts *Options) {
+			opts.ForgeFor = func(string) (forge.Forge, error) { return fakeForge, nil }
+		})
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: root.Name}}
+
+		res, err := env.reconciler.Reconcile(t.Context(), req)
+		if err != nil || res.RequeueAfter != defaultPRPollInterval {
+			t.Fatalf("first Reconcile = (%+v, %v), want RequeueAfter=%v", res, err, defaultPRPollInterval)
+		}
+		if cur := env.getSession(t, root.Name); cur.Status.Phase != herorunv1alpha1.SessionPhaseWaiting || cur.Status.WaitFor == nil || cur.Status.WaitFor.WakeAt != nil {
+			t.Fatalf("status = %+v, want Waiting with nil WakeAt", cur.Status)
+		}
+		if res, err = env.reconciler.Reconcile(t.Context(), req); err != nil || res.RequeueAfter != defaultPRPollInterval || fakeLLM.calls != 1 {
+			t.Fatalf("open-PR Reconcile = (%+v, %v) calls=%d, want RequeueAfter=%v calls=1", res, err, fakeLLM.calls, defaultPRPollInterval)
+		}
+
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{Number: 42, State: "closed"}})
+		if res, err = env.reconciler.Reconcile(t.Context(), req); err != nil || res != (reconcile.Result{}) {
+			t.Fatalf("closed-PR Reconcile = (%+v, %v), want empty result and nil error", res, err)
+		}
+		if waitResult != "Pull request #42 is now closed." {
+			t.Errorf("waitResult = %q, want %q", waitResult, "Pull request #42 is now closed.")
+		}
+		if got := env.getSession(t, root.Name); got.Status.Phase != herorunv1alpha1.SessionPhaseSucceeded {
+			t.Errorf("final phase = %q, want Succeeded", got.Status.Phase)
+		}
+
+		// Case 2: Long WakeAt is capped to PRPollInterval; transient forge errors keep waiting; empty pr.Repository defaults to spec.repository.
+		const pollInterval = 30 * time.Second
+		var forgeErr error
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{Number: 7, State: "open"}})
+		root2 := pendingSession("waitprerr", herorunv1alpha1.SessionSpec{
+			RunID: "run-wait-pr-err", Repository: repoURL, InitialPrompt: "Wait for PR #7.",
+		})
+		var waitResult2 string
+		fakeLLM2 := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			toolCallReply("call-w-pr-err", "wait", map[string]any{"timeout": "1h", "pull_requests": []int{7}}),
+			captureWaitResult("call-w-pr-err", &waitResult2),
+		}}
+		env2 := newTestEnv(t, fakeLLM2, []client.Object{root2}, func(opts *Options) {
+			opts.PRPollInterval = pollInterval
+			opts.ForgeFor = func(string) (forge.Forge, error) {
+				if forgeErr != nil {
+					return nil, forgeErr
+				}
+				return fakeForge, nil
+			}
+		})
+		req2 := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: root2.Name}}
+
+		if res, err = env2.reconciler.Reconcile(t.Context(), req2); err != nil || res.RequeueAfter != pollInterval {
+			t.Fatalf("yield Reconcile = (%+v, %v), want RequeueAfter=%v", res, err, pollInterval)
+		}
+		fakeForge.SetListPullRequestsError(errors.New("github 502"))
+		if res, err = env2.reconciler.Reconcile(t.Context(), req2); err != nil || res.RequeueAfter != pollInterval {
+			t.Fatalf("list-error Reconcile = (%+v, %v), want RequeueAfter=%v", res, err, pollInterval)
+		}
+		forgeErr = errors.New("forge unavailable")
+		if res, err = env2.reconciler.Reconcile(t.Context(), req2); err != nil || res.RequeueAfter != pollInterval || fakeLLM2.calls != 1 {
+			t.Fatalf("forge-error Reconcile = (%+v, %v) calls=%d, want RequeueAfter=%v calls=1", res, err, fakeLLM2.calls, pollInterval)
+		}
+		if cur := env2.getSession(t, root2.Name); cur.Status.Phase != herorunv1alpha1.SessionPhaseWaiting {
+			t.Fatalf("phase after transient errors = %q, want Waiting", cur.Status.Phase)
+		}
+
+		forgeErr = nil
+		if err := env2.reconciler.updateStatus(t.Context(), root2, func(st *herorunv1alpha1.SessionStatus, _ metav1.Time) {
+			st.WaitFor.PullRequests = []herorunv1alpha1.PullRequestWait{{Number: 7}}
+		}); err != nil {
+			t.Fatalf("updateStatus: %v", err)
+		}
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{Number: 7, State: "merged"}})
+		if res, err = env2.reconciler.Reconcile(t.Context(), req2); err != nil || res != (reconcile.Result{}) {
+			t.Fatalf("merged-PR Reconcile = (%+v, %v), want empty result and nil error", res, err)
+		}
+		if waitResult2 != "Pull request #7 is now merged." {
+			t.Errorf("waitResult2 = %q, want %q", waitResult2, "Pull request #7 is now merged.")
+		}
+		if got := env2.getSession(t, root2.Name); got.Status.Phase != herorunv1alpha1.SessionPhaseSucceeded {
+			t.Errorf("final phase = %q, want Succeeded", got.Status.Phase)
 		}
 	})
 }

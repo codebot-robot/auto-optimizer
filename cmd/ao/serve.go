@@ -426,7 +426,7 @@ func runServe(ctx context.Context, opts serveOptions) error {
 	if err := orchestrator.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setting up orchestrator controller: %w", err)
 	}
-	if err := setupSessionController(mgr, sessionStore, stateStore, harnessFactory, orchestrator, opts); err != nil {
+	if err := setupSessionController(mgr, sessionStore, stateStore, harnessFactory, orchestrator, forgeFor, opts); err != nil {
 		return err
 	}
 
@@ -553,6 +553,7 @@ func setupSessionController(
 	stateStore state.Store,
 	harnessFactory func(string) (*session.Harness, error),
 	orchestrator *run.Orchestrator,
+	forgeFor func(string) (forge.Forge, error),
 	opts serveOptions,
 ) error {
 	reconciler, err := sessioncontroller.NewReconciler(sessioncontroller.Options{
@@ -561,6 +562,7 @@ func setupSessionController(
 		StateStore:      stateStore,
 		HarnessFactory:  harnessFactory,
 		SandboxOwnerFor: orchestrator.SandboxOwnerForSession,
+		ForgeFor:        forgeFor,
 		DefaultToolset:  opts.toolset,
 		DefaultMaxTurns: opts.orchestrator.MaxTurns,
 		DefaultMaxDepth: opts.orchestrator.MaxSessionDepth,

@@ -1034,7 +1034,7 @@ func TestSetupControllersWithManager(t *testing.T) {
 	}
 	if err := setupSessionController(mgr, sessionStore, stateStore, func(string) (*session.Harness, error) {
 		return harness, nil
-	}, orch, opts); err != nil {
+	}, orch, nil, opts); err != nil {
 		t.Fatalf("setupSessionController: %v", err)
 	}
 }
