@@ -185,7 +185,8 @@ func TestListPullRequests_PrefixFiltering(t *testing.T) {
 				"body": "Body 1",
 				"html_url": "https://github.com/testowner/testrepo/pull/1",
 				"state": "open",
-				"head": {"ref": "ao/goal-1/run-1"},
+				"updated_at": "2026-12-03T10:00:00Z",
+				"head": {"ref": "ao/goal-1/run-1", "sha": "abc123"},
 				"base": {"ref": "main"}
 			},
 			{
@@ -228,6 +229,9 @@ func TestListPullRequests_PrefixFiltering(t *testing.T) {
 	}
 	if aoPRs[0].Number != 1 || aoPRs[1].Number != 2 {
 		t.Errorf("unexpected PR numbers: %v, %v", aoPRs[0].Number, aoPRs[1].Number)
+	}
+	if aoPRs[0].HeadSHA != "abc123" || aoPRs[0].UpdatedAt.IsZero() {
+		t.Errorf("PR 1 HeadSHA=%q UpdatedAt=%v, want abc123 and non-zero timestamp", aoPRs[0].HeadSHA, aoPRs[0].UpdatedAt)
 	}
 
 	// 2. Filter by specific prefix "ao/goal-1"

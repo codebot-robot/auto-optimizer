@@ -91,13 +91,15 @@ type PushCredentialer interface {
 
 // PullRequest represents a pull request or change request on a forge.
 type PullRequest struct {
-	Number int    `json:"number"`
-	Title  string `json:"title"`
-	Body   string `json:"body"`
-	Head   string `json:"head"`
-	Base   string `json:"base"`
-	URL    string `json:"url"`
-	State  string `json:"state"`
+	Number    int       `json:"number"`
+	Title     string    `json:"title"`
+	Body      string    `json:"body"`
+	Head      string    `json:"head"`
+	HeadSHA   string    `json:"headSHA,omitempty"`
+	Base      string    `json:"base"`
+	URL       string    `json:"url"`
+	State     string    `json:"state"`
+	UpdatedAt time.Time `json:"updatedAt,omitempty"`
 }
 
 // ErrPullRequestExists is a sentinel error indicating that a pull request already exists.

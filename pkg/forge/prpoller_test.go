@@ -1,0 +1,215 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package forge
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type countingPRForge struct {
+	*FakeForge
+	listCalls atomic.Int32
+}
+
+func (c *countingPRForge) ListPullRequests(ctx context.Context, repoURL, headPrefix string) ([]PullRequest, error) {
+	c.listCalls.Add(1)
+	return c.FakeForge.ListPullRequests(ctx, repoURL, headPrefix)
+}
+
+func TestPRPoller_SharedPollingAndVersionChange(t *testing.T) {
+	const (
+		repoA = "https://github.com/gke-labs/repo-a"
+		repoB = "https://github.com/gke-labs/repo-b"
+	)
+	t0 := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	now := t0
+
+	fake := &countingPRForge{FakeForge: NewFake()}
+	fake.SetPullRequests(repoA, []PullRequest{
+		{Number: 1, State: "open", HeadSHA: "aaa", UpdatedAt: t0},
+		{Number: 2, State: "open", HeadSHA: "bbb", UpdatedAt: t0},
+	})
+	fake.SetPullRequests(repoB, []PullRequest{
+		{Number: 9, State: "open", HeadSHA: "ccc", UpdatedAt: t0},
+	})
+
+	poller := NewPRPoller(PRPollerOptions{
+		ForgeFor:     func(string) (Forge, error) { return fake, nil },
+		PollInterval: 30 * time.Second,
+		Clock:        func() time.Time { return now },
+	})
+
+	// No watched repos -> PollOnce does not call forge.
+	if err := poller.PollOnce(t.Context()); err != nil {
+		t.Fatalf("PollOnce (empty): %v", err)
+	}
+	if fake.listCalls.Load() != 0 {
+		t.Fatalf("listCalls = %d, want 0 when no repos are watched", fake.listCalls.Load())
+	}
+
+	// Watching multiple PRs in repoA polls repoA only once and ignores unwatched repoB.
+	poller.Watch(repoA, 1)
+	poller.Watch(repoA, 2)
+	if err := poller.PollOnce(t.Context()); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if fake.listCalls.Load() != 1 {
+		t.Fatalf("listCalls = %d, want 1 for shared repoA poll", fake.listCalls.Load())
+	}
+	if _, ok := poller.Get(repoB, 9); ok {
+		t.Errorf("unwatched repoB should not be cached")
+	}
+
+	snap1, ok := poller.Get(repoA, 1)
+	if !ok || snap1.Version == "" || !snap1.ObservedAt.Equal(t0) {
+		t.Fatalf("Get(repoA, 1) = (%+v, %v), want cached snapshot at t0", snap1, ok)
+	}
+	snap2, ok := poller.Get(repoA, 2)
+	if !ok || snap2.Version == "" {
+		t.Fatalf("Get(repoA, 2) = (%+v, %v), want cached snapshot", snap2, ok)
+	}
+
+	// Polling again with unchanged data produces identical Version tokens.
+	now = t0.Add(time.Minute)
+	if err := poller.PollOnce(t.Context()); err != nil {
+		t.Fatalf("second PollOnce: %v", err)
+	}
+	again1, _ := poller.Get(repoA, 1)
+	if again1.Version != snap1.Version {
+		t.Errorf("unchanged PR version changed: %q -> %q", snap1.Version, again1.Version)
+	}
+
+	// New commit (HeadSHA) or comment (UpdatedAt) or state change updates Version.
+	fake.SetPullRequests(repoA, []PullRequest{
+		{Number: 1, State: "open", HeadSHA: "aaa2", UpdatedAt: t0},
+		{Number: 2, State: "open", HeadSHA: "bbb", UpdatedAt: t0.Add(time.Minute)},
+	})
+	if err := poller.PollOnce(t.Context()); err != nil {
+		t.Fatalf("third PollOnce: %v", err)
+	}
+	upd1, _ := poller.Get(repoA, 1)
+	upd2, _ := poller.Get(repoA, 2)
+	if upd1.Version == snap1.Version {
+		t.Errorf("expected version change for HeadSHA update")
+	}
+	if upd2.Version == snap2.Version {
+		t.Errorf("expected version change for UpdatedAt update")
+	}
+}
+
+func TestPRPoller_TransientErrorsPreserveCache(t *testing.T) {
+	const (
+		repoA = "https://github.com/gke-labs/repo-a"
+		repoB = "https://github.com/gke-labs/repo-b"
+	)
+	fake := NewFake()
+	fake.SetPullRequests(repoA, []PullRequest{{Number: 42, State: "open", HeadSHA: "sha1"}})
+	fake.SetPullRequests(repoB, []PullRequest{{Number: 7, State: "open", HeadSHA: "sha2"}})
+
+	var failRepoA error
+	poller := NewPRPoller(PRPollerOptions{
+		ForgeFor: func(repoURL string) (Forge, error) {
+			if repoURL == repoA && failRepoA != nil {
+				return nil, failRepoA
+			}
+			return fake, nil
+		},
+	})
+	poller.Watch(repoA, 42)
+	poller.Watch(repoB, 7)
+
+	if err := poller.PollOnce(t.Context()); err != nil {
+		t.Fatalf("initial PollOnce: %v", err)
+	}
+	initialA, ok := poller.Get(repoA, 42)
+	if !ok {
+		t.Fatal("expected initial snapshot for repoA PR #42")
+	}
+
+	// Forge lookup error on repoA preserves repoA cache while still refreshing repoB.
+	failRepoA = errors.New("forge unavailable")
+	fake.SetPullRequests(repoB, []PullRequest{{Number: 7, State: "closed", HeadSHA: "sha2"}})
+	if err := poller.PollOnce(t.Context()); err == nil {
+		t.Fatal("expected error from PollOnce when repoA forge lookup fails")
+	}
+	stillA, ok := poller.Get(repoA, 42)
+	if !ok || stillA.Version != initialA.Version {
+		t.Errorf("repoA cache after forge error = (%+v, %v), want preserved %+v", stillA, ok, initialA)
+	}
+	snapB, ok := poller.Get(repoB, 7)
+	if !ok || snapB.PullRequest.State != "closed" {
+		t.Errorf("repoB after repoA error = (%+v, %v), want closed", snapB, ok)
+	}
+
+	// ListPullRequests error also preserves existing cache until recovery.
+	failRepoA = nil
+	fake.SetListPullRequestsError(errors.New("github 502"))
+	if err := poller.PollOnce(t.Context()); err == nil {
+		t.Fatal("expected error from PollOnce on ListPullRequests failure")
+	}
+	stillA, ok = poller.Get(repoA, 42)
+	if !ok || stillA.Version != initialA.Version {
+		t.Errorf("repoA cache after list error = (%+v, %v), want preserved %+v", stillA, ok, initialA)
+	}
+
+	// Recovery updates the cache.
+	fake.SetPullRequests(repoA, []PullRequest{{Number: 42, State: "closed", HeadSHA: "sha1"}})
+	if err := poller.PollOnce(t.Context()); err != nil {
+		t.Fatalf("recovery PollOnce: %v", err)
+	}
+	recoveredA, _ := poller.Get(repoA, 42)
+	if recoveredA.PullRequest.State != "closed" || recoveredA.Version == initialA.Version {
+		t.Errorf("recovered repoA = %+v, want closed with new version", recoveredA)
+	}
+}
+
+func TestPRPoller_RunPollsNewlyWatchedRepoAndStopsOnCancel(t *testing.T) {
+	const repoURL = "https://github.com/gke-labs/repo-run"
+	fake := NewFake()
+	fake.SetPullRequests(repoURL, []PullRequest{{Number: 5, State: "open"}})
+
+	poller := NewPRPoller(PRPollerOptions{
+		ForgeFor:     func(string) (Forge, error) { return fake, nil },
+		PollInterval: time.Hour,
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- poller.Run(ctx)
+	}()
+
+	poller.Watch(repoURL, 5)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap, ok := poller.Get(repoURL, 5); ok && snap.PullRequest.State == "open" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, ok := poller.Get(repoURL, 5); !ok {
+		cancel()
+		t.Fatal("Run did not populate cache for newly watched repo")
+	}
+
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("Run exit error = %v, want context.Canceled", err)
+	}
+}

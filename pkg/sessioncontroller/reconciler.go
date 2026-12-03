@@ -57,7 +57,7 @@ import (
 const (
 	defaultMaxConcurrent  = 4
 	defaultMaxDepth       = 3
-	defaultPRPollInterval = 2 * time.Minute
+	defaultPRPollInterval = forge.DefaultPRPollInterval
 	cancelRequeueDelay    = time.Second
 )
 
@@ -68,7 +68,7 @@ type Options struct {
 	StateStore      state.Store
 	HarnessFactory  func(toolset string) (*session.Harness, error)
 	SandboxOwnerFor func(ctx context.Context, obj *herorunv1alpha1.Session) (*session.SandboxOwner, error)
-	ForgeFor        func(repoURL string) (forge.Forge, error)
+	PRPoller        *forge.PRPoller
 	PRPollInterval  time.Duration
 	DefaultToolset  string
 	DefaultMaxTurns int
@@ -110,7 +110,11 @@ func NewReconciler(opts Options) (*Reconciler, error) {
 		opts.DefaultMaxDepth = defaultMaxDepth
 	}
 	if opts.PRPollInterval <= 0 {
-		opts.PRPollInterval = defaultPRPollInterval
+		if opts.PRPoller != nil {
+			opts.PRPollInterval = opts.PRPoller.PollInterval()
+		} else {
+			opts.PRPollInterval = defaultPRPollInterval
+		}
 	}
 	if opts.Clock == nil {
 		opts.Clock = time.Now
@@ -693,6 +697,7 @@ func (r *Reconciler) waitForEvent(ctx context.Context, obj *herorunv1alpha1.Sess
 	if err != nil || ready {
 		return msg, err
 	}
+	r.populateObservedPullRequests(obj, wf)
 	if err := r.updateStatus(ctx, obj, func(st *herorunv1alpha1.SessionStatus, _ metav1.Time) {
 		st.Phase, st.WaitFor = herorunv1alpha1.SessionPhaseWaiting, wf.DeepCopy()
 		st.WaitingUntil = wf.WakeAt.DeepCopy()
@@ -720,6 +725,15 @@ func (r *Reconciler) checkOrResumeWait(ctx context.Context, obj *herorunv1alpha1
 		}
 	}
 	if !ready {
+		if r.populateObservedPullRequests(obj, wf) {
+			if err := r.updateStatus(ctx, obj, func(st *herorunv1alpha1.SessionStatus, _ metav1.Time) {
+				if st.WaitFor != nil {
+					st.WaitFor.PullRequests = append([]herorunv1alpha1.PullRequestWait(nil), wf.PullRequests...)
+				}
+			}); err != nil {
+				return false, reconcile.Result{}, fmt.Errorf("updating observed pull request versions: %w", err)
+			}
+		}
 		return false, r.waitRequeueResult(obj), nil
 	}
 	if callID := pendingWaitToolCallID(msgs); callID != "" {
@@ -738,7 +752,7 @@ func (r *Reconciler) waitRequeueResult(obj *herorunv1alpha1.Session) reconcile.R
 	} else if obj.Spec.Deadline != nil {
 		delay = max(obj.Spec.Deadline.Time.Sub(r.opts.Clock().UTC()), time.Millisecond)
 	}
-	if obj.Status.WaitFor != nil && len(obj.Status.WaitFor.PullRequests) > 0 && r.opts.ForgeFor != nil {
+	if obj.Status.WaitFor != nil && len(obj.Status.WaitFor.PullRequests) > 0 && r.opts.PRPoller != nil {
 		if delay == 0 || r.opts.PRPollInterval < delay {
 			delay = r.opts.PRPollInterval
 		}
@@ -772,8 +786,8 @@ func (r *Reconciler) checkWaitEvents(ctx context.Context, parent *herorunv1alpha
 		}
 	}
 	var prUpdates []string
-	if wf != nil && len(wf.PullRequests) > 0 && r.opts.ForgeFor != nil {
-		prUpdates = r.checkWatchedPullRequests(ctx, parent, wf.PullRequests)
+	if wf != nil && len(wf.PullRequests) > 0 && r.opts.PRPoller != nil {
+		prUpdates = r.checkWatchedPullRequests(parent, wf.PullRequests)
 	}
 	if len(pending) == 0 && len(stopped) == 0 && len(prUpdates) == 0 {
 		return "", false, nil
@@ -792,48 +806,68 @@ func (r *Reconciler) checkWaitEvents(ctx context.Context, parent *herorunv1alpha
 	return strings.Join(parts, " "), true, nil
 }
 
-func (r *Reconciler) checkWatchedPullRequests(ctx context.Context, parent *herorunv1alpha1.Session, watched []herorunv1alpha1.PullRequestWait) []string {
+func (r *Reconciler) populateObservedPullRequests(obj *herorunv1alpha1.Session, wf *herorunv1alpha1.SessionWaitFor) bool {
+	if r.opts.PRPoller == nil || wf == nil {
+		return false
+	}
+	changed := false
+	for i := range wf.PullRequests {
+		pr := &wf.PullRequests[i]
+		repoURL := cmp.Or(pr.Repository, obj.Spec.Repository)
+		if repoURL == "" || pr.Number <= 0 {
+			continue
+		}
+		r.opts.PRPoller.Watch(repoURL, pr.Number)
+		if pr.ObservedVersion == "" {
+			if snap, ok := r.opts.PRPoller.Get(repoURL, pr.Number); ok && snap.Version != "" {
+				pr.ObservedVersion = snap.Version
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func (r *Reconciler) checkWatchedPullRequests(parent *herorunv1alpha1.Session, watched []herorunv1alpha1.PullRequestWait) []string {
+	if r.opts.PRPoller == nil {
+		return nil
+	}
 	var repoOrder []string
-	byRepo := make(map[string]map[int]bool)
+	byRepo := make(map[string]map[int]string)
 	for _, pr := range watched {
 		repoURL := cmp.Or(pr.Repository, parent.Spec.Repository)
 		if repoURL == "" || pr.Number <= 0 {
 			continue
 		}
 		if byRepo[repoURL] == nil {
-			byRepo[repoURL] = make(map[int]bool)
+			byRepo[repoURL] = make(map[int]string)
 			repoOrder = append(repoOrder, repoURL)
 		}
-		byRepo[repoURL][pr.Number] = true
+		r.opts.PRPoller.Watch(repoURL, pr.Number)
+		snap, ok := r.opts.PRPoller.Get(repoURL, pr.Number)
+		if !ok {
+			continue
+		}
+		st := strings.ToLower(strings.TrimSpace(snap.PullRequest.State))
+		switch {
+		case pr.ObservedVersion != "":
+			if snap.Version == pr.ObservedVersion {
+				continue
+			}
+			if st != "" && st != "open" {
+				byRepo[repoURL][pr.Number] = fmt.Sprintf("Pull request #%d is now %s.", pr.Number, st)
+			} else {
+				byRepo[repoURL][pr.Number] = fmt.Sprintf("Pull request #%d was updated.", pr.Number)
+			}
+		case st != "" && st != "open":
+			byRepo[repoURL][pr.Number] = fmt.Sprintf("Pull request #%d is now %s.", pr.Number, st)
+		}
 	}
 	var updates []string
 	for _, repoURL := range repoOrder {
-		f, err := r.opts.ForgeFor(repoURL)
-		if err != nil {
-			scoped.Log(ctx).V(1).Info("failed to resolve forge for watched pull requests", "session", parent.Name, "repo", repoURL, "error", err)
-			continue
-		}
-		creator, ok := f.(forge.ChangeRequestCreator)
-		if !ok {
-			scoped.Log(ctx).V(1).Info("forge does not support listing pull requests", "session", parent.Name, "repo", repoURL)
-			continue
-		}
-		prs, err := creator.ListPullRequests(ctx, repoURL, "")
-		if err != nil {
-			scoped.Log(ctx).V(1).Info("failed to list watched pull requests", "session", parent.Name, "repo", repoURL, "error", err)
-			continue
-		}
-		states := make(map[int]string)
-		for _, pr := range prs {
-			if !byRepo[repoURL][pr.Number] {
-				continue
-			}
-			if st := strings.ToLower(strings.TrimSpace(pr.State)); st != "" && st != "open" {
-				states[pr.Number] = st
-			}
-		}
-		for _, num := range slices.Sorted(maps.Keys(states)) {
-			updates = append(updates, fmt.Sprintf("Pull request #%d is now %s.", num, states[num]))
+		msgs := byRepo[repoURL]
+		for _, num := range slices.Sorted(maps.Keys(msgs)) {
+			updates = append(updates, msgs[num])
 		}
 	}
 	return updates
