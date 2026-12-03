@@ -71,6 +71,9 @@ var (
 	// ErrSessionFinished is returned when a tool signals that the session should end.
 	ErrSessionFinished = errors.New("session finished")
 
+	// ErrSessionWaiting is returned when a tool yields control so the session can wait durably.
+	ErrSessionWaiting = errors.New("session waiting")
+
 	// ErrPodNotFound is returned when a sandbox pod does not exist yet.
 	ErrPodNotFound = errors.New("sandbox pod not found")
 )
@@ -2333,6 +2336,9 @@ func (h *Harness) executeToolCalls(ctx context.Context, session *Session, events
 		}
 
 		if approved {
+			if errors.Is(callErr, ErrSessionWaiting) {
+				return callErr
+			}
 			if errors.Is(callErr, ErrSessionFinished) || errors.Is(callErr, ErrPullRequestRequested) {
 				if toolMsg.Role == "" {
 					toolMsg.Role = "tool"
@@ -2373,11 +2379,17 @@ func (h *Harness) executeToolCalls(ctx context.Context, session *Session, events
 	return nil
 }
 
+func isControlFlowErr(err error) bool {
+	return errors.Is(err, ErrSessionFinished) ||
+		errors.Is(err, ErrPullRequestRequested) ||
+		errors.Is(err, ErrSessionWaiting)
+}
+
 // callWithSandboxRetry executes a tool call using initialSb and, if the call fails because
 // the active sandbox died, drops it, creates a new sandbox on demand, and retries the call once.
 func (h *Harness) callWithSandboxRetry(ctx context.Context, session *Session, toolName string, initialSb tools.Sandbox, callFn func(sb tools.Sandbox) (llm.Message, error)) (llm.Message, error) {
 	msg, callErr := callFn(initialSb)
-	if callErr != nil && ctx.Err() == nil {
+	if callErr != nil && ctx.Err() == nil && !isControlFlowErr(callErr) {
 		if sb, ok := initialSb.(*Sandbox); ok {
 			owner := session.SandboxOwner()
 			if owner.harness == nil {

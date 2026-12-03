@@ -179,6 +179,64 @@ func (f *fakeFinishTool) Run(_ context.Context, _ tools.Sandbox) (llm.Message, e
 	return llm.Message{Content: &content}, ErrSessionFinished
 }
 
+type fakeWaitTool struct{}
+
+func (f *fakeWaitTool) Schema() llm.Tool {
+	return llm.Tool{
+		Type:     "function",
+		Function: llm.ToolFunction{Name: "wait"},
+	}
+}
+
+func (f *fakeWaitTool) Run(_ context.Context, _ tools.Sandbox) (llm.Message, error) {
+	return llm.Message{}, ErrSessionWaiting
+}
+
+func TestHarness_WithExtraTools_SessionWaiting_YieldsWithoutToolResult(t *testing.T) {
+	ctx := t.Context()
+	scripted := &scriptedLLM{
+		responses: []*llm.ChatCompletionResponse{
+			{
+				ID: "resp-wait",
+				Choices: []llm.Choice{
+					{
+						Message: llm.Message{
+							Role: "assistant",
+							ToolCalls: []llm.ToolCall{
+								{
+									ID:       "call-wait",
+									Type:     "function",
+									Function: llm.FunctionCall{Name: "wait", Arguments: `{"timeout":"1h"}`},
+								},
+							},
+						},
+						FinishReason: "tool_calls",
+					},
+				},
+			},
+		},
+	}
+
+	h := NewHarness(scripted, nil, tools.NewRegistry(), RunOptions{}).WithExtraTools(&fakeWaitTool{})
+	store := NewFileStore(t.TempDir())
+	sess, err := h.NewSession(ctx, store, "waitsess", Metadata{})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	if err := h.RunTurn(ctx, sess, "start", &recordingEvents{}); !errors.Is(err, ErrSessionWaiting) {
+		t.Fatalf("RunTurn err = %v, want ErrSessionWaiting", err)
+	}
+
+	msgs, _, err := store.LoadSession(ctx, "waitsess")
+	if err != nil {
+		t.Fatalf("LoadSession: %v", err)
+	}
+	if len(msgs) != 2 || msgs[1].Role != "assistant" || len(msgs[1].ToolCalls) != 1 || msgs[1].ToolCalls[0].ID != "call-wait" {
+		t.Fatalf("persisted messages = %+v, want [user, assistant(call-wait)] without tool result", msgs)
+	}
+}
+
 type fakeFailingTool struct{}
 
 func (f *fakeFailingTool) Schema() llm.Tool {
