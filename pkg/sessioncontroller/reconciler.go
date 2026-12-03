@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -44,6 +45,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	herorunv1alpha1 "github.com/gke-labs/auto-optimizer/api/herorun/v1alpha1"
+	"github.com/gke-labs/auto-optimizer/pkg/forge"
 	"github.com/gke-labs/auto-optimizer/pkg/llm"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 	"github.com/gke-labs/auto-optimizer/pkg/session"
@@ -53,9 +55,10 @@ import (
 )
 
 const (
-	defaultMaxConcurrent = 4
-	defaultMaxDepth      = 3
-	cancelRequeueDelay   = time.Second
+	defaultMaxConcurrent  = 4
+	defaultMaxDepth       = 3
+	defaultPRPollInterval = 2 * time.Minute
+	cancelRequeueDelay    = time.Second
 )
 
 // Options configures a Session Reconciler.
@@ -65,6 +68,8 @@ type Options struct {
 	StateStore      state.Store
 	HarnessFactory  func(toolset string) (*session.Harness, error)
 	SandboxOwnerFor func(ctx context.Context, obj *herorunv1alpha1.Session) (*session.SandboxOwner, error)
+	ForgeFor        func(repoURL string) (forge.Forge, error)
+	PRPollInterval  time.Duration
 	DefaultToolset  string
 	DefaultMaxTurns int
 	DefaultMaxDepth int
@@ -103,6 +108,9 @@ func NewReconciler(opts Options) (*Reconciler, error) {
 	}
 	if opts.DefaultMaxDepth <= 0 {
 		opts.DefaultMaxDepth = defaultMaxDepth
+	}
+	if opts.PRPollInterval <= 0 {
+		opts.PRPollInterval = defaultPRPollInterval
 	}
 	if opts.Clock == nil {
 		opts.Clock = time.Now
@@ -724,15 +732,21 @@ func (r *Reconciler) checkOrResumeWait(ctx context.Context, obj *herorunv1alpha1
 }
 
 func (r *Reconciler) waitRequeueResult(obj *herorunv1alpha1.Session) reconcile.Result {
-	var wakeAt time.Time
+	var delay time.Duration
 	if obj.Status.WaitFor != nil && obj.Status.WaitFor.WakeAt != nil {
-		wakeAt = obj.Status.WaitFor.WakeAt.Time
+		delay = max(obj.Status.WaitFor.WakeAt.Time.Sub(r.opts.Clock().UTC()), time.Millisecond)
 	} else if obj.Spec.Deadline != nil {
-		wakeAt = obj.Spec.Deadline.Time
-	} else {
+		delay = max(obj.Spec.Deadline.Time.Sub(r.opts.Clock().UTC()), time.Millisecond)
+	}
+	if obj.Status.WaitFor != nil && len(obj.Status.WaitFor.PullRequests) > 0 && r.opts.ForgeFor != nil {
+		if delay == 0 || r.opts.PRPollInterval < delay {
+			delay = r.opts.PRPollInterval
+		}
+	}
+	if delay == 0 {
 		return reconcile.Result{}
 	}
-	return reconcile.Result{RequeueAfter: max(wakeAt.Sub(r.opts.Clock().UTC()), time.Millisecond)}
+	return reconcile.Result{RequeueAfter: delay}
 }
 
 func (r *Reconciler) checkWaitEvents(ctx context.Context, parent *herorunv1alpha1.Session, wf *herorunv1alpha1.SessionWaitFor, seen map[string]bool) (string, bool, error) {
@@ -757,7 +771,11 @@ func (r *Reconciler) checkWaitEvents(ctx context.Context, parent *herorunv1alpha
 			}
 		}
 	}
-	if len(pending) == 0 && len(stopped) == 0 {
+	var prUpdates []string
+	if wf != nil && len(wf.PullRequests) > 0 && r.opts.ForgeFor != nil {
+		prUpdates = r.checkWatchedPullRequests(ctx, parent, wf.PullRequests)
+	}
+	if len(pending) == 0 && len(stopped) == 0 && len(prUpdates) == 0 {
 		return "", false, nil
 	}
 	slices.Sort(stopped)
@@ -770,7 +788,55 @@ func (r *Reconciler) checkWaitEvents(ctx context.Context, parent *herorunv1alpha
 	} else if len(stopped) > 1 {
 		parts = append(parts, fmt.Sprintf("Child sessions stopped: %s.", strings.Join(stopped, ", ")))
 	}
+	parts = append(parts, prUpdates...)
 	return strings.Join(parts, " "), true, nil
+}
+
+func (r *Reconciler) checkWatchedPullRequests(ctx context.Context, parent *herorunv1alpha1.Session, watched []herorunv1alpha1.PullRequestWait) []string {
+	var repoOrder []string
+	byRepo := make(map[string]map[int]bool)
+	for _, pr := range watched {
+		repoURL := cmp.Or(pr.Repository, parent.Spec.Repository)
+		if repoURL == "" || pr.Number <= 0 {
+			continue
+		}
+		if byRepo[repoURL] == nil {
+			byRepo[repoURL] = make(map[int]bool)
+			repoOrder = append(repoOrder, repoURL)
+		}
+		byRepo[repoURL][pr.Number] = true
+	}
+	var updates []string
+	for _, repoURL := range repoOrder {
+		f, err := r.opts.ForgeFor(repoURL)
+		if err != nil {
+			scoped.Log(ctx).V(1).Info("failed to resolve forge for watched pull requests", "session", parent.Name, "repo", repoURL, "error", err)
+			continue
+		}
+		creator, ok := f.(forge.ChangeRequestCreator)
+		if !ok {
+			scoped.Log(ctx).V(1).Info("forge does not support listing pull requests", "session", parent.Name, "repo", repoURL)
+			continue
+		}
+		prs, err := creator.ListPullRequests(ctx, repoURL, "")
+		if err != nil {
+			scoped.Log(ctx).V(1).Info("failed to list watched pull requests", "session", parent.Name, "repo", repoURL, "error", err)
+			continue
+		}
+		states := make(map[int]string)
+		for _, pr := range prs {
+			if !byRepo[repoURL][pr.Number] {
+				continue
+			}
+			if st := strings.ToLower(strings.TrimSpace(pr.State)); st != "" && st != "open" {
+				states[pr.Number] = st
+			}
+		}
+		for _, num := range slices.Sorted(maps.Keys(states)) {
+			updates = append(updates, fmt.Sprintf("Pull request #%d is now %s.", num, states[num]))
+		}
+	}
+	return updates
 }
 
 func pendingWaitToolCallID(msgs []llm.Message) string {
