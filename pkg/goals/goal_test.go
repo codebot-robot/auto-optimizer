@@ -450,8 +450,11 @@ func TestLoadDir_RepoGoals(t *testing.T) {
 	if docGoal.Verify != wantVerify {
 		t.Errorf("improve-doc-comments verify = %q, want %q", docGoal.Verify, wantVerify)
 	}
-	if docGoal.Budget == nil || docGoal.Budget.MaxDuration != "15m" {
-		t.Errorf("improve-doc-comments budget = %+v, want maxDuration 15m", docGoal.Budget)
+	if !docGoal.Eternal {
+		t.Errorf("improve-doc-comments eternal = %v, want true", docGoal.Eternal)
+	}
+	if docGoal.Budget != nil {
+		t.Errorf("improve-doc-comments budget = %+v, want nil", docGoal.Budget)
 	}
 }
 
