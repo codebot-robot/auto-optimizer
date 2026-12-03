@@ -7057,6 +7057,10 @@ func TestOrchestratorOptions_AddFlags(t *testing.T) {
 	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
 	opts.AddFlags(fs)
 
+	if opts.SessionRotation != DefaultSessionRotation {
+		t.Errorf("default SessionRotation = %v, want %v", opts.SessionRotation, DefaultSessionRotation)
+	}
+
 	if err := fs.Parse([]string{
 		"--max-turns", "25",
 		"--max-concurrent-runs", "3",
@@ -7064,6 +7068,7 @@ func TestOrchestratorOptions_AddFlags(t *testing.T) {
 		"--ready-timeout", "2m",
 		"--verify-timeout", "5m",
 		"--max-run-duration", "30m",
+		"--session-rotation", "12h",
 		"--workspace-storage-class", "fast-ssd",
 		"--workspace-size", "50Gi",
 	}); err != nil {
@@ -7088,11 +7093,21 @@ func TestOrchestratorOptions_AddFlags(t *testing.T) {
 	if opts.DefaultMaxDuration != 30*time.Minute {
 		t.Errorf("DefaultMaxDuration = %v, want 30m", opts.DefaultMaxDuration)
 	}
+	if opts.SessionRotation != 12*time.Hour {
+		t.Errorf("SessionRotation = %v, want 12h", opts.SessionRotation)
+	}
 	if opts.WorkspaceStorageClass != "fast-ssd" {
 		t.Errorf("WorkspaceStorageClass = %q, want 'fast-ssd'", opts.WorkspaceStorageClass)
 	}
 	if opts.WorkspaceSize != "50Gi" {
 		t.Errorf("WorkspaceSize = %q, want '50Gi'", opts.WorkspaceSize)
+	}
+
+	if err := fs.Parse([]string{"--session-rotation", "0"}); err != nil {
+		t.Fatalf("Parse --session-rotation 0: %v", err)
+	}
+	if opts.SessionRotation != 0 {
+		t.Errorf("SessionRotation after --session-rotation 0 = %v, want 0", opts.SessionRotation)
 	}
 }
 
@@ -7193,6 +7208,13 @@ func TestOrchestratorOptions_Validate(t *testing.T) {
 				o.DefaultMaxDuration = -1 * time.Second
 			},
 			wantErrSubstr: "DefaultMaxDuration",
+		},
+		{
+			name: "negative SessionRotation",
+			mutate: func(o *OrchestratorOptions) {
+				o.SessionRotation = -1 * time.Second
+			},
+			wantErrSubstr: "SessionRotation",
 		},
 		{
 			name: "portal binder without policy factory",

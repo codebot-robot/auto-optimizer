@@ -157,6 +157,12 @@ func TestServeFlags(t *testing.T) {
 	} else if maxRunDurationFlag.DefValue != "1h0m0s" {
 		t.Errorf("expected default max-run-duration to be 1h0m0s, got %s", maxRunDurationFlag.DefValue)
 	}
+	sessionRotationFlag := cmd.Flag("session-rotation")
+	if sessionRotationFlag == nil {
+		t.Error("expected --session-rotation flag on ao serve")
+	} else if sessionRotationFlag.DefValue != "24h0m0s" {
+		t.Errorf("expected default session-rotation to be 24h0m0s, got %s", sessionRotationFlag.DefValue)
+	}
 	publicURLFlag := cmd.Flag("public-url")
 	if publicURLFlag == nil {
 		t.Error("expected --public-url flag on ao serve")
