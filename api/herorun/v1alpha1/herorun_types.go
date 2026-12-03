@@ -69,6 +69,10 @@ type GoalDefinition struct {
 	// Agents lists custom agents permitted to work on this goal.
 	// +optional
 	Agents []string `json:"agents,omitempty"`
+
+	// Eternal marks the goal as running continuously without a finite deadline or turn cap.
+	// +optional
+	Eternal bool `json:"eternal,omitempty"`
 }
 
 // MetricSpec defines benchmark measurement parameters for a metric goal.

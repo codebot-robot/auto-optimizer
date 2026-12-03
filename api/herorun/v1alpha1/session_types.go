@@ -66,6 +66,9 @@ const (
 	SessionOutcomeFailed SessionOutcome = "Failed"
 )
 
+// UnlimitedMaxTurns disables the turn limit for a Session when set on SessionSpec.MaxTurns.
+const UnlimitedMaxTurns = -1
+
 // SessionSpec defines the immutable desired inputs for running a root or child Session.
 // Bulk payloads such as conversation transcripts (messages.jsonl) and unabridged tool
 // outputs live on the state volume rather than in Session.
@@ -107,7 +110,7 @@ type SessionSpec struct {
 	// WorkspaceClaimName is the name of the PVC holding the shared workspace, if any.
 	// +optional
 	WorkspaceClaimName string `json:"workspaceClaimName,omitempty"`
-	// MaxTurns limits the number of LLM turns for this session (0 uses the controller default).
+	// MaxTurns limits the number of LLM turns for this session (0 uses the controller default; negative means unlimited).
 	// +optional
 	MaxTurns int `json:"maxTurns,omitempty"`
 	// MaxDepth limits how deep child sessions may be nested under this session (0 uses the controller default).
