@@ -15,6 +15,7 @@
 package forge
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -74,9 +75,10 @@ type PRPoller struct {
 	clock        func() time.Time
 	wakeCh       chan struct{}
 
-	mu      sync.RWMutex
-	watched map[string]map[int]struct{}
-	cache   map[string]map[int]PRSnapshot
+	mu        sync.RWMutex
+	watched   map[string]map[int]struct{}
+	cache     map[string]map[int]PRSnapshot
+	listeners []func(repoURL string, number int, snap PRSnapshot)
 }
 
 // NewPRPoller constructs a PRPoller with the given options.
@@ -127,6 +129,17 @@ func (p *PRPoller) Watch(repoURL string, number int) {
 	}
 }
 
+// Subscribe registers a listener that runs whenever a pull request is newly
+// cached or its Version changes. Listeners run outside the poller lock.
+func (p *PRPoller) Subscribe(fn func(repoURL string, number int, snap PRSnapshot)) {
+	if fn == nil {
+		return
+	}
+	p.mu.Lock()
+	p.listeners = append(p.listeners, fn)
+	p.mu.Unlock()
+}
+
 // Get returns the latest cached snapshot for the repository and pull request number.
 func (p *PRPoller) Get(repoURL string, number int) (PRSnapshot, bool) {
 	p.mu.RLock()
@@ -163,8 +176,28 @@ func (p *PRPoller) PollRepo(ctx context.Context, repoURL string) error {
 		}
 	}
 	p.mu.Lock()
+	prev := p.cache[repoURL]
 	p.cache[repoURL] = snaps
+	var changed []PRSnapshot
+	var listeners []func(repoURL string, number int, snap PRSnapshot)
+	if len(p.listeners) > 0 {
+		for num, snap := range snaps {
+			if old, ok := prev[num]; !ok || old.Version != snap.Version {
+				changed = append(changed, snap)
+			}
+		}
+		listeners = slices.Clone(p.listeners)
+	}
 	p.mu.Unlock()
+
+	slices.SortFunc(changed, func(a, b PRSnapshot) int {
+		return cmp.Compare(a.PullRequest.Number, b.PullRequest.Number)
+	})
+	for _, snap := range changed {
+		for _, fn := range listeners {
+			fn(repoURL, snap.PullRequest.Number, snap)
+		}
+	}
 	return nil
 }
 

@@ -41,8 +41,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	herorunv1alpha1 "github.com/gke-labs/auto-optimizer/api/herorun/v1alpha1"
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
@@ -59,6 +61,7 @@ const (
 	defaultMaxDepth       = 3
 	defaultPRPollInterval = forge.DefaultPRPollInterval
 	cancelRequeueDelay    = time.Second
+	prEventsBufferSize    = 256
 )
 
 // Options configures a Session Reconciler.
@@ -78,6 +81,11 @@ type Options struct {
 	EstimateCost    func(model string, messages []llm.Message) float64
 }
 
+type prWatchKey struct {
+	repoURL string
+	number  int
+}
+
 // Reconciler watches Session custom resources and drives each session's LLM loop.
 type Reconciler struct {
 	opts Options
@@ -88,6 +96,11 @@ type Reconciler struct {
 
 	handlesMu sync.Mutex
 	active    map[types.NamespacedName]*context.CancelFunc
+
+	prEvents chan event.GenericEvent
+
+	prWaitMu  sync.Mutex
+	prWaiters map[prWatchKey]map[types.NamespacedName]struct{}
 }
 
 type runState int
@@ -119,11 +132,17 @@ func NewReconciler(opts Options) (*Reconciler, error) {
 	if opts.Clock == nil {
 		opts.Clock = time.Now
 	}
-	return &Reconciler{
+	r := &Reconciler{
 		opts:       opts,
 		runBudgets: make(map[string]*session.TurnBudget),
 		active:     make(map[types.NamespacedName]*context.CancelFunc),
-	}, nil
+		prEvents:   make(chan event.GenericEvent, prEventsBufferSize),
+		prWaiters:  make(map[prWatchKey]map[types.NamespacedName]struct{}),
+	}
+	if r.opts.PRPoller != nil {
+		r.opts.PRPoller.Subscribe(r.onPRUpdate)
+	}
+	return r, nil
 }
 
 // SetupWithManager registers the Session reconciler with mgr.
@@ -132,6 +151,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&herorunv1alpha1.Session{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Owns(&herorunv1alpha1.Session{}, builder.WithPredicates(r.childSessionPredicate())).
 		Owns(&herorunv1alpha1.SessionMessage{}, builder.WithPredicates(r.sessionMessagePredicate())).
+		WatchesRawSource(source.Channel(r.prEvents, &handler.EnqueueRequestForObject{})).
 		WithOptions(controller.Options{MaxConcurrentReconciles: r.opts.MaxConcurrent}).
 		Complete(r)
 }
@@ -165,6 +185,9 @@ func (r *Reconciler) sessionMessagePredicate() predicate.Predicate {
 func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	var obj herorunv1alpha1.Session
 	if err := r.opts.Client.Get(ctx, req.NamespacedName, &obj); err != nil {
+		if k8serrors.IsNotFound(err) {
+			r.clearPRWaiters(req.NamespacedName)
+		}
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
 	if r.opts.StateStore != nil && obj.Spec.RunID != "" && obj.Spec.Repository != "" {
@@ -697,11 +720,13 @@ func (r *Reconciler) waitForEvent(ctx context.Context, obj *herorunv1alpha1.Sess
 	if err != nil || ready {
 		return msg, err
 	}
+	r.registerPRWaiters(obj, wf)
 	r.populateObservedPullRequests(obj, wf)
 	if err := r.updateStatus(ctx, obj, func(st *herorunv1alpha1.SessionStatus, _ metav1.Time) {
 		st.Phase, st.WaitFor = herorunv1alpha1.SessionPhaseWaiting, wf.DeepCopy()
 		st.WaitingUntil = wf.WakeAt.DeepCopy()
 	}); err != nil {
+		r.clearPRWaiters(client.ObjectKeyFromObject(obj))
 		return "", fmt.Errorf("updating Session wait status: %w", err)
 	}
 	return "", session.ErrSessionWaiting
@@ -713,6 +738,7 @@ func (r *Reconciler) checkOrResumeWait(ctx context.Context, obj *herorunv1alpha1
 		return false, reconcile.Result{}, fmt.Errorf("loading session transcript: %w", err)
 	}
 	wf := obj.Status.WaitFor
+	r.registerPRWaiters(obj, wf)
 	wakeMsg, ready, err := r.checkWaitEvents(ctx, obj, wf, seenStoppedChildren(msgs))
 	if err != nil {
 		return false, reconcile.Result{}, err
@@ -736,6 +762,7 @@ func (r *Reconciler) checkOrResumeWait(ctx context.Context, obj *herorunv1alpha1
 		}
 		return false, r.waitRequeueResult(obj), nil
 	}
+	r.clearPRWaiters(client.ObjectKeyFromObject(obj))
 	if callID := pendingWaitToolCallID(msgs); callID != "" {
 		msg := llm.Message{Role: "tool", ToolCallID: callID, Content: &wakeMsg}
 		if err := r.opts.SessionStore.AppendMessages(ctx, obj.Name, msg); err != nil {
@@ -743,6 +770,61 @@ func (r *Reconciler) checkOrResumeWait(ctx context.Context, obj *herorunv1alpha1
 		}
 	}
 	return true, reconcile.Result{}, nil
+}
+
+func (r *Reconciler) registerPRWaiters(obj *herorunv1alpha1.Session, wf *herorunv1alpha1.SessionWaitFor) {
+	if r.opts.PRPoller == nil {
+		return
+	}
+	sessionKey := client.ObjectKeyFromObject(obj)
+	r.prWaitMu.Lock()
+	defer r.prWaitMu.Unlock()
+	r.clearPRWaitersLocked(sessionKey)
+	if wf == nil {
+		return
+	}
+	for _, pr := range wf.PullRequests {
+		repoURL := cmp.Or(pr.Repository, obj.Spec.Repository)
+		if repoURL == "" || pr.Number <= 0 {
+			continue
+		}
+		k := prWatchKey{repoURL: repoURL, number: pr.Number}
+		if r.prWaiters[k] == nil {
+			r.prWaiters[k] = make(map[types.NamespacedName]struct{})
+		}
+		r.prWaiters[k][sessionKey] = struct{}{}
+	}
+}
+
+func (r *Reconciler) clearPRWaiters(sessionKey types.NamespacedName) {
+	r.prWaitMu.Lock()
+	defer r.prWaitMu.Unlock()
+	r.clearPRWaitersLocked(sessionKey)
+}
+
+func (r *Reconciler) clearPRWaitersLocked(sessionKey types.NamespacedName) {
+	for k, waiters := range r.prWaiters {
+		delete(waiters, sessionKey)
+		if len(waiters) == 0 {
+			delete(r.prWaiters, k)
+		}
+	}
+}
+
+func (r *Reconciler) onPRUpdate(repoURL string, number int, _ forge.PRSnapshot) {
+	r.prWaitMu.Lock()
+	keys := slices.Collect(maps.Keys(r.prWaiters[prWatchKey{repoURL: repoURL, number: number}]))
+	r.prWaitMu.Unlock()
+	slices.SortFunc(keys, func(a, b types.NamespacedName) int {
+		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
+	})
+	for _, key := range keys {
+		ev := event.GenericEvent{Object: &herorunv1alpha1.Session{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}}
+		select {
+		case r.prEvents <- ev:
+		default:
+		}
+	}
 }
 
 func (r *Reconciler) waitRequeueResult(obj *herorunv1alpha1.Session) reconcile.Result {
@@ -937,15 +1019,20 @@ func seenStoppedChildren(msgs []llm.Message) map[string]bool {
 }
 
 func (r *Reconciler) handleTerminal(ctx context.Context, obj *herorunv1alpha1.Session) error {
+	r.clearPRWaiters(client.ObjectKeyFromObject(obj))
 	r.releaseRunBudgetIfRoot(obj)
 	return r.cancelChildren(ctx, obj)
 }
 
 func (r *Reconciler) markCanceled(ctx context.Context, obj *herorunv1alpha1.Session) error {
-	return r.updateStatus(ctx, obj, func(st *herorunv1alpha1.SessionStatus, now metav1.Time) {
+	if err := r.updateStatus(ctx, obj, func(st *herorunv1alpha1.SessionStatus, now metav1.Time) {
 		st.Phase, st.Outcome, st.Error = herorunv1alpha1.SessionPhaseCanceled, herorunv1alpha1.SessionOutcomeCanceled, "parent session terminated"
 		st.WaitingUntil, st.WaitFor, st.FinishedAt = nil, nil, &now
-	})
+	}); err != nil {
+		return err
+	}
+	r.clearPRWaiters(client.ObjectKeyFromObject(obj))
+	return nil
 }
 
 func (r *Reconciler) cancelChildren(ctx context.Context, parent *herorunv1alpha1.Session) error {
