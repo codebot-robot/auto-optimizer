@@ -997,6 +997,69 @@ func TestServeSandboxEnvironmentOverrides(t *testing.T) {
 	}
 }
 
+func TestServeWorkspaceEnvironmentOverrides(t *testing.T) {
+	tests := []struct {
+		name             string
+		envStorageClass  string
+		envSize          string
+		args             []string
+		wantStorageClass string
+		wantSize         string
+	}{
+		{
+			name:             "defaults when env and flags unset",
+			wantStorageClass: "",
+			wantSize:         runpkg.DefaultWorkspaceSize,
+		},
+		{
+			name:             "env vars used when flags unset",
+			envStorageClass:  "standard-rwo",
+			envSize:          "20Gi",
+			wantStorageClass: "standard-rwo",
+			wantSize:         "20Gi",
+		},
+		{
+			name:             "flags override env vars",
+			envStorageClass:  "standard-rwo",
+			envSize:          "20Gi",
+			args:             []string{"--workspace-storage-class", "objectfs-exclusive-local", "--workspace-size", "50Gi"},
+			wantStorageClass: "objectfs-exclusive-local",
+			wantSize:         "50Gi",
+		},
+		{
+			name:             "explicit empty storage class flag overrides env var",
+			envStorageClass:  "standard-rwo",
+			envSize:          "20Gi",
+			args:             []string{"--workspace-storage-class", ""},
+			wantStorageClass: "",
+			wantSize:         "20Gi",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("WORKSPACE_STORAGE_CLASS", tc.envStorageClass)
+			t.Setenv("WORKSPACE_SIZE", tc.envSize)
+
+			var opts serveOptions
+			cmd := newServeCommandWithOptions(&opts)
+			if err := cmd.ParseFlags(tc.args); err != nil {
+				t.Fatalf("ParseFlags: %v", err)
+			}
+			if err := cmd.PreRunE(cmd, nil); err != nil {
+				t.Fatalf("PreRunE: %v", err)
+			}
+
+			if opts.orchestrator.WorkspaceStorageClass != tc.wantStorageClass {
+				t.Errorf("orchestrator.WorkspaceStorageClass = %q, want %q", opts.orchestrator.WorkspaceStorageClass, tc.wantStorageClass)
+			}
+			if opts.orchestrator.WorkspaceSize != tc.wantSize {
+				t.Errorf("orchestrator.WorkspaceSize = %q, want %q", opts.orchestrator.WorkspaceSize, tc.wantSize)
+			}
+		})
+	}
+}
+
 func TestSessionRunCommand_DefaultHomeDir(t *testing.T) {
 	t.Setenv("SANDBOX_HOME_DIR", "")
 

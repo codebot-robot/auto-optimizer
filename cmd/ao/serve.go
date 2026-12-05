@@ -124,6 +124,12 @@ func newServeCommandWithOptions(opts *serveOptions) *cobra.Command {
 			}
 		}
 	}
+	if envWorkspaceStorageClass := os.Getenv("WORKSPACE_STORAGE_CLASS"); envWorkspaceStorageClass != "" {
+		opts.orchestrator.WorkspaceStorageClass = envWorkspaceStorageClass
+	}
+	if envWorkspaceSize := os.Getenv("WORKSPACE_SIZE"); envWorkspaceSize != "" {
+		opts.orchestrator.WorkspaceSize = envWorkspaceSize
+	}
 	defaultListen := os.Getenv("AO_LISTEN")
 	if defaultListen == "" {
 		defaultListen = "127.0.0.1:8081"
