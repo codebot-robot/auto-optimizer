@@ -96,6 +96,7 @@ type mockProcessServer struct {
 	stdout          string
 	err             error
 	workspaceReused bool
+	workspaceRunID  string
 }
 
 func (m *mockProcessServer) Execute(ctx context.Context, req *processv1.ExecuteRequest) (*processv1.ExecuteResponse, error) {
@@ -127,6 +128,17 @@ func (m *mockProcessServer) Execute(ctx context.Context, req *processv1.ExecuteR
 			ExitCode: 128,
 			Stderr:   []byte("fatal: not a git repository (or any of the parent directories): .git\n"),
 		}, nil
+	}
+	if len(cmd) >= 5 && cmd[0] == "sh" && cmd[1] == "-c" && cmd[4] == workspaceRunIDFile {
+		if len(cmd) >= 6 {
+			m.workspaceRunID = cmd[5]
+			return &processv1.ExecuteResponse{ExitCode: 0}, nil
+		}
+		var out string
+		if m.workspaceRunID != "" {
+			out = m.workspaceRunID + "\n"
+		}
+		return &processv1.ExecuteResponse{ExitCode: 0, Stdout: []byte(out)}, nil
 	}
 
 	return &processv1.ExecuteResponse{
@@ -578,13 +590,14 @@ func TestOrchestrator_PendingToWorking(t *testing.T) {
 		t.Errorf("expected sandbox name %s, got %s", gotRun.SandboxName, sb.Name)
 	}
 
-	// 6. Verify rev-parse, clone, checkout, git config, and workspace seed commands were issued
+	// 6. Verify rev-parse, clone, checkout, run-id marker, git config, and workspace seed commands were issued
 	procSrv.mu.Lock()
 	cmds = procSrv.commands
+	recordedRunID := procSrv.workspaceRunID
 	procSrv.mu.Unlock()
 
-	if len(cmds) != 6 {
-		t.Fatalf("expected exactly 6 commands executed in sandbox (rev-parse, clone, checkout, 2 git config, workspace seed), got %d: %+v", len(cmds), cmds)
+	if len(cmds) != 7 {
+		t.Fatalf("expected exactly 7 commands executed in sandbox (rev-parse, clone, checkout, write run id, 2 git config, workspace seed), got %d: %+v", len(cmds), cmds)
 	}
 
 	revParseCmdStr := strings.Join(cmds[0], " ")
@@ -602,18 +615,22 @@ func TestOrchestrator_PendingToWorking(t *testing.T) {
 		t.Errorf("expected checkout command 'git -C /workspace/repo checkout commit-base123', got: %s", checkoutCmdStr)
 	}
 
-	configNameCmdStr := strings.Join(cmds[3], " ")
+	if recordedRunID != runID {
+		t.Errorf("expected /workspace/.ao-run-id to record %q, got %q", runID, recordedRunID)
+	}
+
+	configNameCmdStr := strings.Join(cmds[4], " ")
 	if configNameCmdStr != "git -C /workspace/repo config user.name auto-optimizer" {
 		t.Errorf("expected config user.name command 'git -C /workspace/repo config user.name auto-optimizer', got: %s", configNameCmdStr)
 	}
 
-	configEmailCmdStr := strings.Join(cmds[4], " ")
+	configEmailCmdStr := strings.Join(cmds[5], " ")
 	if configEmailCmdStr != "git -C /workspace/repo config user.email auto-optimizer@users.noreply.github.com" {
 		t.Errorf("expected config user.email command 'git -C /workspace/repo config user.email auto-optimizer@users.noreply.github.com', got: %s", configEmailCmdStr)
 	}
 
-	if len(cmds[5]) < 5 || cmds[5][0] != "sh" || cmds[5][4] != "/workspace" {
-		t.Errorf("expected workspace seed command targeting /workspace, got: %+v", cmds[5])
+	if len(cmds[6]) < 5 || cmds[6][0] != "sh" || cmds[6][4] != "/workspace" {
+		t.Errorf("expected workspace seed command targeting /workspace, got: %+v", cmds[6])
 	}
 
 	// 7. Verify events.jsonl contains expected events
@@ -918,12 +935,16 @@ func TestOrchestrator_WorkspaceReuse(t *testing.T) {
 		}
 		procSrv.mu.Lock()
 		cmds := procSrv.commands
+		gotRunID := procSrv.workspaceRunID
 		procSrv.mu.Unlock()
-		if len(cmds) != 6 {
-			t.Fatalf("expected 6 commands (rev-parse, clone, checkout, 2 git config, workspace seed), got %d: %+v", len(cmds), cmds)
+		if len(cmds) != 7 {
+			t.Fatalf("expected 7 commands (rev-parse, clone, checkout, write run id, 2 git config, workspace seed), got %d: %+v", len(cmds), cmds)
 		}
 		if !strings.Contains(cmds[0][4], "--git-dir") || cmds[1][1] != "clone" || cmds[2][3] != "checkout" {
 			t.Errorf("unexpected commands: %+v", cmds)
+		}
+		if gotRunID != run.ID {
+			t.Errorf("workspaceRunID = %q, want %q", gotRunID, run.ID)
 		}
 		events, err := store.ReadEvents(t.Context(), repo.Key(), run.ID)
 		if err != nil {
@@ -936,8 +957,8 @@ func TestOrchestrator_WorkspaceReuse(t *testing.T) {
 		}
 	})
 
-	t.Run("existing workspace skips clone and checkout", func(t *testing.T) {
-		procSrv := &mockProcessServer{workspaceReused: true}
+	t.Run("existing workspace skips clone and checkout when run ID matches", func(t *testing.T) {
+		procSrv := &mockProcessServer{workspaceReused: true, workspaceRunID: "run-reused"}
 		orch, store, _, repo, run := setupReadyRun(t, "run-reused", procSrv)
 		if _, err := orch.Reconcile(t.Context(), runRequest(orch, repo.Key(), run.ID)); err != nil {
 			t.Fatalf("Reconcile step 2: %v", err)
@@ -952,16 +973,18 @@ func TestOrchestrator_WorkspaceReuse(t *testing.T) {
 		procSrv.mu.Lock()
 		cmds := procSrv.commands
 		procSrv.mu.Unlock()
-		if len(cmds) != 4 {
-			t.Fatalf("expected 4 commands (rev-parse, 2 git config, workspace seed), got %d: %+v", len(cmds), cmds)
+		if len(cmds) != 5 {
+			t.Fatalf("expected 5 commands (rev-parse, read run id, 2 git config, workspace seed), got %d: %+v", len(cmds), cmds)
 		}
 		if !strings.Contains(cmds[0][4], "--git-dir") {
 			t.Errorf("expected rev-parse check, got: %+v", cmds[0])
 		}
 		for _, cmd := range cmds[1:] {
-			cmdStr := strings.Join(cmd, " ")
-			if strings.Contains(cmdStr, "clone") || strings.Contains(cmdStr, "checkout") {
-				t.Errorf("clone or checkout should have been skipped, got command: %s", cmdStr)
+			if len(cmd) > 0 && cmd[0] == "git" {
+				cmdStr := strings.Join(cmd, " ")
+				if strings.Contains(cmdStr, "clone") || strings.Contains(cmdStr, "fetch") || strings.Contains(cmdStr, "checkout") || strings.Contains(cmdStr, "clean") {
+					t.Errorf("clone/fetch/checkout/clean should have been skipped, got command: %s", cmdStr)
+				}
 			}
 		}
 		events, err := store.ReadEvents(t.Context(), repo.Key(), run.ID)
@@ -979,6 +1002,55 @@ func TestOrchestrator_WorkspaceReuse(t *testing.T) {
 		}
 		if !foundReused {
 			t.Errorf("expected workspace_reused event, found none")
+		}
+	})
+
+	t.Run("existing workspace fetches and resets repo when run ID belongs to an earlier run", func(t *testing.T) {
+		procSrv := &mockProcessServer{workspaceReused: true, workspaceRunID: "earlier-run"}
+		orch, store, _, repo, run := setupReadyRun(t, "run-new", procSrv)
+		if _, err := orch.Reconcile(t.Context(), runRequest(orch, repo.Key(), run.ID)); err != nil {
+			t.Fatalf("Reconcile step 2: %v", err)
+		}
+		gotRun, err := GetRun(t.Context(), orch.kubeClient, orch.namespace(), run.ID)
+		if err != nil {
+			t.Fatalf("GetRun: %v", err)
+		}
+		if gotRun.Phase != state.PhaseWorking {
+			t.Errorf("phase = %s, want %s", gotRun.Phase, state.PhaseWorking)
+		}
+		procSrv.mu.Lock()
+		cmds := procSrv.commands
+		gotRunID := procSrv.workspaceRunID
+		procSrv.mu.Unlock()
+		if len(cmds) != 9 {
+			t.Fatalf("expected 9 commands (rev-parse, read run id, fetch, checkout --force, clean -fd, write run id, 2 git config, workspace seed), got %d: %+v", len(cmds), cmds)
+		}
+		wantGitCmds := []string{
+			"git -C /workspace/repo fetch --prune origin",
+			"git -C /workspace/repo checkout --force base123",
+			"git -C /workspace/repo clean -fd",
+		}
+		for i, want := range wantGitCmds {
+			if got := strings.Join(cmds[2+i], " "); got != want {
+				t.Errorf("cmd[%d] = %q, want %q", 2+i, got, want)
+			}
+		}
+		for _, cmd := range cmds {
+			if strings.Contains(strings.Join(cmd, " "), "git clone") {
+				t.Errorf("expected no git clone when resetting existing repo, got: %v", cmd)
+			}
+		}
+		if gotRunID != run.ID {
+			t.Errorf("workspaceRunID = %q, want %q", gotRunID, run.ID)
+		}
+		events, err := store.ReadEvents(t.Context(), repo.Key(), run.ID)
+		if err != nil {
+			t.Fatalf("ReadEvents: %v", err)
+		}
+		for _, e := range events {
+			if e.Kind == "workspace_reused" {
+				t.Errorf("unexpected workspace_reused event when resetting repo for a new run")
+			}
 		}
 	})
 
@@ -1007,13 +1079,15 @@ func TestOrchestrator_WorkspaceReuse(t *testing.T) {
 		procSrv.mu.Lock()
 		cmds := procSrv.commands
 		procSrv.mu.Unlock()
-		if len(cmds) != 4 {
-			t.Fatalf("expected 4 commands on second call (rev-parse, 2 git config, workspace seed), got %d: %+v", len(cmds), cmds)
+		if len(cmds) != 5 {
+			t.Fatalf("expected 5 commands on second call (rev-parse, read run id, 2 git config, workspace seed), got %d: %+v", len(cmds), cmds)
 		}
 		for _, cmd := range cmds[1:] {
-			cmdStr := strings.Join(cmd, " ")
-			if strings.Contains(cmdStr, "clone") || strings.Contains(cmdStr, "checkout") {
-				t.Errorf("clone or checkout should have been skipped on second call, got command: %s", cmdStr)
+			if len(cmd) > 0 && cmd[0] == "git" {
+				cmdStr := strings.Join(cmd, " ")
+				if strings.Contains(cmdStr, "clone") || strings.Contains(cmdStr, "fetch") || strings.Contains(cmdStr, "checkout") || strings.Contains(cmdStr, "clean") {
+					t.Errorf("clone/fetch/checkout/clean should have been skipped on second call, got command: %s", cmdStr)
+				}
 			}
 		}
 	})
@@ -3711,8 +3785,8 @@ func TestOrchestrator_Preparing_WatchStatusReadyEnqueuesRun(t *testing.T) {
 	procSrv.mu.Lock()
 	finalCmds := len(procSrv.commands)
 	procSrv.mu.Unlock()
-	if finalCmds != 4 {
-		t.Fatalf("expected 4 commands executed after Ready, got %d", finalCmds)
+	if finalCmds != 5 {
+		t.Fatalf("expected 5 commands executed after Ready, got %d", finalCmds)
 	}
 }
 
@@ -7783,8 +7857,8 @@ func TestOrchestrator_PortalBinder_BindBeforeCommands(t *testing.T) {
 	procSrv.mu.Lock()
 	cmds := len(procSrv.commands)
 	procSrv.mu.Unlock()
-	if cmds != 4 {
-		t.Errorf("expected 4 commands executed after bind, got %d", cmds)
+	if cmds != 5 {
+		t.Errorf("expected 5 commands executed after bind, got %d", cmds)
 	}
 
 	events, err := store.ReadEvents(ctx, repo.Key(), runID)
@@ -8295,10 +8369,11 @@ func TestOrchestrator_WorkspaceClaim(t *testing.T) {
 			t.Fatalf("orch.Reconcile: %v", err)
 		}
 
-		name := sandboxNameForRun(runID)
+		sbName := sandboxNameForRun(runID)
+		claimName := workspaceClaimForGoal(repo.Key(), "goal")
 		var claim corev1.PersistentVolumeClaim
-		if err := fakeClient.Get(ctx, client.ObjectKey{Namespace: "ao-sandboxes", Name: name}, &claim); err != nil {
-			t.Fatalf("fakeClient.Get claim %s: %v", name, err)
+		if err := fakeClient.Get(ctx, client.ObjectKey{Namespace: "ao-sandboxes", Name: claimName}, &claim); err != nil {
+			t.Fatalf("fakeClient.Get claim %s: %v", claimName, err)
 		}
 		if claim.Spec.StorageClassName == nil || *claim.Spec.StorageClassName != "standard" {
 			t.Errorf("expected StorageClassName 'standard', got %v", claim.Spec.StorageClassName)
@@ -8310,25 +8385,22 @@ func TestOrchestrator_WorkspaceClaim(t *testing.T) {
 		if !storageQty.Equal(resource.MustParse("20Gi")) {
 			t.Errorf("expected storage size '20Gi', got %s", storageQty.String())
 		}
-
-		var hr herorunv1alpha1.HeroRun
-		if err := fakeClient.Get(ctx, client.ObjectKey{Namespace: "ao-sandboxes", Name: name}, &hr); err != nil {
-			t.Fatalf("fakeClient.Get herorun %s: %v", name, err)
+		if len(claim.OwnerReferences) != 0 {
+			t.Errorf("expected 0 owner references on goal claim, got %+v", claim.OwnerReferences)
 		}
-		if len(claim.OwnerReferences) != 1 {
-			t.Fatalf("expected 1 owner reference on claim, got %d", len(claim.OwnerReferences))
+		if claim.Labels[LabelRepo] != sanitizeLabelValue(repo.Key().String()) {
+			t.Errorf("expected label %s=%q, got %q", LabelRepo, sanitizeLabelValue(repo.Key().String()), claim.Labels[LabelRepo])
 		}
-		owner := claim.OwnerReferences[0]
-		if owner.Kind != "HeroRun" || owner.Name != hr.Name || owner.UID != hr.UID || owner.Controller == nil || !*owner.Controller {
-			t.Errorf("unexpected claim owner reference: %+v", owner)
+		if claim.Labels[LabelGoal] != "goal" {
+			t.Errorf("expected label %s=%q, got %q", LabelGoal, "goal", claim.Labels[LabelGoal])
 		}
 
-		vol := getWorkspaceVol(t, name)
-		if vol.PersistentVolumeClaim == nil || vol.PersistentVolumeClaim.ClaimName != name || vol.EmptyDir != nil {
-			t.Errorf("expected workspace volume to mount claim %s, got %+v", name, vol)
+		vol := getWorkspaceVol(t, sbName)
+		if vol.PersistentVolumeClaim == nil || vol.PersistentVolumeClaim.ClaimName != claimName || vol.EmptyDir != nil {
+			t.Errorf("expected workspace volume to mount claim %s, got %+v", claimName, vol)
 		}
 
-		sb := getSandbox(t, name)
+		sb := getSandbox(t, sbName)
 		for _, v := range sb.Spec.SandboxBlueprint.PodTemplate.Spec.Volumes {
 			if v.Name == "home" {
 				t.Errorf("expected no separate 'home' volume when claim is set, got %+v", v)
@@ -8355,18 +8427,19 @@ func TestOrchestrator_WorkspaceClaim(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetRun: %v", err)
 		}
-		if gotRun.WorkspaceClaimName != name {
-			t.Errorf("expected WorkspaceClaimName %q, got %q", name, gotRun.WorkspaceClaimName)
+		if gotRun.WorkspaceClaimName != claimName {
+			t.Errorf("expected WorkspaceClaimName %q, got %q", claimName, gotRun.WorkspaceClaimName)
 		}
 	})
 
 	t.Run("second pass reuses existing claim", func(t *testing.T) {
 		runID := "20261030T120000Z-reuse"
-		name := sandboxNameForRun(runID)
+		sbName := sandboxNameForRun(runID)
+		claimName := workspaceClaimForGoal(repo.Key(), "goal")
 		const existingUID = types.UID("existing-claim-uid-123")
 		scName := "standard"
 		existingClaim := &corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ao-sandboxes", UID: existingUID},
+			ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "ao-sandboxes", UID: existingUID},
 			Spec: corev1.PersistentVolumeClaimSpec{
 				StorageClassName: &scName,
 				AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod},
@@ -8383,24 +8456,24 @@ func TestOrchestrator_WorkspaceClaim(t *testing.T) {
 		}
 
 		var claim corev1.PersistentVolumeClaim
-		if err := fakeClient.Get(ctx, client.ObjectKey{Namespace: "ao-sandboxes", Name: name}, &claim); err != nil {
+		if err := fakeClient.Get(ctx, client.ObjectKey{Namespace: "ao-sandboxes", Name: claimName}, &claim); err != nil {
 			t.Fatalf("fakeClient.Get: %v", err)
 		}
 		if claim.UID != existingUID {
 			t.Errorf("expected existing claim UID %q, got %q", existingUID, claim.UID)
 		}
 
-		vol := getWorkspaceVol(t, name)
-		if vol.PersistentVolumeClaim == nil || vol.PersistentVolumeClaim.ClaimName != name {
-			t.Errorf("expected workspace volume to mount claim %s, got %+v", name, vol)
+		vol := getWorkspaceVol(t, sbName)
+		if vol.PersistentVolumeClaim == nil || vol.PersistentVolumeClaim.ClaimName != claimName {
+			t.Errorf("expected workspace volume to mount claim %s, got %+v", claimName, vol)
 		}
 
 		gotRun, err := GetRun(ctx, orch.kubeClient, orch.namespace(), runID)
 		if err != nil {
 			t.Fatalf("GetRun: %v", err)
 		}
-		if gotRun.WorkspaceClaimName != name {
-			t.Errorf("expected WorkspaceClaimName %q, got %q", name, gotRun.WorkspaceClaimName)
+		if gotRun.WorkspaceClaimName != claimName {
+			t.Errorf("expected WorkspaceClaimName %q, got %q", claimName, gotRun.WorkspaceClaimName)
 		}
 	})
 
@@ -8462,51 +8535,6 @@ func TestOrchestrator_WorkspaceClaim(t *testing.T) {
 		}
 		if gotRun.WorkspaceClaimName != "" {
 			t.Errorf("expected empty WorkspaceClaimName, got %q", gotRun.WorkspaceClaimName)
-		}
-	})
-
-	t.Run("with StorageClass set fails when HeroRun owner is unavailable", func(t *testing.T) {
-		runID := "20261030T120000Z-noowner"
-		name := sandboxNameForRun(runID)
-		hrWithoutUID := &herorunv1alpha1.HeroRun{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: "ao-sandboxes",
-				UID:       "", // No UID means heroRunOwnerReferences returns nil (unowned)
-			},
-			Spec: herorunv1alpha1.HeroRunSpec{
-				RunID:      runID,
-				Repository: repo.URL,
-			},
-			Status: herorunv1alpha1.HeroRunStatus{
-				Phase: string(state.PhasePending),
-			},
-		}
-		fakeClient := newTestFakeClientBuilder(scheme).WithObjects(hrWithoutUID).Build()
-		orch := newTestOrchestrator(t, OrchestratorOptions{
-			Store:                 store,
-			Harness:               harness,
-			KubeClient:            fakeClient,
-			WorkspaceStorageClass: "standard",
-		})
-		if _, err := orch.Reconcile(ctx, runRequest(orch, repo.Key(), runID)); err != nil {
-			t.Fatalf("orch.Reconcile: %v", err)
-		}
-
-		gotRun, err := GetRun(ctx, orch.kubeClient, orch.namespace(), runID)
-		if err != nil {
-			t.Fatalf("GetRun: %v", err)
-		}
-		if gotRun.Phase != state.PhaseFailed {
-			t.Errorf("expected phase %s, got %s", state.PhaseFailed, gotRun.Phase)
-		}
-		if !strings.Contains(gotRun.Error, "HeroRun owner") {
-			t.Errorf("expected run.Error containing 'HeroRun owner', got %q", gotRun.Error)
-		}
-
-		var claim corev1.PersistentVolumeClaim
-		if err := fakeClient.Get(ctx, client.ObjectKey{Namespace: "ao-sandboxes", Name: name}, &claim); !k8serrors.IsNotFound(err) {
-			t.Errorf("expected claim not found, got %v", err)
 		}
 	})
 }
