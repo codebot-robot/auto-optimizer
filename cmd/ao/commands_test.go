@@ -1048,8 +1048,8 @@ func TestServeWorkspaceEnvironmentOverrides(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("WORKSPACE_STORAGE_CLASS", tc.envStorageClass)
-			t.Setenv("WORKSPACE_SIZE", tc.envSize)
+			t.Setenv("AO_WORKSPACE_STORAGE_CLASS", tc.envStorageClass)
+			t.Setenv("AO_WORKSPACE_SIZE", tc.envSize)
 
 			var opts serveOptions
 			cmd := newServeCommandWithOptions(&opts)
@@ -1071,14 +1071,12 @@ func TestServeWorkspaceEnvironmentOverrides(t *testing.T) {
 }
 
 func TestServeOrchestratorOptionsPrecedence(t *testing.T) {
-	t.Run("AO env vars override defaults and legacy workspace env vars", func(t *testing.T) {
+	t.Run("AO env vars override defaults", func(t *testing.T) {
 		t.Setenv("AO_DEFAULT_MAX_DURATION", "2h")
 		t.Setenv("AO_READY_TIMEOUT", "6m")
 		t.Setenv("AO_MAX_TURNS", "77")
 		t.Setenv("AO_MAX_SESSION_DEPTH", "4")
 		t.Setenv("AO_SESSION_ROTATION", "12h")
-		t.Setenv("WORKSPACE_STORAGE_CLASS", "legacy-sc")
-		t.Setenv("WORKSPACE_SIZE", "15Gi")
 		t.Setenv("AO_WORKSPACE_STORAGE_CLASS", "ao-sc")
 		t.Setenv("AO_WORKSPACE_SIZE", "30Gi")
 
