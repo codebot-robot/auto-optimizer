@@ -513,37 +513,159 @@ func TestScheduler_ManualGoalNeverStarts(t *testing.T) {
 		t.Fatalf("PutRepo: %v", err)
 	}
 
-	schedulesToSkip := []string{"manual", "daily", "weekly"}
-	for _, sched := range schedulesToSkip {
-		t.Run(sched, func(t *testing.T) {
+	goalRec := &state.GoalRecord{
+		Goal: &goals.Goal{
+			Name:     "skipped-goal-manual",
+			Body:     "Body",
+			Hash:     "hash-1",
+			Schedule: "manual",
+		},
+		Hash:       "hash-1",
+		BaseCommit: "commit-1",
+	}
+	if err := store.PutGoal(ctx, repo.Key(), goalRec); err != nil {
+		t.Fatalf("PutGoal: %v", err)
+	}
+
+	scheduler := newTestScheduler(t, SchedulerOptions{Store: store})
+	if err := scheduler.Tick(ctx); err != nil {
+		t.Fatalf("Tick: %v", err)
+	}
+
+	runs, err := scheduler.listRuns(ctx, repo)
+	if err != nil {
+		t.Fatalf("listRuns: %v", err)
+	}
+	if len(runs) != 0 {
+		t.Fatalf("manual goal should not have started, found %d runs", len(runs))
+	}
+}
+
+func TestScheduler_PeriodicSchedule(t *testing.T) {
+	cases := []struct {
+		schedule string
+		interval time.Duration
+	}{
+		{schedule: "daily", interval: 24 * time.Hour},
+		{schedule: "weekly", interval: 7 * 24 * time.Hour},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.schedule, func(t *testing.T) {
+			ctx := t.Context()
+			store := state.NewFileStore(t.TempDir())
+
+			repo := &state.Repo{
+				URL:           "https://github.com/gke-labs/example-repo",
+				Host:          "github.com",
+				Owner:         "gke-labs",
+				Name:          "example-repo",
+				DefaultBranch: "main",
+			}
+			if err := store.PutRepo(ctx, repo); err != nil {
+				t.Fatalf("PutRepo: %v", err)
+			}
+
 			goalRec := &state.GoalRecord{
 				Goal: &goals.Goal{
-					Name:     "skipped-goal-" + sched,
-					Body:     "Body",
-					Hash:     "hash-1",
-					Schedule: sched,
+					Name:     "update-deps",
+					Body:     "Update dependencies",
+					Hash:     "hash-v1",
+					Schedule: tc.schedule,
 				},
-				Hash:       "hash-1",
-				BaseCommit: "commit-1",
+				Hash:       "hash-v1",
+				BaseCommit: "commit-aaa",
 			}
 			if err := store.PutGoal(ctx, repo.Key(), goalRec); err != nil {
 				t.Fatalf("PutGoal: %v", err)
 			}
 
-			scheduler := newTestScheduler(t, SchedulerOptions{Store: store})
-			if err := scheduler.Tick(ctx); err != nil {
-				t.Fatalf("Tick: %v", err)
-			}
+			t0 := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
+			now := t0
+			fakeForge := forge.NewFake()
+			scheduler := newTestScheduler(t, SchedulerOptions{
+				Store:    store,
+				Clock:    func() time.Time { return now },
+				ForgeFor: func(string) (forge.Forge, error) { return fakeForge, nil },
+			})
 
-			runs, err := scheduler.listRuns(ctx, repo)
-			if err != nil {
-				t.Fatalf("listRuns: %v", err)
-			}
-			for _, r := range runs {
-				if r.GoalName == goalRec.Goal.Name {
-					t.Fatalf("goal with schedule %q should not have started, found run %s", sched, r.ID)
+			assertReason := func(runID, want string) {
+				t.Helper()
+				events, err := store.ReadEvents(ctx, repo.Key(), runID)
+				if err != nil || len(events) != 1 {
+					t.Fatalf("ReadEvents(%s): got %d events, err=%v", runID, len(events), err)
+				}
+				if got := events[0].Data.(map[string]any)["reason"]; got != want {
+					t.Errorf("run %s reason = %v, want %q", runID, got, want)
 				}
 			}
+
+			tickRuns := func(step string, want int) []*state.Run {
+				t.Helper()
+				if err := scheduler.Tick(ctx); err != nil {
+					t.Fatalf("%s: Tick: %v", step, err)
+				}
+				runs, err := scheduler.listRuns(ctx, repo)
+				if err != nil || len(runs) != want {
+					t.Fatalf("%s: got %d runs (err: %v), want %d", step, len(runs), err, want)
+				}
+				return runs
+			}
+
+			// First sighting triggers immediately.
+			runs := tickRuns("first sighting", 1)
+			assertReason(runs[0].ID, "new goal")
+
+			// Complete run 1 and advance BaseCommit. The scheduler waits for the interval.
+			now = t0.Add(10 * time.Minute)
+			runs[0].SetPhase(state.PhaseSucceeded, now)
+			delete(runs[0].PhaseTimestamps, state.PhasePending)
+			saveTestHeroRun(t, ctx, scheduler.Orchestrator, runs[0])
+
+			goalRec.BaseCommit = "commit-bbb"
+			if err := store.PutGoal(ctx, repo.Key(), goalRec); err != nil {
+				t.Fatalf("PutGoal bbb: %v", err)
+			}
+
+			now = t0.Add(tc.interval - time.Second)
+			tickRuns("before interval", 1)
+
+			// An open pull request blocks a new run even after the interval elapses.
+			now = t0.Add(tc.interval)
+			fakeForge.SetPullRequests(repo.URL, []forge.PullRequest{
+				{Number: 1, Head: "auto-optimizer/update-deps/" + runs[0].ID, State: "open", URL: repo.URL + "/pull/1"},
+			})
+			tickRuns("with open PR", 1)
+
+			// Clear the open pull request. The elapsed interval triggers run 2.
+			fakeForge.SetPullRequests(repo.URL, nil)
+			runs = tickRuns("at interval", 2)
+			if runs[1].BaseCommit != "commit-bbb" {
+				t.Errorf("run 2 BaseCommit = %q, want commit-bbb", runs[1].BaseCommit)
+			}
+			assertReason(runs[1].ID, "scheduled "+tc.schedule)
+
+			// An active run blocks a new run even after the interval elapses.
+			now = t0.Add(2 * tc.interval)
+			tickRuns("with active run", 2)
+
+			// Complete run 2 and change the goal hash. The hash change triggers run 3 immediately.
+			now = t0.Add(tc.interval + time.Minute)
+			runs[1].SetPhase(state.PhaseSucceeded, now)
+			saveTestHeroRun(t, ctx, scheduler.Orchestrator, runs[1])
+
+			goalRec.Goal.Hash = "hash-v2"
+			goalRec.Hash = "hash-v2"
+			if err := store.PutGoal(ctx, repo.Key(), goalRec); err != nil {
+				t.Fatalf("PutGoal v2: %v", err)
+			}
+
+			now = t0.Add(tc.interval + 2*time.Minute)
+			runs = tickRuns("after hash change", 3)
+			if runs[2].Goal == nil || runs[2].Goal.Hash != "hash-v2" {
+				t.Errorf("run 3 Goal.Hash = %+v, want hash-v2", runs[2].Goal)
+			}
+			assertReason(runs[2].ID, "hash changed")
 		})
 	}
 }
