@@ -128,9 +128,9 @@ data:
   PORTAL_TOKEN_FILE: "/var/run/secrets/portal/token"
   SANDBOX_EGRESS_HOSTS: ""
   # StorageClass for run workspace claims. Leave empty to use an emptyDir volume.
-  WORKSPACE_STORAGE_CLASS: ""
+  AO_WORKSPACE_STORAGE_CLASS: ""
   # Storage request size for run workspace claims. Leave empty to use the server default.
-  WORKSPACE_SIZE: ""
+  AO_WORKSPACE_SIZE: ""
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim

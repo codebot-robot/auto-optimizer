@@ -14,7 +14,8 @@
 
 // Package options delegates standard option struct binding and resolution to
 // github.com/gke-labs/gke-labs-infra/options with auto-optimizer's default
-// AO_ environment variable prefix.
+// AO_ environment variable prefix. It treats empty environment variables as
+// unset so empty ConfigMap entries loaded via envFrom preserve defaults.
 //
 // Precedence when using Resolve or Parse is:
 //
@@ -23,12 +24,20 @@ package options
 
 import (
 	"flag"
+	"os"
 
 	infraoptions "github.com/gke-labs/gke-labs-infra/options"
 )
 
 // DefaultEnvPrefix is the default prefix prepended to derived environment variable names.
 const DefaultEnvPrefix = "AO_"
+
+func lookupNonEmptyEnv(key string) (string, bool) {
+	if v, ok := os.LookupEnv(key); ok && v != "" {
+		return v, true
+	}
+	return "", false
+}
 
 // Defaulter is implemented by option structs that populate their own default values.
 type Defaulter = infraoptions.Defaulter
@@ -47,10 +56,10 @@ func BindFlags(flagSet *flag.FlagSet, target any) error {
 	return infraoptions.BindFlags(flagSet, target)
 }
 
-// LoadEnv applies environment variables with the given prefix (e.g. DefaultEnvPrefix)
+// LoadEnv applies non-empty environment variables with the given prefix (e.g. DefaultEnvPrefix)
 // from the current process environment to target.
 func LoadEnv(target any, prefix string) error {
-	return infraoptions.LoadEnv(target, prefix)
+	return infraoptions.LoadEnvFrom(target, prefix, lookupNonEmptyEnv)
 }
 
 // LoadEnvFrom applies environment variables with the given prefix using lookupEnv to target.
@@ -98,9 +107,12 @@ func WithMap(data map[string]string) ResolveOption {
 	return infraoptions.WithMap(data)
 }
 
-func withDefaultEnvPrefix(resolveOptions []ResolveOption) []ResolveOption {
-	combined := make([]ResolveOption, 0, len(resolveOptions)+1)
-	combined = append(combined, infraoptions.WithEnvPrefix(DefaultEnvPrefix))
+func withDefaultEnv(resolveOptions []ResolveOption) []ResolveOption {
+	combined := make([]ResolveOption, 0, len(resolveOptions)+2)
+	combined = append(combined,
+		infraoptions.WithEnvPrefix(DefaultEnvPrefix),
+		infraoptions.WithLookupEnv(lookupNonEmptyEnv),
+	)
 	combined = append(combined, resolveOptions...)
 	return combined
 }
@@ -109,15 +121,15 @@ func withDefaultEnvPrefix(resolveOptions []ResolveOption) []ResolveOption {
 //
 //	explicit CLI flags > environment variables > map/ConfigMap > InitDefaults()
 //
-// Environment variables are loaded with DefaultEnvPrefix unless overridden by
-// WithEnvPrefix or disabled with WithoutEnv.
+// Resolve loads non-empty environment variables with DefaultEnvPrefix unless
+// overridden by WithEnvPrefix, WithLookupEnv, or WithoutEnv.
 func Resolve(target any, resolveOptions ...ResolveOption) error {
-	return infraoptions.Resolve(target, withDefaultEnvPrefix(resolveOptions)...)
+	return infraoptions.Resolve(target, withDefaultEnv(resolveOptions)...)
 }
 
 // Parse initializes defaults on target, registers flags on flagSet, parses arguments,
 // and resolves target with full precedence (explicit CLI flags > environment variables
 // > map/ConfigMap > InitDefaults()).
 func Parse(flagSet *flag.FlagSet, arguments []string, target any, resolveOptions ...ResolveOption) error {
-	return infraoptions.Parse(flagSet, arguments, target, withDefaultEnvPrefix(resolveOptions)...)
+	return infraoptions.Parse(flagSet, arguments, target, withDefaultEnv(resolveOptions)...)
 }

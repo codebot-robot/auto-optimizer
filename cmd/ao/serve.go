@@ -76,23 +76,6 @@ func (opts *serveOptions) InitDefaults() {
 	opts.github.InitDefaults()
 }
 
-var legacyOrchestratorEnvAliases = map[string]string{
-	options.DefaultEnvPrefix + "WORKSPACE_STORAGE_CLASS": "WORKSPACE_STORAGE_CLASS",
-	options.DefaultEnvPrefix + "WORKSPACE_SIZE":          "WORKSPACE_SIZE",
-}
-
-func lookupOrchestratorEnv(key string) (string, bool) {
-	if v, ok := os.LookupEnv(key); ok && v != "" {
-		return v, true
-	}
-	if legacy, ok := legacyOrchestratorEnvAliases[key]; ok {
-		if v, found := os.LookupEnv(legacy); found && v != "" {
-			return v, true
-		}
-	}
-	return "", false
-}
-
 func (opts *serveOptions) Validate() error {
 	if opts.github.ClientID == "" && !opts.insecureNoAuth {
 		return errors.New("GitHub client ID is required unless --insecure-no-auth is set")
@@ -190,11 +173,7 @@ func newServeCommandWithOptions(opts *serveOptions) *cobra.Command {
 			if syncErr != nil {
 				return syncErr
 			}
-			if err := options.Resolve(
-				&opts.orchestrator,
-				options.WithFlagSet(orchFlags),
-				options.WithLookupEnv(lookupOrchestratorEnv),
-			); err != nil {
+			if err := options.Resolve(&opts.orchestrator, options.WithFlagSet(orchFlags)); err != nil {
 				return err
 			}
 			if opts.orchestrator.MaxTurns <= 0 {
