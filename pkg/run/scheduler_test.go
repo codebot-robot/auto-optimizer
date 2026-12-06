@@ -1083,9 +1083,6 @@ func TestScheduler_EternalGoal(t *testing.T) {
 	}
 
 	fakeForge := forge.NewFake()
-	fakeForge.SetPullRequests(repo.URL, []forge.PullRequest{
-		{Number: 1, Head: "auto-optimizer/always-on/run-0", State: "open", URL: repo.URL + "/pull/1"},
-	})
 
 	now := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
 	scheduler := newTestScheduler(t, SchedulerOptions{
@@ -1094,7 +1091,7 @@ func TestScheduler_EternalGoal(t *testing.T) {
 		ForgeFor: func(string) (forge.Forge, error) { return fakeForge, nil },
 	})
 
-	// 1. Initial tick creates a Pending run with nil Deadline even with an open PR.
+	// 1. Initial tick creates a Pending run with nil Deadline when no PR is open.
 	if err := scheduler.Tick(ctx); err != nil {
 		t.Fatalf("Tick 1: %v", err)
 	}
@@ -1122,19 +1119,58 @@ func TestScheduler_EternalGoal(t *testing.T) {
 		t.Fatalf("expected still 1 run while active, got %d (err: %v)", len(runs), err)
 	}
 
-	// 3. Once run 1 terminates, tick schedules a new Pending run even on the same hash/commit and with an open PR.
-	runs[0].SetPhase(state.PhaseFailed, now)
+	// 3. Once run 1 finishes with an open PR, the scheduler does not start a new run.
+	runs[0].SetPhase(state.PhaseSucceeded, now)
 	saveTestHeroRun(t, ctx, scheduler.Orchestrator, runs[0])
+	fakeForge.SetPullRequests(repo.URL, []forge.PullRequest{
+		{Number: 1, Head: "auto-optimizer/always-on/" + runs[0].ID, State: "open", URL: repo.URL + "/pull/1"},
+	})
 
 	now = now.Add(time.Minute)
 	if err := scheduler.Tick(ctx); err != nil {
-		t.Fatalf("Tick 3: %v", err)
+		t.Fatalf("Tick 3 with open PR: %v", err)
+	}
+	runs, err = scheduler.listRuns(ctx, repo)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("expected open PR to block new eternal run, got %d runs (err: %v)", len(runs), err)
+	}
+	if _, err := scheduler.StartRun(ctx, repo, goalRec.Goal.Name, StartOptions{Reason: "manual"}); !errors.Is(err, ErrOpenPullRequest) {
+		t.Fatalf("expected StartRun to return ErrOpenPullRequest, got %v", err)
+	}
+
+	// 4. Once the PR is merged, the next tick starts a new Pending run even on the same hash and commit.
+	fakeForge.SetPullRequests(repo.URL, []forge.PullRequest{
+		{Number: 1, Head: "auto-optimizer/always-on/" + runs[0].ID, State: "merged", URL: repo.URL + "/pull/1"},
+	})
+
+	now = now.Add(time.Minute)
+	if err := scheduler.Tick(ctx); err != nil {
+		t.Fatalf("Tick 4 after PR merged: %v", err)
 	}
 	runs, err = scheduler.listRuns(ctx, repo)
 	if err != nil || len(runs) != 2 {
-		t.Fatalf("expected 2 runs after prior eternal run terminated, got %d (err: %v)", len(runs), err)
+		t.Fatalf("expected 2 runs after PR merged, got %d (err: %v)", len(runs), err)
 	}
 	if runs[1].Phase != state.PhasePending || runs[1].Deadline != nil {
 		t.Errorf("run 2 phase=%s deadline=%v, want Pending and nil", runs[1].Phase, runs[1].Deadline)
+	}
+
+	// 5. Once run 2 terminates and its PR is closed, the next tick starts another Pending run.
+	runs[1].SetPhase(state.PhaseFailed, now)
+	saveTestHeroRun(t, ctx, scheduler.Orchestrator, runs[1])
+	fakeForge.SetPullRequests(repo.URL, []forge.PullRequest{
+		{Number: 2, Head: "auto-optimizer/always-on/" + runs[1].ID, State: "closed", URL: repo.URL + "/pull/2"},
+	})
+
+	now = now.Add(time.Minute)
+	if err := scheduler.Tick(ctx); err != nil {
+		t.Fatalf("Tick 5 after PR closed: %v", err)
+	}
+	runs, err = scheduler.listRuns(ctx, repo)
+	if err != nil || len(runs) != 3 {
+		t.Fatalf("expected 3 runs after PR closed, got %d (err: %v)", len(runs), err)
+	}
+	if runs[2].Phase != state.PhasePending || runs[2].Deadline != nil {
+		t.Errorf("run 3 phase=%s deadline=%v, want Pending and nil", runs[2].Phase, runs[2].Deadline)
 	}
 }

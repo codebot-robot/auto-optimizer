@@ -311,13 +311,11 @@ func (s *Scheduler) StartRun(ctx context.Context, repo *state.Repo, goalName str
 		return nil, fmt.Errorf("%w: goal %q has run %s in phase %s", ErrActiveRun, goalName, latestRun.ID, latestRun.Phase)
 	}
 
-	if !goalRec.Goal.Eternal {
-		openPR, err := s.findOpenPullRequest(ctx, repo, goalName)
-		if err != nil {
-			scoped.Log(ctx).Error(err, "listing pull requests; continuing", "repo", repo.URL, "goal", goalName)
-		} else if openPR != nil {
-			return nil, fmt.Errorf("%w: goal %q has pull request %s", ErrOpenPullRequest, goalName, openPR.URL)
-		}
+	openPR, err := s.findOpenPullRequest(ctx, repo, goalName)
+	if err != nil {
+		scoped.Log(ctx).Error(err, "listing pull requests; continuing", "repo", repo.URL, "goal", goalName)
+	} else if openPR != nil {
+		return nil, fmt.Errorf("%w: goal %q has pull request %s", ErrOpenPullRequest, goalName, openPR.URL)
 	}
 
 	now := s.now()
