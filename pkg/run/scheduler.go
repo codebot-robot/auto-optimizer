@@ -199,14 +199,16 @@ func (s *Scheduler) tickRepo(ctx context.Context, repo *state.Repo) error {
 			sched = "on-change"
 		}
 
+		var periodicInterval time.Duration
 		switch sched {
 		case "on-change":
 			// Evaluated below
+		case "daily":
+			periodicInterval = 24 * time.Hour
+		case "weekly":
+			periodicInterval = 7 * 24 * time.Hour
 		case "manual":
 			log.Info("skipping goal: manual schedule goals are not triggered automatically", "repo", repo.URL, "goal", g.Name, "schedule", sched)
-			continue
-		case "daily", "weekly":
-			log.Info("skipping goal: periodic schedule not yet implemented", "repo", repo.URL, "goal", g.Name, "schedule", sched)
 			continue
 		default:
 			log.Info("skipping goal: unsupported schedule", "repo", repo.URL, "goal", g.Name, "schedule", sched)
@@ -222,7 +224,7 @@ func (s *Scheduler) tickRepo(ctx context.Context, repo *state.Repo) error {
 			continue
 		}
 
-		// Create a new run when there is no run yet, for eternal goals, or when hash or base commit differs.
+		// Create a new run when there is no run yet, for eternal goals, or when the schedule condition is met.
 		var reason string
 		if latestRun == nil {
 			reason = "new goal"
@@ -235,6 +237,10 @@ func (s *Scheduler) tickRepo(ctx context.Context, repo *state.Repo) error {
 			}
 			if goalRec.Hash != latestGoalHash {
 				reason = "hash changed"
+			} else if periodicInterval > 0 {
+				if createdAt := runCreatedAt(latestRun); !createdAt.IsZero() && s.now().Sub(createdAt) >= periodicInterval {
+					reason = "scheduled " + sched
+				}
 			} else if goalRec.BaseCommit != latestRun.BaseCommit {
 				reason = "base commit changed"
 			}
@@ -428,6 +434,19 @@ func latestRunForGoal(runs []*state.Run, goalName string) *state.Run {
 		return strings.Compare(b.ID, a.ID)
 	})
 	return goalRuns[0]
+}
+
+func runCreatedAt(run *state.Run) time.Time {
+	if run == nil {
+		return time.Time{}
+	}
+	if t, ok := run.PhaseTimestamps[state.PhasePending]; ok && !t.IsZero() {
+		return t
+	}
+	if t, err := state.ParseRunIDTime(run.ID); err == nil && !t.IsZero() {
+		return t
+	}
+	return runStartTime(run)
 }
 
 func cloneGoal(g *goals.Goal) *goals.Goal {
