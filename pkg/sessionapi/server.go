@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package sessionapi implements the gRPC SessionService for auto-optimizer.
+// Package sessionapi implements the gRPC SessionService and in-process session
+// inspection methods for auto-optimizer.
+//
+// [Server] serves CLI requests over gRPC and also exposes structured session
+// summaries and transcripts for the web UI.
 package sessionapi
 
 import (
@@ -38,30 +42,44 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// ErrBusy is returned when a turn is already in flight for the session.
+// ErrBusy indicates that a session already has a turn in flight.
 var ErrBusy = errors.New("session is busy")
 
-// ErrServerClosed is returned by StartTurn after the server begins shutting down.
+// ErrServerClosed indicates that [Server.StartTurn] cannot start a turn because the server is shutting down.
 var ErrServerClosed = errors.New("session server is closed")
 
-// ErrSessionBelongsToRun indicates that a turn cannot be started on the session
-// server because the session belongs to a run and its turns are managed by the orchestrator.
+// ErrSessionBelongsToRun indicates that a caller cannot start a standalone turn
+// on a session because a run owns it.
 var ErrSessionBelongsToRun = errors.New("cannot start turn: session belongs to a run")
 
 // SessionSummary summarizes an agent session for in-process consumers such as the web UI.
 type SessionSummary struct {
-	Name         string
-	Repo         string
-	RunID        string
-	Toolset      string
-	Parent       string
-	Ancestors    []string
-	Depth        int
-	CreatedAt    time.Time
+	// Name is the unique identifier of the session.
+	Name string
+	// Repo identifies the repository for the session.
+	Repo string
+	// RunID identifies the run that owns the session.
+	// It is empty for standalone sessions.
+	RunID string
+	// Toolset is the name of the session's toolset.
+	Toolset string
+	// Parent is the name of the parent session for a child session.
+	Parent string
+	// Ancestors lists ancestor session names from the root to the immediate parent.
+	Ancestors []string
+	// Depth is the session's nesting depth in the session tree.
+	// A root session has depth zero.
+	Depth int
+	// CreatedAt is the session creation timestamp.
+	CreatedAt time.Time
+	// MessageCount is the number of messages in the session transcript.
 	MessageCount int
-	InFlight     bool
-	Phase        herorunv1alpha1.SessionPhase
-	Outcome      herorunv1alpha1.SessionOutcome
+	// InFlight reports whether a turn is currently running or pending for the session.
+	InFlight bool
+	// Phase is the current lifecycle phase from the Kubernetes Session resource.
+	Phase herorunv1alpha1.SessionPhase
+	// Outcome is the terminal result from the Kubernetes Session resource.
+	Outcome herorunv1alpha1.SessionOutcome
 }
 
 // IsTerminal reports whether the session has reached a terminal lifecycle phase.
@@ -69,42 +87,58 @@ func (s SessionSummary) IsTerminal() bool {
 	return s.Phase.IsTerminal()
 }
 
-// ToolCall represents an assistant tool call.
+// ToolCall describes a single tool invocation by the assistant.
 type ToolCall struct {
-	ID        string
-	Name      string
+	// ID uniquely identifies the tool call within the transcript.
+	ID string
+	// Name is the name of the tool that the assistant invoked.
+	Name string
+	// Arguments holds the JSON-encoded arguments for the tool call.
 	Arguments string
 }
 
-// Message represents a single message in a session transcript.
+// Message represents a single entry in a session transcript.
 type Message struct {
-	Role       string
-	Content    string
+	// Role identifies the speaker, such as system, user, assistant, or tool.
+	Role string
+	// Content holds the text body of the message.
+	Content string
+	// ToolCallID links a tool result message back to its originating [ToolCall].
 	ToolCallID string
-	ToolCalls  []ToolCall
+	// ToolCalls lists the tool invocations that the assistant requested in this message.
+	ToolCalls []ToolCall
 }
 
-// SessionDetail represents the full session transcript and metadata.
+// SessionDetail bundles a session's summary metadata with its full message transcript.
 type SessionDetail struct {
-	Summary  SessionSummary
+	// Summary holds the session metadata and current execution status.
+	Summary SessionSummary
+	// Messages holds the ordered transcript entries for the session.
 	Messages []Message
 }
 
-// ServerOptions configures a SessionService Server.
+// ServerOptions configures a [Server].
 type ServerOptions struct {
-	Store          session.Store
-	StateStore     state.Store
+	// Store persists and loads session transcripts and metadata.
+	Store session.Store
+	// StateStore reads registered repositories, goals, and run events.
+	StateStore state.Store
+	// DefaultToolset names the fallback toolset when a request omits one.
 	DefaultToolset string
-	// Harness is used when all sessions use a single harness (e.g. in tests).
+	// Harness supplies a single session harness for all toolsets when HarnessFactory is nil.
 	Harness *session.Harness
-	// HarnessFactory resolves or constructs a Harness for a given toolset name.
-	// If nil and Harness is provided, HarnessFactory defaults to returning Harness.
+	// HarnessFactory resolves or constructs a session harness for a given toolset name.
 	HarnessFactory func(toolsetName string) (*session.Harness, error)
-	KubeClient     client.Client
-	Namespace      string
+	// KubeClient reads Kubernetes HeroRun and Session resources.
+	KubeClient client.Client
+	// Namespace names the Kubernetes namespace that holds HeroRun and Session resources.
+	Namespace string
 }
 
-// Server implements sessionv1.SessionServiceServer.
+// Server implements [sessionv1.SessionServiceServer] and serves in-process
+// session queries for the web UI.
+// It coordinates per-session turn execution so only one turn runs at a time per
+// session.
 type Server struct {
 	sessionv1.UnimplementedSessionServiceServer
 
@@ -124,7 +158,9 @@ type Server struct {
 	activeSessions map[string]*session.Session
 }
 
-// NewServer creates a new SessionService Server.
+// NewServer validates opts and constructs a [Server].
+// It requires Store, KubeClient, Namespace, and either Harness or HarnessFactory.
+// It defaults DefaultToolset to "basic" when empty.
 func NewServer(opts ServerOptions) (*Server, error) {
 	if opts.Store == nil {
 		return nil, errors.New("Store is required")
@@ -205,7 +241,8 @@ func (s *Server) lookupParent(ctx context.Context, parent string) (*session.Meta
 	return meta, nil
 }
 
-// CreateSession creates a new agent session.
+// CreateSession validates the request, creates a new agent session, and caches it as active.
+// When the request names a parent session, the new session inherits ancestry, repository, and run metadata from that parent.
 func (s *Server) CreateSession(ctx context.Context, req *sessionv1.CreateSessionRequest) (*sessionv1.Session, error) {
 	log := scoped.Log(ctx)
 
@@ -260,7 +297,8 @@ func (s *Server) CreateSession(ctx context.Context, req *sessionv1.CreateSession
 	}, nil
 }
 
-// ListSessions lists all known sessions and their summaries.
+// ListSessions returns summaries for all known sessions.
+// It uses in-memory message counts for active sessions so callers see in-progress turns.
 func (s *Server) ListSessions(ctx context.Context, _ *sessionv1.ListSessionsRequest) (*sessionv1.ListSessionsResponse, error) {
 	summaries, err := s.store.ListSessions(ctx)
 	if err != nil {
@@ -288,7 +326,8 @@ func (s *Server) ListSessions(ctx context.Context, _ *sessionv1.ListSessionsRequ
 	return &sessionv1.ListSessionsResponse{Sessions: sessions}, nil
 }
 
-// GetSession returns details and message count for a single session.
+// GetSession returns metadata and message count for a single session.
+// It checks in-memory active sessions before loading from the store.
 func (s *Server) GetSession(ctx context.Context, req *sessionv1.GetSessionRequest) (*sessionv1.Session, error) {
 	name := req.GetName()
 	if err := session.ValidateSessionName(name); err != nil {
@@ -331,7 +370,8 @@ func (s *Server) GetSession(ctx context.Context, req *sessionv1.GetSessionReques
 	}, nil
 }
 
-// ListMessages returns all messages for a session.
+// ListMessages returns all transcript messages for a single session.
+// It reads from in-memory active sessions before loading from the store.
 func (s *Server) ListMessages(ctx context.Context, req *sessionv1.ListMessagesRequest) (*sessionv1.ListMessagesResponse, error) {
 	name := req.GetName()
 	if err := session.ValidateSessionName(name); err != nil {
@@ -380,7 +420,8 @@ func (s *Server) checkCanStartTurn(ctx context.Context, name string) error {
 	return nil
 }
 
-// SendMessage appends a user message and runs one turn of the agentic loop.
+// SendMessage runs one agent turn for a standalone session and streams [sessionv1.SessionEvent] updates.
+// It rejects sessions that belong to a run or already have a turn in flight.
 func (s *Server) SendMessage(req *sessionv1.SendMessageRequest, stream sessionv1.SessionService_SendMessageServer) error {
 	ctx := stream.Context()
 	log := scoped.Log(ctx)
@@ -558,6 +599,7 @@ func toProtoToolCall(tc llm.ToolCall) *sessionv1.ToolCall {
 }
 
 // ListRepositories returns all registered repositories.
+// It returns an empty response when StateStore is nil.
 func (s *Server) ListRepositories(ctx context.Context, _ *sessionv1.ListRepositoriesRequest) (*sessionv1.ListRepositoriesResponse, error) {
 	if s.stateStore == nil {
 		return &sessionv1.ListRepositoriesResponse{}, nil
@@ -589,7 +631,8 @@ func (s *Server) ListRepositories(ctx context.Context, _ *sessionv1.ListReposito
 	return &sessionv1.ListRepositoriesResponse{Repositories: pbRepos}, nil
 }
 
-// ListGoals returns goals for a repository.
+// ListGoals returns all stored goals for the requested repository URL.
+// It returns an empty response when StateStore is nil.
 func (s *Server) ListGoals(ctx context.Context, req *sessionv1.ListGoalsRequest) (*sessionv1.ListGoalsResponse, error) {
 	if s.stateStore == nil {
 		return &sessionv1.ListGoalsResponse{}, nil
@@ -637,7 +680,7 @@ func (s *Server) ListGoals(ctx context.Context, req *sessionv1.ListGoalsRequest)
 	return &sessionv1.ListGoalsResponse{Goals: pbGoals}, nil
 }
 
-// ListRuns returns runs for a repository.
+// ListRuns returns all HeroRun records for the requested repository URL.
 func (s *Server) ListRuns(ctx context.Context, req *sessionv1.ListRunsRequest) (*sessionv1.ListRunsResponse, error) {
 	repoURL := req.GetRepoUrl()
 	if repoURL == "" {
@@ -673,7 +716,7 @@ func (s *Server) ListRuns(ctx context.Context, req *sessionv1.ListRunsRequest) (
 	return &sessionv1.ListRunsResponse{Runs: pbRuns}, nil
 }
 
-// GetRun returns details and events for a run.
+// GetRun returns the HeroRun record and event log for the requested run ID.
 func (s *Server) GetRun(ctx context.Context, req *sessionv1.GetRunRequest) (*sessionv1.GetRunResponse, error) {
 	runID := req.GetId()
 	if runID == "" {
@@ -775,7 +818,8 @@ func (s *Server) getOrLoadSession(ctx context.Context, name string) (*session.Se
 	return sess, harness, nil
 }
 
-// ListSessionSummaries returns summaries for all known sessions, ordered newest first.
+// ListSessionSummaries returns summaries for all known sessions ordered newest first.
+// It merges stored session metadata with live Kubernetes Session status and in-flight turn state.
 func (s *Server) ListSessionSummaries(ctx context.Context) ([]SessionSummary, error) {
 	summaries, err := s.store.ListSessions(ctx)
 	if err != nil {
@@ -885,7 +929,8 @@ func (s *Server) sessionRunsMap(ctx context.Context) (map[string]string, error) 
 	return sessionRuns, nil
 }
 
-// GetSessionDetail returns full metadata and messages for a given session.
+// GetSessionDetail returns the summary metadata and full transcript for a single session.
+// It merges stored session data with live in-memory turns and Kubernetes Session status.
 func (s *Server) GetSessionDetail(ctx context.Context, name string) (*SessionDetail, error) {
 	if err := session.ValidateSessionName(name); err != nil {
 		return nil, fmt.Errorf("invalid session name %q: %w", name, err)
@@ -970,7 +1015,7 @@ func (s *Server) GetSessionDetail(ctx context.Context, name string) (*SessionDet
 	return detail, nil
 }
 
-// CreateNewSession creates a session with the specified name and toolset.
+// CreateNewSession creates a top-level session with the given name and toolset for in-process callers.
 func (s *Server) CreateNewSession(ctx context.Context, name, toolset string) error {
 	_, err := s.CreateSession(ctx, &sessionv1.CreateSessionRequest{
 		Name:    name,
@@ -979,8 +1024,8 @@ func (s *Server) CreateNewSession(ctx context.Context, name, toolset string) err
 	return err
 }
 
-// ListRunSessions returns all sessions belonging to the specified run,
-// ordered by depth and creation time, with each session's parent and depth.
+// ListRunSessions returns all sessions for runID ordered by depth, creation time, and name.
+// It merges Kubernetes Session status into each summary.
 func (s *Server) ListRunSessions(ctx context.Context, runID string) ([]SessionSummary, error) {
 	if runID == "" {
 		return nil, status.Error(codes.InvalidArgument, "run ID is required")
@@ -1007,9 +1052,9 @@ func (s *Server) ListRunSessions(ctx context.Context, runID string) ([]SessionSu
 	return result, nil
 }
 
-// SessionDepth returns how deep the session is in the session tree.
-// A top-level session (with no parent) has depth 0.
-// It returns NotFound if the session does not exist.
+// SessionDepth returns how deep the named session sits in the session tree.
+// A top-level session with no parent has depth 0.
+// It returns a NotFound gRPC status error when the session does not exist.
 func (s *Server) SessionDepth(ctx context.Context, name string) (int, error) {
 	if err := session.ValidateSessionName(name); err != nil {
 		return 0, status.Errorf(codes.InvalidArgument, "invalid session name %q: %v", name, err)
@@ -1026,7 +1071,7 @@ const shutdownTimeout = 5 * time.Second
 
 // Run blocks until ctx ends, then cancels all in-flight standalone turns
 // started by [Server.StartTurn] and waits up to 5 seconds for them to exit.
-// Subsequent calls to StartTurn return [ErrServerClosed].
+// Subsequent calls to [Server.StartTurn] return [ErrServerClosed].
 func (s *Server) Run(ctx context.Context) error {
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
@@ -1065,9 +1110,8 @@ func (s *Server) shutdown(ctx context.Context) error {
 	}
 }
 
-// StartTurn starts one agent turn asynchronously in the background.
-// StartTurn returns [ErrBusy] if a turn is already running for the session, and
-// [ErrServerClosed] if the server is shutting down.
+// StartTurn starts one agent turn asynchronously in the background for a standalone session.
+// It returns [ErrBusy] when a turn is already running, [ErrSessionBelongsToRun] when a run owns the session, and [ErrServerClosed] when the server is shutting down.
 func (s *Server) StartTurn(ctx context.Context, name, text string) error {
 	if err := session.ValidateSessionName(name); err != nil {
 		return fmt.Errorf("invalid session name %q: %w", name, err)
