@@ -24,6 +24,10 @@ import (
 	"sync"
 	"time"
 
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	herorunv1alpha1 "github.com/gke-labs/auto-optimizer/api/herorun/v1alpha1"
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
 	"github.com/gke-labs/auto-optimizer/pkg/goals"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
@@ -275,6 +279,11 @@ func (s *Scheduler) tickRepo(ctx context.Context, repo *state.Repo) error {
 
 		// One active run per goal: if the latest run is not in a terminal phase, do nothing.
 		if latestRun != nil && !latestRun.Phase.IsTerminal() {
+			if g.Eternal && latestRun.Phase == state.PhaseWorking {
+				if err := s.ensureEternalSessionWatchesOpenPR(ctx, repo, g.Name, latestRun); err != nil {
+					errs = append(errs, fmt.Errorf("checking open pull request wait for goal %s: %w", g.Name, err))
+				}
+			}
 			log.V(2).Info("goal already has an active run; doing nothing", "repo", repo.URL, "goal", g.Name, "run", latestRun.ID, "phase", latestRun.Phase)
 			record("active", fmt.Sprintf("run %s is %s", latestRun.ID, latestRun.Phase), nil)
 			continue
@@ -497,6 +506,65 @@ func (s *Scheduler) findOpenPullRequest(ctx context.Context, repo *state.Repo, g
 		}
 	}
 	return nil, nil
+}
+
+func watchPRMessageName(sessionName string, prNumber int) string {
+	return fmt.Sprintf("%s-watch-pr-%d", sessionName, prNumber)
+}
+
+func watchPRMessageText(pr *forge.PullRequest) string {
+	return fmt.Sprintf("Pull request #%d is open for this goal, and this session is not waiting on it. "+
+		"Check PR #%d for review feedback or status updates, then call the wait tool with pull_requests: [%d] to wait for updates or merge.",
+		pr.Number, pr.Number, pr.Number)
+}
+
+func sessionWatchesPullRequest(sess *herorunv1alpha1.Session, repoURL string, prNumber int) bool {
+	if sess == nil || sess.Status.WaitFor == nil {
+		return false
+	}
+	return slices.ContainsFunc(sess.Status.WaitFor.PullRequests, func(pr herorunv1alpha1.PullRequestWait) bool {
+		return pr.Number == prNumber && (pr.Repository == "" || pr.Repository == repoURL)
+	})
+}
+
+// ensureEternalSessionWatchesOpenPR checks that a Waiting root Session for an active
+// eternal run watches the goal's open pull request. If not, it creates an idempotent
+// SessionMessage to wake the session.
+func (s *Scheduler) ensureEternalSessionWatchesOpenPR(ctx context.Context, repo *state.Repo, goalName string, run *state.Run) error {
+	if s.ForgeFor == nil {
+		return nil
+	}
+	sessionID := topLevelSessionID(run.ID, run.SessionID)
+	var sess herorunv1alpha1.Session
+	if err := s.Orchestrator.kubeClient.Get(ctx, client.ObjectKey{Namespace: s.Orchestrator.namespace(), Name: sessionID}, &sess); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("getting session %s: %w", sessionID, err)
+	}
+	if (sess.Spec.RunID != "" && sess.Spec.RunID != run.ID) || sess.Status.Phase != herorunv1alpha1.SessionPhaseWaiting || sess.DeletionTimestamp != nil {
+		return nil
+	}
+
+	openPR, err := s.findOpenPullRequest(ctx, repo, goalName)
+	if err != nil {
+		scoped.Log(ctx).Error(err, "listing pull requests; continuing", "repo", repo.URL, "goal", goalName)
+		return nil
+	}
+	if openPR == nil || openPR.Number <= 0 || sessionWatchesPullRequest(&sess, repo.URL, openPR.Number) {
+		return nil
+	}
+
+	name := watchPRMessageName(sess.Name, openPR.Number)
+	if err := s.Orchestrator.createNamedSessionMessage(ctx, &sess, name, run.ID, watchPRMessageText(openPR)); err != nil {
+		if k8serrors.IsAlreadyExists(err) {
+			return nil
+		}
+		return fmt.Errorf("creating watch-pr message %s: %w", name, err)
+	}
+	scoped.Log(ctx).Info("injected wake-up message for eternal session not watching open pull request",
+		"repo", repo.URL, "goal", goalName, "run", run.ID, "session", sess.Name, "pr", openPR.Number, "message", name)
+	return nil
 }
 
 func latestRunForGoal(runs []*state.Run, goalName string) *state.Run {
