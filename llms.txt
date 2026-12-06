@@ -1,0 +1,97 @@
+# auto-optimizer
+
+> auto-optimizer reads `.goals/<name>.md` files from a repository, runs coding agents in Kubernetes sandboxes, and opens pull requests that advance each goal.
+
+## Goal files and naming
+
+Place each goal in `.goals/<name>.md` on the repository's default branch.
+The control plane ignores subdirectories and non-Markdown files under `.goals/`.
+
+The file name without `.md` becomes the goal name in branch names, pull request titles, and the web UI.
+Use only lowercase letters `a-z`, digits `0-9`, `-`, `_`, and `.` in `<name>`.
+Do not start a name with `-` or `.`, end it with `.` or `.lock`, or include `..`.
+
+The control plane freezes the goal definition at the base commit when a run starts.
+The harness rejects any candidate that modifies files under `.goals/`.
+
+## Write the what, not the how
+
+Write the Markdown body below the front matter to describe the desired end-state, quality bar, constraints, and scope.
+State clear boundaries such as target directories, pull request size limits, behavior invariants, and files to leave untouched.
+
+Do not specify step-by-step agent mechanics in a goal file.
+Omit instructions about when to sleep or wait, how to spawn subagents or child sessions, how to poll pull requests, when to call `finish` or `open_pull_request`, or how to manage `/workspace/MEMORY.md` and `/workspace/PLAN.md`.
+The runtime already seeds `/workspace/SOUL.md` and `/workspace/AGENTS.md` with that operating rhythm.
+
+See [.goals/improve-doc-comments.md](.goals/improve-doc-comments.md) for the canonical declarative goal in this repository.
+
+## YAML front matter reference
+
+Add optional YAML front matter between `---` delimiters at the top of the file.
+The parser in [pkg/goals/goal.go](pkg/goals/goal.go) uses strict decoding and rejects unknown fields.
+Goals without a `metric` section are judged goals that maintainers evaluate on pull requests.
+
+- `eternal`: Set `true` for ongoing maintenance and code quality goals. An eternal run continues across periodic session rotations and keeps persistent memory in `/workspace/MEMORY.md` and `/workspace/PLAN.md`. Omit `schedule` and `budget` when `eternal: true`.
+- `schedule`: Set when the scheduler starts a finite run. Valid values are `on-change`, `daily`, `weekly`, and `manual`, with `on-change` as the default. Omit this field when `eternal: true`.
+- `verify`: Define a shell command that the harness runs from the repository root and requires to exit `0` before opening a pull request. Keep the command fast and ensure the sandbox image provides every required tool.
+- `budget.maxDuration`: Cap the wall-clock time of a finite run with a Go duration string such as `30m` or `2h`.
+- `budget.maxCostUSD`: Set an optional numeric cost limit in US dollars for a finite run.
+- `metric`: Configure a benchmark for a metric-driven goal. The harness runs the benchmark in a clean sandbox and opens a pull request only when the candidate beats the baseline.
+  - `metric.command`: Specify the required shell command that the harness runs from the repository root. The harness parses the last non-empty stdout line as a bare number, a number with a unit, or JSON.
+  - `metric.direction`: Set the required optimization direction to `lower` or `higher`.
+  - `metric.unit`: Set an optional display unit such as `ns/op` or `ms`.
+  - `metric.minImprovement`: Require a minimum improvement as a number such as `5` or a percentage such as `1%`.
+  - `metric.runs`: Set a positive integer for how many times the harness repeats the command to compute the median. The default is `1`.
+  - `metric.timeout`: Cap each measurement run with a Go duration string such as `10m`.
+- `agents`: List optional inner-session agent personalities allowed to work on the goal.
+
+## Examples
+
+### Ongoing declarative goal
+
+```markdown
+---
+eternal: true
+verify: go test ./...
+---
+# Improve unit test coverage
+
+Every package under `pkg/` has unit tests covering its exported functions and
+error paths.
+
+Add deterministic tests that run without network access. Keep each pull request
+small, focused on one package, and under about 150 lines changed. Preserve
+existing production behavior unless fixing a bug uncovered by a new test.
+```
+
+### Metric-driven scheduled goal
+
+```markdown
+---
+metric:
+  command: ./hack/bench.sh
+  direction: lower
+  unit: ns/op
+  minImprovement: 1%
+  runs: 3
+  timeout: 10m
+verify: go test ./...
+budget:
+  maxDuration: 2h
+  maxCostUSD: 20
+schedule: daily
+---
+# Speed up the sort benchmark
+
+Reduce the runtime reported by `./hack/bench.sh` without changing the public
+API of `pkg/sort`. Focus on the hot path in `pkg/sort/quick.go` and keep all
+existing tests passing.
+```
+
+## Docs
+
+- [.goals/improve-doc-comments.md](.goals/improve-doc-comments.md): Canonical declarative `eternal: true` goal.
+- [pkg/goals/goal.go](pkg/goals/goal.go): Front matter schema and validation rules.
+- [pkg/run/seed/SOUL.md](pkg/run/seed/SOUL.md): Seeded agent operating rhythm for sessions.
+- [docs/design.md](docs/design.md): Architecture, goal kinds, and sandbox boundaries.
+- [docs/running.md](docs/running.md): Guide to configuring sandboxes and running goals.
