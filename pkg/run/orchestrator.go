@@ -62,8 +62,16 @@ import (
 const (
 	// LabelRun is the Sandbox label key containing the run ID.
 	LabelRun = "auto-optimizer.labs.gke.io/run"
+	// LabelRepo is the label key containing the sanitized repository identifier.
+	LabelRepo = "auto-optimizer.labs.gke.io/repo"
+	// LabelGoal is the label key containing the sanitized goal name.
+	LabelGoal = "auto-optimizer.labs.gke.io/goal"
 	// AnnotationRepo is the Sandbox annotation key containing the repository key.
 	AnnotationRepo = "auto-optimizer.labs.gke.io/repo"
+
+	// workspaceRunIDFile tracks the active run ID inside /workspace (outside /workspace/repo)
+	// so prepareSandbox can distinguish same-run restarts from new runs reusing a goal PVC.
+	workspaceRunIDFile = "/workspace/.ao-run-id"
 
 	// DefaultMaxTurns is the default maximum number of turns for a run.
 	DefaultMaxTurns = 100
@@ -728,6 +736,56 @@ func (o *Orchestrator) prepareSandbox(ctx context.Context, repo *state.Repo, run
 		}
 	}
 
+	execChecked := func(desc string, args []string) (*tools.ExecCommandResult, time.Time, error) {
+		res, execErr := sb.ExecCommand(ctx, tools.ExecCommandOptions{Command: args})
+		cmdTime := o.clock().UTC()
+		if execErr != nil {
+			return res, cmdTime, failCommand(desc, args, fmt.Sprintf("command error: %v", execErr), cmdTime, res)
+		}
+		if res == nil {
+			return nil, cmdTime, failCommand(desc, args, "command returned nil result", cmdTime, nil)
+		}
+		if res.ExitCode != 0 {
+			if stderr := strings.TrimSpace(res.Stderr); stderr != "" {
+				return res, cmdTime, failCommand(desc, args, fmt.Sprintf("command failed with exit code %d: %s", res.ExitCode, stderr), cmdTime, res)
+			}
+			return res, cmdTime, failCommand(desc, args, fmt.Sprintf("command failed with exit code %d", res.ExitCode), cmdTime, res)
+		}
+		return res, cmdTime, nil
+	}
+
+	runCommand := func(desc string, args []string) error {
+		scoped.Log(ctx).Info("executing command inside sandbox", "run", run.ID, "cmd", desc)
+		res, cmdTime, err := execChecked(desc, args)
+		if err != nil {
+			return err
+		}
+		if err := o.store.AppendEvent(ctx, repo.Key(), run.ID, state.Event{
+			Time:    cmdTime,
+			Phase:   run.Phase,
+			Kind:    "command",
+			Message: fmt.Sprintf("Executed %s", desc),
+			Data: map[string]any{
+				"command":   desc,
+				"args":      args,
+				"exit_code": 0,
+				"stdout":    res.Stdout,
+				"stderr":    res.Stderr,
+			},
+		}); err != nil {
+			scoped.Log(ctx).Error(err, "failed to append command success event", "run", run.ID)
+		}
+		return nil
+	}
+
+	writeWorkspaceRunID := func() error {
+		_, _, err := execChecked(
+			"write "+workspaceRunIDFile,
+			[]string{"sh", "-c", `printf '%s\n' "$2" > "$1.tmp" && mv -f -- "$1.tmp" "$1"`, "--", workspaceRunIDFile, run.ID},
+		)
+		return err
+	}
+
 	checkDesc := "git -C /workspace/repo rev-parse --git-dir"
 	checkArgs := []string{"git", "-C", "/workspace/repo", "rev-parse", "--git-dir"}
 	checkRes, checkErr := sb.ExecCommand(ctx, tools.ExecCommandOptions{
@@ -735,13 +793,13 @@ func (o *Orchestrator) prepareSandbox(ctx context.Context, repo *state.Repo, run
 	})
 	checkTime := o.clock().UTC()
 
-	var workspaceReused bool
+	var repoExists bool
 	if checkErr != nil {
 		return failCommand(checkDesc, checkArgs, fmt.Sprintf("command error: %v", checkErr), checkTime, checkRes)
 	} else if checkRes == nil {
 		return failCommand(checkDesc, checkArgs, "command returned nil result", checkTime, checkRes)
 	} else if checkRes.ExitCode == 0 {
-		workspaceReused = true
+		repoExists = true
 	} else if checkRes.ExitCode != 128 {
 		stderr := strings.TrimSpace(checkRes.Stderr)
 		var errMsg string
@@ -753,15 +811,50 @@ func (o *Orchestrator) prepareSandbox(ctx context.Context, repo *state.Repo, run
 		return failCommand(checkDesc, checkArgs, errMsg, checkTime, checkRes)
 	}
 
-	if workspaceReused {
-		if err := o.store.AppendEvent(ctx, repo.Key(), run.ID, state.Event{
-			Time:    checkTime,
-			Phase:   run.Phase,
-			Kind:    "workspace_reused",
-			Message: fmt.Sprintf("Workspace reused in sandbox %s", run.SandboxName),
-			Data:    map[string]any{"sandbox": run.SandboxName},
-		}); err != nil {
-			scoped.Log(ctx).Error(err, "failed to append workspace_reused event", "run", run.ID)
+	if repoExists {
+		readRes, _, err := execChecked(
+			"read "+workspaceRunIDFile,
+			[]string{"sh", "-c", `if [ -f "$1" ]; then cat -- "$1"; fi`, "--", workspaceRunIDFile},
+		)
+		if err != nil {
+			return err
+		}
+		if activeRunID := strings.TrimSpace(readRes.Stdout); activeRunID != "" && activeRunID == run.ID {
+			if err := o.store.AppendEvent(ctx, repo.Key(), run.ID, state.Event{
+				Time:    checkTime,
+				Phase:   run.Phase,
+				Kind:    "workspace_reused",
+				Message: fmt.Sprintf("Workspace reused in sandbox %s", run.SandboxName),
+				Data:    map[string]any{"sandbox": run.SandboxName},
+			}); err != nil {
+				scoped.Log(ctx).Error(err, "failed to append workspace_reused event", "run", run.ID)
+			}
+		} else {
+			commands := []struct {
+				desc string
+				args []string
+			}{
+				{
+					desc: "git -C /workspace/repo fetch --prune origin",
+					args: []string{"git", "-C", "/workspace/repo", "fetch", "--prune", "origin"},
+				},
+				{
+					desc: fmt.Sprintf("git -C /workspace/repo checkout --force %s", run.BaseCommit),
+					args: []string{"git", "-C", "/workspace/repo", "checkout", "--force", run.BaseCommit},
+				},
+				{
+					desc: "git -C /workspace/repo clean -fd",
+					args: []string{"git", "-C", "/workspace/repo", "clean", "-fd"},
+				},
+			}
+			for _, cmd := range commands {
+				if err := runCommand(cmd.desc, cmd.args); err != nil {
+					return err
+				}
+			}
+			if err := writeWorkspaceRunID(); err != nil {
+				return err
+			}
 		}
 	} else {
 		commands := []struct {
@@ -779,48 +872,12 @@ func (o *Orchestrator) prepareSandbox(ctx context.Context, repo *state.Repo, run
 		}
 
 		for _, cmd := range commands {
-			scoped.Log(ctx).Info("executing command inside sandbox", "run", run.ID, "cmd", cmd.desc)
-
-			res, execErr := sb.ExecCommand(ctx, tools.ExecCommandOptions{
-				Command: cmd.args,
-			})
-
-			cmdTime := o.clock().UTC()
-			var cmdErrMsg string
-
-			if execErr != nil {
-				cmdErrMsg = fmt.Sprintf("command error: %v", execErr)
-			} else if res == nil {
-				cmdErrMsg = "command returned nil result"
-			} else if res.ExitCode != 0 {
-				stderr := strings.TrimSpace(res.Stderr)
-				if stderr != "" {
-					cmdErrMsg = fmt.Sprintf("command failed with exit code %d: %s", res.ExitCode, stderr)
-				} else {
-					cmdErrMsg = fmt.Sprintf("command failed with exit code %d", res.ExitCode)
-				}
+			if err := runCommand(cmd.desc, cmd.args); err != nil {
+				return err
 			}
-
-			if cmdErrMsg != "" {
-				return failCommand(cmd.desc, cmd.args, cmdErrMsg, cmdTime, res)
-			}
-
-			// Command succeeded! Record command result event
-			if err := o.store.AppendEvent(ctx, repo.Key(), run.ID, state.Event{
-				Time:    cmdTime,
-				Phase:   run.Phase,
-				Kind:    "command",
-				Message: fmt.Sprintf("Executed %s", cmd.desc),
-				Data: map[string]any{
-					"command":   cmd.desc,
-					"args":      cmd.args,
-					"exit_code": 0,
-					"stdout":    res.Stdout,
-					"stderr":    res.Stderr,
-				},
-			}); err != nil {
-				scoped.Log(ctx).Error(err, "failed to append command success event", "run", run.ID)
-			}
+		}
+		if err := writeWorkspaceRunID(); err != nil {
+			return err
 		}
 	}
 

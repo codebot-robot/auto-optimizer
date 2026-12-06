@@ -29,6 +29,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	processv1 "sigs.k8s.io/agent-sandbox/packages/sandboxd/spec/process/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -180,9 +181,10 @@ func TestRunWorkflow_Pending_WithWorkspaceClaim(t *testing.T) {
 	})
 
 	run := &state.Run{
-		ID:    runID,
-		Repo:  repo.Key(),
-		Phase: state.PhasePending,
+		ID:       runID,
+		Repo:     repo.Key(),
+		GoalName: "optimize-latency",
+		Phase:    state.PhasePending,
 	}
 
 	wf := newRunWorkflow(orch, repo, run, hr)
@@ -196,19 +198,170 @@ func TestRunWorkflow_Pending_WithWorkspaceClaim(t *testing.T) {
 	if res.requeueAfter <= 0 {
 		t.Errorf("expected res.requeueAfter > 0, got %v", res.requeueAfter)
 	}
-	if wf.run.WorkspaceClaimName != hrName {
-		t.Errorf("expected WorkspaceClaimName %s, got %s", hrName, wf.run.WorkspaceClaimName)
+	wantClaim := workspaceClaimForGoal(repo.Key(), "optimize-latency")
+	if wf.run.WorkspaceClaimName != wantClaim {
+		t.Errorf("expected WorkspaceClaimName %s, got %s", wantClaim, wf.run.WorkspaceClaimName)
 	}
 
 	var claim corev1.PersistentVolumeClaim
-	if err := fakeClient.Get(ctx, client.ObjectKey{Namespace: harness.Namespace(), Name: hrName}, &claim); err != nil {
-		t.Fatalf("getting PVC %s: %v", hrName, err)
+	if err := fakeClient.Get(ctx, client.ObjectKey{Namespace: harness.Namespace(), Name: wantClaim}, &claim); err != nil {
+		t.Fatalf("getting PVC %s: %v", wantClaim, err)
 	}
 	if claim.Spec.StorageClassName == nil || *claim.Spec.StorageClassName != "standard" {
 		t.Errorf("unexpected StorageClassName: %v", claim.Spec.StorageClassName)
 	}
-	if len(claim.OwnerReferences) != 1 || claim.OwnerReferences[0].UID != hr.UID {
-		t.Errorf("unexpected PVC owner references: %+v", claim.OwnerReferences)
+	if len(claim.OwnerReferences) != 0 {
+		t.Errorf("expected no OwnerReferences on goal PVC, got: %+v", claim.OwnerReferences)
+	}
+	if got := claim.Labels[LabelRepo]; got != sanitizeLabelValue(repo.Key().String()) {
+		t.Errorf("label %s = %q, want %q", LabelRepo, got, sanitizeLabelValue(repo.Key().String()))
+	}
+	if got := claim.Labels[LabelGoal]; got != "optimize-latency" {
+		t.Errorf("label %s = %q, want %q", LabelGoal, got, "optimize-latency")
+	}
+	if got := claim.Annotations[AnnotationRepo]; got != repo.Key().String() {
+		t.Errorf("annotation %s = %q, want %q", AnnotationRepo, got, repo.Key().String())
+	}
+}
+
+func TestWorkspaceClaimForGoal(t *testing.T) {
+	cases := []struct {
+		name string
+		repo state.RepoKey
+		goal string
+	}{
+		{"normal", state.RepoKey{Host: "github.com", Owner: "gke-labs", Name: "auto-optimizer"}, "fix-broken-links"},
+		{"long names", state.RepoKey{Host: "github.com", Owner: "very-long-org-name", Name: strings.Repeat("repo-", 15)}, strings.Repeat("goal-", 15)},
+		{"uppercase and punctuation", state.RepoKey{Host: "GitHub.com", Owner: "My_Org", Name: "My.Repo_1"}, "Improve_Doc.Comments"},
+		{"empty slug", state.RepoKey{Host: "github.com", Owner: "org", Name: "___"}, "..."},
+		{"different owner same name", state.RepoKey{Host: "github.com", Owner: "other-org", Name: "auto-optimizer"}, "fix-broken-links"},
+		{"hyphen split A", state.RepoKey{Host: "github.com", Owner: "org", Name: "a-b"}, "c"},
+		{"hyphen split B", state.RepoKey{Host: "github.com", Owner: "org", Name: "a"}, "b-c"},
+	}
+
+	seen := make(map[string]string, len(cases))
+	for _, tc := range cases {
+		got := workspaceClaimForGoal(tc.repo, tc.goal)
+		if gotAgain := workspaceClaimForGoal(tc.repo, tc.goal); got != gotAgain {
+			t.Errorf("%s: not deterministic: %q != %q", tc.name, got, gotAgain)
+		}
+		if len(got) > dns1123LabelMaxLen {
+			t.Errorf("%s: name %q exceeds %d chars (%d)", tc.name, got, dns1123LabelMaxLen, len(got))
+		}
+		if errs := validation.IsDNS1123Label(got); len(errs) > 0 {
+			t.Errorf("%s: invalid DNS-1123 label %q: %v", tc.name, got, errs)
+		}
+		if prev, dup := seen[got]; dup {
+			t.Errorf("%s collided with %s on claim name %q", tc.name, prev, got)
+		}
+		seen[got] = tc.name
+
+		if errs := validation.IsValidLabelValue(sanitizeLabelValue(tc.repo.String())); len(errs) > 0 {
+			t.Errorf("%s: invalid repo label value: %v", tc.name, errs)
+		}
+		if errs := validation.IsValidLabelValue(sanitizeLabelValue(tc.goal)); len(errs) > 0 {
+			t.Errorf("%s: invalid goal label value: %v", tc.name, errs)
+		}
+	}
+}
+
+func TestRunWorkflow_Pending_ReusesGoalWorkspaceClaimAcrossRuns(t *testing.T) {
+	ctx := t.Context()
+	store := state.NewFileStore(t.TempDir())
+	repo := &state.Repo{
+		URL:           "https://github.com/gke-labs/test-repo",
+		Host:          "github.com",
+		Owner:         "gke-labs",
+		Name:          "test-repo",
+		DefaultBranch: "main",
+	}
+	if err := store.PutRepo(ctx, repo); err != nil {
+		t.Fatalf("PutRepo: %v", err)
+	}
+
+	harness, agentsCS, _ := setupTestHarness(t, nil)
+	scheme, err := NewScheme()
+	if err != nil {
+		t.Fatalf("NewScheme: %v", err)
+	}
+
+	const goalName = "daily-maintenance"
+	fakeClient := newTestFakeClientBuilder(scheme).Build()
+	orch := newTestOrchestrator(t, OrchestratorOptions{
+		Store:                 store,
+		Harness:               harness,
+		KubeClient:            fakeClient,
+		WorkspaceStorageClass: "standard",
+		WorkspaceSize:         "10Gi",
+	})
+
+	runIDs := []string{"20261123T120000Z-run1", "20261124T120000Z-run2"}
+	var firstClaimUID types.UID
+	wantClaim := workspaceClaimForGoal(repo.Key(), goalName)
+
+	for i, runID := range runIDs {
+		hr := &herorunv1alpha1.HeroRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      sandboxNameForRun(runID),
+				Namespace: harness.Namespace(),
+				UID:       types.UID("uid-" + runID),
+			},
+			Spec: herorunv1alpha1.HeroRunSpec{
+				RunID:      runID,
+				Repository: repo.URL,
+				Goal:       goalName,
+				BaseCommit: "base123",
+			},
+			Status: herorunv1alpha1.HeroRunStatus{Phase: string(state.PhasePending)},
+		}
+		run := &state.Run{
+			ID:       runID,
+			Repo:     repo.Key(),
+			GoalName: goalName,
+			Phase:    state.PhasePending,
+		}
+		wf := newRunWorkflow(orch, repo, run, hr)
+		if _, err := wf.Run(ctx); err != nil {
+			t.Fatalf("run %d wf.Run: %v", i+1, err)
+		}
+		if wf.run.WorkspaceClaimName != wantClaim {
+			t.Fatalf("run %d WorkspaceClaimName = %q, want %q", i+1, wf.run.WorkspaceClaimName, wantClaim)
+		}
+
+		var claim corev1.PersistentVolumeClaim
+		if err := fakeClient.Get(ctx, client.ObjectKey{Namespace: harness.Namespace(), Name: wantClaim}, &claim); err != nil {
+			t.Fatalf("run %d getting PVC %s: %v", i+1, wantClaim, err)
+		}
+		if len(claim.OwnerReferences) != 0 {
+			t.Errorf("run %d expected no OwnerReferences on PVC, got %+v", i+1, claim.OwnerReferences)
+		}
+		if i == 0 {
+			firstClaimUID = claim.UID
+		} else if claim.UID != firstClaimUID {
+			t.Errorf("run %d PVC UID = %q, want reused UID %q", i+1, claim.UID, firstClaimUID)
+		}
+
+		sb, err := agentsCS.AgentsV1beta1().Sandboxes(harness.Namespace()).Get(ctx, sandboxNameForRun(runID), metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("run %d getting sandbox: %v", i+1, err)
+		}
+		var mounted string
+		for _, v := range sb.Spec.PodTemplate.Spec.Volumes {
+			if v.Name == "workspace" && v.PersistentVolumeClaim != nil {
+				mounted = v.PersistentVolumeClaim.ClaimName
+			}
+		}
+		if mounted != wantClaim {
+			t.Errorf("run %d sandbox mounted PVC %q, want %q", i+1, mounted, wantClaim)
+		}
+	}
+
+	var claimList corev1.PersistentVolumeClaimList
+	if err := fakeClient.List(ctx, &claimList, client.InNamespace(harness.Namespace())); err != nil {
+		t.Fatalf("listing PVCs: %v", err)
+	}
+	if len(claimList.Items) != 1 {
+		t.Errorf("expected 1 shared PVC across both runs, got %d", len(claimList.Items))
 	}
 }
 

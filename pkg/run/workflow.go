@@ -16,6 +16,8 @@ package run
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -112,11 +114,12 @@ func (w *runWorkflow) runPending(ctx context.Context) (workflowResult, error) {
 	sbOpts := w.buildCreateSandboxOptions()
 
 	if w.orch.workspaceStorageClass != "" {
-		if len(sbOpts.OwnerReferences) == 0 {
-			return w.failRun(now, "cannot create workspace claim: HeroRun owner is required"), nil
+		goalName := w.run.GoalName
+		if goalName == "" && w.hr != nil {
+			goalName = w.hr.Spec.Goal
 		}
-		claimName := sandboxNameForRun(w.run.ID)
-		if err := w.ensureWorkspaceClaim(ctx, claimName, sbOpts.OwnerReferences); err != nil {
+		claimName := workspaceClaimForGoal(w.repo.Key(), goalName)
+		if err := w.ensureWorkspaceClaim(ctx, claimName, goalName); err != nil {
 			return w.failRun(now, fmt.Sprintf("creating workspace claim: %v", err)), nil
 		}
 		w.run.WorkspaceClaimName = claimName
@@ -201,18 +204,107 @@ func (w *runWorkflow) buildCreateSandboxOptions() session.CreateSandboxOptions {
 	}
 }
 
-// ensureWorkspaceClaim creates a PersistentVolumeClaim for the run's workspace if it does not already exist.
-func (w *runWorkflow) ensureWorkspaceClaim(ctx context.Context, name string, ownerRefs []metav1.OwnerReference) error {
+const (
+	workspaceClaimPrefix  = "goal-"
+	workspaceClaimHashLen = 10
+	dns1123LabelMaxLen    = 63
+)
+
+// workspaceClaimForGoal derives a deterministic, DNS-1123-safe PVC name for a
+// (repoKey, goalName) pair using a sanitized slug plus a short SHA-256 suffix
+// so distinct repos/goals never collide and names stay <= 63 chars.
+func workspaceClaimForGoal(repoKey state.RepoKey, goalName string) string {
+	sum := sha256.Sum256([]byte(repoKey.Host + "\x00" + repoKey.Owner + "\x00" + repoKey.Name + "\x00" + goalName))
+	hash := hex.EncodeToString(sum[:])[:workspaceClaimHashLen]
+
+	slug := sanitizeDNS1123Slug(repoKey.Name + "-" + goalName)
+	maxSlugLen := dns1123LabelMaxLen - len(workspaceClaimPrefix) - 1 - len(hash)
+	if len(slug) > maxSlugLen {
+		slug = strings.TrimRight(slug[:maxSlugLen], "-")
+	}
+	if slug == "" {
+		return workspaceClaimPrefix + hash
+	}
+	return workspaceClaimPrefix + slug + "-" + hash
+}
+
+func sanitizeDNS1123Slug(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	lastDash := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			b.WriteByte(c - 'A' + 'a')
+			lastDash = false
+		case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'):
+			b.WriteByte(c)
+			lastDash = false
+		default:
+			if !lastDash && b.Len() > 0 {
+				b.WriteByte('-')
+				lastDash = true
+			}
+		}
+	}
+	return strings.TrimRight(b.String(), "-")
+}
+
+func sanitizeLabelValue(s string) string {
+	isAlnum := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	lastDash := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if isAlnum(c) || c == '-' || c == '_' || c == '.' {
+			b.WriteByte(c)
+			lastDash = (c == '-')
+		} else if !lastDash {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	out := b.String()
+	start := 0
+	for start < len(out) && !isAlnum(out[start]) {
+		start++
+	}
+	out = out[start:]
+	if len(out) > dns1123LabelMaxLen {
+		out = out[:dns1123LabelMaxLen]
+	}
+	end := len(out)
+	for end > 0 && !isAlnum(out[end-1]) {
+		end--
+	}
+	return out[:end]
+}
+
+// ensureWorkspaceClaim creates a PersistentVolumeClaim for the goal's workspace
+// if it does not already exist. The PVC intentionally has no HeroRun OwnerReference
+// so workspace state outside /workspace/repo persists across runs of the same goal.
+func (w *runWorkflow) ensureWorkspaceClaim(ctx context.Context, name, goalName string) error {
 	storageQty, err := resource.ParseQuantity(w.orch.workspaceSize)
 	if err != nil {
 		return fmt.Errorf("parsing workspace size %q: %w", w.orch.workspaceSize, err)
 	}
 
+	repoKey := w.repo.Key()
 	claim := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            name,
-			Namespace:       w.orch.namespace(),
-			OwnerReferences: ownerRefs,
+			Name:      name,
+			Namespace: w.orch.namespace(),
+			Labels: map[string]string{
+				LabelRepo: sanitizeLabelValue(repoKey.String()),
+				LabelGoal: sanitizeLabelValue(goalName),
+			},
+			Annotations: map[string]string{
+				AnnotationRepo: repoKey.String(),
+			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: []corev1.PersistentVolumeAccessMode{
