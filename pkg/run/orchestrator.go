@@ -26,7 +26,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/spf13/pflag"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -52,6 +51,7 @@ import (
 
 	herorunv1alpha1 "github.com/gke-labs/auto-optimizer/api/herorun/v1alpha1"
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
+	"github.com/gke-labs/auto-optimizer/pkg/options"
 	"github.com/gke-labs/auto-optimizer/pkg/portal"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 	"github.com/gke-labs/auto-optimizer/pkg/session"
@@ -121,63 +121,72 @@ type runIndexEntry struct {
 
 // OrchestratorOptions configures the run Orchestrator.
 type OrchestratorOptions struct {
-	Store             state.Store
-	SessionStore      session.Store
-	Harness           *session.Harness
-	Clock             func() time.Time
-	MaxTurns          int
-	MaxConcurrentRuns int
-	MaxSessionDepth   int
+	Store             state.Store      `options:"-"`
+	SessionStore      session.Store    `options:"-"`
+	Harness           *session.Harness `options:"-"`
+	Clock             func() time.Time `options:"-"`
+	MaxTurns          int              `desc:"Maximum number of session turns before ending a run"`
+	MaxConcurrentRuns int              `desc:"Maximum number of concurrent runs reconciled"`
+	MaxSessionDepth   int              `desc:"Maximum depth of child sessions in the session tree"`
 
 	// GitAuthor is the identity configured as git user.name and user.email in
 	// each run's sandbox, as `Name <email>`.
-	GitAuthor string
+	GitAuthor string `options:"-"`
 
 	// PRPublicURL is the optional public base URL used for run page links in pull request bodies.
-	PRPublicURL string
+	PRPublicURL string `desc:"Optional public base URL used for run page links in pull request bodies, for example https://ao.example.com"`
 
-	ReadyTimeout time.Duration
+	ReadyTimeout time.Duration `desc:"Maximum duration to wait for a sandbox to become ready"`
 
 	// KubeClient is the controller-runtime client used to store and reconcile HeroRun custom resources.
-	KubeClient client.Client
+	KubeClient client.Client `options:"-"`
 
 	// VerifyTimeout is the maximum duration for running a goal's verify command.
-	VerifyTimeout time.Duration
+	VerifyTimeout time.Duration `desc:"Maximum duration for running a goal's verify command"`
 
 	// DefaultMaxDuration is the default maximum duration for a run when the goal does not specify budget.maxDuration.
 	// When unset or <= 0, defaults to DefaultMaxDuration (1 hour).
-	DefaultMaxDuration time.Duration
+	DefaultMaxDuration time.Duration `desc:"Default maximum duration for a run when the goal does not specify budget.maxDuration"`
 
 	// SessionRotation is the interval after which an eternal goal's root Session is rotated.
-	// Zero disables rotation. AddFlags defaults --session-rotation to DefaultSessionRotation (24h).
-	SessionRotation time.Duration
+	// Zero disables rotation. InitDefaults defaults SessionRotation to DefaultSessionRotation (24h).
+	SessionRotation time.Duration `desc:"Interval after which an eternal goal's root session is rotated (0 disables rotation)"`
 
 	// ForgeFor returns the Forge for a repository URL.
 	// If nil or returns an error, push operations in Selecting fail.
-	ForgeFor func(repoURL string) (forge.Forge, error)
+	ForgeFor func(repoURL string) (forge.Forge, error) `options:"-"`
 
 	// PortalBinder binds an egress policy to a sandbox pod.
 	// Optional: when nil, portal egress policy binding is disabled.
-	PortalBinder portal.Binder
+	PortalBinder portal.Binder `options:"-"`
 
 	// PolicyFactory generates the egress policy for a sandbox.
 	// Required when PortalBinder is configured.
-	PolicyFactory portal.PolicyFactory
+	PolicyFactory portal.PolicyFactory `options:"-"`
 
 	// WorkspaceStorageClass is the StorageClass used for run workspace claims.
 	// When empty, sandboxes use an emptyDir volume for the workspace.
-	WorkspaceStorageClass string
+	WorkspaceStorageClass string `desc:"StorageClass for run workspace claims (empty to use emptyDir)"`
 
 	// WorkspaceSize is the storage request size for run workspace claims.
 	// When unset, defaults to DefaultWorkspaceSize ("10Gi").
-	WorkspaceSize string
+	WorkspaceSize string `desc:"Storage request size for run workspace claims"`
 }
+
+var _ options.Defaulter = (*OrchestratorOptions)(nil)
 
 // InitDefaults fills every zero-valued field that has a default with its Default* constant.
 func (o *OrchestratorOptions) InitDefaults() {
 	if o == nil {
 		return
 	}
+	o.initRuntimeDefaults()
+	if o.SessionRotation == 0 {
+		o.SessionRotation = DefaultSessionRotation
+	}
+}
+
+func (o *OrchestratorOptions) initRuntimeDefaults() {
 	if o.Clock == nil {
 		o.Clock = time.Now
 	}
@@ -202,25 +211,6 @@ func (o *OrchestratorOptions) InitDefaults() {
 	if o.WorkspaceSize == "" {
 		o.WorkspaceSize = DefaultWorkspaceSize
 	}
-}
-
-// AddFlags binds orchestrator configuration flags to fs.
-func (o *OrchestratorOptions) AddFlags(fs *pflag.FlagSet) {
-	o.InitDefaults()
-	fs.IntVar(&o.MaxTurns, "max-turns", o.MaxTurns, "Maximum number of session turns before ending a run")
-	fs.IntVar(&o.MaxConcurrentRuns, "max-concurrent-runs", o.MaxConcurrentRuns, "Maximum number of concurrent runs reconciled")
-	fs.IntVar(&o.MaxSessionDepth, "max-session-depth", o.MaxSessionDepth, "Maximum depth of child sessions in the session tree")
-	fs.StringVar(&o.PRPublicURL, "pr-public-url", o.PRPublicURL, "Optional public base URL used for run page links in pull request bodies, for example https://ao.example.com")
-	fs.DurationVar(&o.ReadyTimeout, "ready-timeout", o.ReadyTimeout, "Maximum duration to wait for a sandbox to become ready")
-	fs.DurationVar(&o.VerifyTimeout, "verify-timeout", o.VerifyTimeout, "Maximum duration for running a goal's verify command")
-	fs.DurationVar(&o.DefaultMaxDuration, "max-run-duration", o.DefaultMaxDuration, "Default maximum duration for a run when the goal does not specify budget.maxDuration")
-	defaultRotation := o.SessionRotation
-	if defaultRotation == 0 {
-		defaultRotation = DefaultSessionRotation
-	}
-	fs.DurationVar(&o.SessionRotation, "session-rotation", defaultRotation, "Interval after which an eternal goal's root session is rotated (0 disables rotation)")
-	fs.StringVar(&o.WorkspaceStorageClass, "workspace-storage-class", o.WorkspaceStorageClass, "StorageClass for run workspace claims (empty to use emptyDir)")
-	fs.StringVar(&o.WorkspaceSize, "workspace-size", o.WorkspaceSize, "Storage request size for run workspace claims")
 }
 
 // Validate reports any missing required dependencies or invalid option values.
@@ -359,7 +349,7 @@ func NewManager(restConfig *rest.Config, namespace string) (manager.Manager, err
 
 // NewOrchestrator creates a new run Orchestrator.
 func NewOrchestrator(opts OrchestratorOptions) (*Orchestrator, error) {
-	opts.InitDefaults()
+	opts.initRuntimeDefaults()
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}

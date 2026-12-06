@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io/fs"
 	"net"
@@ -24,11 +25,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"google.golang.org/grpc"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -37,6 +38,7 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
 	"github.com/gke-labs/auto-optimizer/pkg/forge/github"
 	"github.com/gke-labs/auto-optimizer/pkg/llm"
+	"github.com/gke-labs/auto-optimizer/pkg/options"
 	"github.com/gke-labs/auto-optimizer/pkg/portal"
 	"github.com/gke-labs/auto-optimizer/pkg/run"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
@@ -72,6 +74,23 @@ func (opts *serveOptions) InitDefaults() {
 	opts.orchestrator.InitDefaults()
 	opts.portal.InitDefaults()
 	opts.github.InitDefaults()
+}
+
+var legacyOrchestratorEnvAliases = map[string]string{
+	options.DefaultEnvPrefix + "WORKSPACE_STORAGE_CLASS": "WORKSPACE_STORAGE_CLASS",
+	options.DefaultEnvPrefix + "WORKSPACE_SIZE":          "WORKSPACE_SIZE",
+}
+
+func lookupOrchestratorEnv(key string) (string, bool) {
+	if v, ok := os.LookupEnv(key); ok && v != "" {
+		return v, true
+	}
+	if legacy, ok := legacyOrchestratorEnvAliases[key]; ok {
+		if v, found := os.LookupEnv(legacy); found && v != "" {
+			return v, true
+		}
+	}
+	return "", false
 }
 
 func (opts *serveOptions) Validate() error {
@@ -124,12 +143,6 @@ func newServeCommandWithOptions(opts *serveOptions) *cobra.Command {
 			}
 		}
 	}
-	if envWorkspaceStorageClass := os.Getenv("WORKSPACE_STORAGE_CLASS"); envWorkspaceStorageClass != "" {
-		opts.orchestrator.WorkspaceStorageClass = envWorkspaceStorageClass
-	}
-	if envWorkspaceSize := os.Getenv("WORKSPACE_SIZE"); envWorkspaceSize != "" {
-		opts.orchestrator.WorkspaceSize = envWorkspaceSize
-	}
 	defaultListen := os.Getenv("AO_LISTEN")
 	if defaultListen == "" {
 		defaultListen = "127.0.0.1:8081"
@@ -151,33 +164,41 @@ func newServeCommandWithOptions(opts *serveOptions) *cobra.Command {
 	}
 	defaultStateDir := filepath.Join(userHome, ".local", "auto-optimizer")
 
+	if err := options.InitDefaults(&opts.orchestrator); err != nil {
+		panic(fmt.Errorf("initializing orchestrator defaults: %w", err))
+	}
+	orchFlags := flag.NewFlagSet("orchestrator", flag.ContinueOnError)
+	if err := options.BindFlags(orchFlags, &opts.orchestrator); err != nil {
+		panic(fmt.Errorf("binding orchestrator flags: %w", err))
+	}
+
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Start the session API server",
 		PreRunE: func(cmd *cobra.Command, args []string) error {
-			if envMaxTurns := os.Getenv("AO_MAX_TURNS"); envMaxTurns != "" {
-				v, err := strconv.Atoi(envMaxTurns)
-				if err != nil {
-					return fmt.Errorf("parsing AO_MAX_TURNS: %w", err)
+			// pflag.AddGoFlagSet updates wrapped flag values without marking flags
+			// visited on the Go FlagSet, so sync explicitly changed flags before Resolve.
+			var syncErr error
+			cmd.Flags().Visit(func(f *pflag.Flag) {
+				if syncErr != nil {
+					return
 				}
-				if v <= 0 {
-					return fmt.Errorf("AO_MAX_TURNS must be positive, got %d", v)
+				if orchFlags.Lookup(f.Name) != nil {
+					syncErr = orchFlags.Set(f.Name, f.Value.String())
 				}
-				if !cmd.Flags().Changed("max-turns") {
-					opts.orchestrator.MaxTurns = v
-				}
+			})
+			if syncErr != nil {
+				return syncErr
+			}
+			if err := options.Resolve(
+				&opts.orchestrator,
+				options.WithFlagSet(orchFlags),
+				options.WithLookupEnv(lookupOrchestratorEnv),
+			); err != nil {
+				return err
 			}
 			if opts.orchestrator.MaxTurns <= 0 {
 				return fmt.Errorf("max-turns must be positive, got %d", opts.orchestrator.MaxTurns)
-			}
-			if envMaxDepth := os.Getenv("AO_MAX_SESSION_DEPTH"); envMaxDepth != "" {
-				v, err := strconv.Atoi(envMaxDepth)
-				if err != nil {
-					return fmt.Errorf("parsing AO_MAX_SESSION_DEPTH: %w", err)
-				}
-				if !cmd.Flags().Changed("max-session-depth") {
-					opts.orchestrator.MaxSessionDepth = v
-				}
 			}
 			if !cmd.Flags().Changed("git-author") {
 				if envGitAuthor := os.Getenv("AO_GIT_AUTHOR"); envGitAuthor != "" {
@@ -198,11 +219,6 @@ func newServeCommandWithOptions(opts *serveOptions) *cobra.Command {
 			}
 			opts.github.PublicURL = publicURL
 
-			if !cmd.Flags().Changed("pr-public-url") {
-				if envPRPublicURL := os.Getenv("AO_PR_PUBLIC_URL"); envPRPublicURL != "" {
-					opts.orchestrator.PRPublicURL = envPRPublicURL
-				}
-			}
 			prPublicURL, err := validateHTTPURL("--pr-public-url", opts.orchestrator.PRPublicURL)
 			if err != nil {
 				return err
@@ -229,7 +245,13 @@ func newServeCommandWithOptions(opts *serveOptions) *cobra.Command {
 
 	opts.sandbox.AddFlags(cmd.Flags())
 	opts.git.AddFlags(cmd.Flags())
-	opts.orchestrator.AddFlags(cmd.Flags())
+	cmd.Flags().AddGoFlagSet(orchFlags)
+	cmd.Flags().SetNormalizeFunc(func(_ *pflag.FlagSet, name string) pflag.NormalizedName {
+		if name == "max-run-duration" {
+			return "default-max-duration"
+		}
+		return pflag.NormalizedName(name)
+	})
 	opts.portal.AddFlags(cmd.Flags())
 	opts.github.AddFlags(cmd.Flags())
 
