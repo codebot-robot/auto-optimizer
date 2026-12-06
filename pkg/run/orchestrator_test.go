@@ -21,6 +21,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"net"
 	"os"
@@ -39,7 +40,6 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/revlist"
-	"github.com/spf13/pflag"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -78,6 +78,7 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
 	"github.com/gke-labs/auto-optimizer/pkg/goals"
 	"github.com/gke-labs/auto-optimizer/pkg/llm"
+	"github.com/gke-labs/auto-optimizer/pkg/options"
 	"github.com/gke-labs/auto-optimizer/pkg/portal"
 	"github.com/gke-labs/auto-optimizer/pkg/session"
 	"github.com/gke-labs/auto-optimizer/pkg/sessioncontroller"
@@ -7080,6 +7081,9 @@ func TestOrchestratorOptions_Defaults(t *testing.T) {
 	if opts.DefaultMaxDuration != DefaultMaxDuration {
 		t.Errorf("DefaultMaxDuration = %v, want %v", opts.DefaultMaxDuration, DefaultMaxDuration)
 	}
+	if opts.SessionRotation != DefaultSessionRotation {
+		t.Errorf("SessionRotation = %v, want %v", opts.SessionRotation, DefaultSessionRotation)
+	}
 	if opts.WorkspaceSize != DefaultWorkspaceSize {
 		t.Errorf("WorkspaceSize = %q, want %q", opts.WorkspaceSize, DefaultWorkspaceSize)
 	}
@@ -7096,6 +7100,7 @@ func TestOrchestratorOptions_Defaults(t *testing.T) {
 		ReadyTimeout:          10 * time.Second,
 		VerifyTimeout:         2 * time.Minute,
 		DefaultMaxDuration:    20 * time.Minute,
+		SessionRotation:       12 * time.Hour,
 		WorkspaceStorageClass: "custom-sc",
 		WorkspaceSize:         "25Gi",
 	}
@@ -7118,6 +7123,9 @@ func TestOrchestratorOptions_Defaults(t *testing.T) {
 	if customOpts.DefaultMaxDuration != 20*time.Minute {
 		t.Errorf("custom DefaultMaxDuration was overwritten: %v", customOpts.DefaultMaxDuration)
 	}
+	if customOpts.SessionRotation != 12*time.Hour {
+		t.Errorf("custom SessionRotation was overwritten: %v", customOpts.SessionRotation)
+	}
 	if customOpts.WorkspaceStorageClass != "custom-sc" {
 		t.Errorf("custom WorkspaceStorageClass was overwritten: %q", customOpts.WorkspaceStorageClass)
 	}
@@ -7126,10 +7134,15 @@ func TestOrchestratorOptions_Defaults(t *testing.T) {
 	}
 }
 
-func TestOrchestratorOptions_AddFlags(t *testing.T) {
+func TestOrchestratorOptions_BindFlags(t *testing.T) {
 	var opts OrchestratorOptions
-	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
-	opts.AddFlags(fs)
+	if err := options.InitDefaults(&opts); err != nil {
+		t.Fatalf("InitDefaults: %v", err)
+	}
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	if err := options.BindFlags(fs, &opts); err != nil {
+		t.Fatalf("BindFlags: %v", err)
+	}
 
 	if opts.SessionRotation != DefaultSessionRotation {
 		t.Errorf("default SessionRotation = %v, want %v", opts.SessionRotation, DefaultSessionRotation)
@@ -7138,10 +7151,11 @@ func TestOrchestratorOptions_AddFlags(t *testing.T) {
 	if err := fs.Parse([]string{
 		"--max-turns", "25",
 		"--max-concurrent-runs", "3",
+		"--max-session-depth", "5",
 		"--pr-public-url", "https://flag.example.com",
 		"--ready-timeout", "2m",
 		"--verify-timeout", "5m",
-		"--max-run-duration", "30m",
+		"--default-max-duration", "30m",
 		"--session-rotation", "12h",
 		"--workspace-storage-class", "fast-ssd",
 		"--workspace-size", "50Gi",
@@ -7154,6 +7168,9 @@ func TestOrchestratorOptions_AddFlags(t *testing.T) {
 	}
 	if opts.MaxConcurrentRuns != 3 {
 		t.Errorf("MaxConcurrentRuns = %d, want 3", opts.MaxConcurrentRuns)
+	}
+	if opts.MaxSessionDepth != 5 {
+		t.Errorf("MaxSessionDepth = %d, want 5", opts.MaxSessionDepth)
 	}
 	if opts.PRPublicURL != "https://flag.example.com" {
 		t.Errorf("PRPublicURL = %q, want 'https://flag.example.com'", opts.PRPublicURL)
@@ -7179,6 +7196,9 @@ func TestOrchestratorOptions_AddFlags(t *testing.T) {
 
 	if err := fs.Parse([]string{"--session-rotation", "0"}); err != nil {
 		t.Fatalf("Parse --session-rotation 0: %v", err)
+	}
+	if err := options.Resolve(&opts, options.WithFlagSet(fs), options.WithoutEnv()); err != nil {
+		t.Fatalf("Resolve: %v", err)
 	}
 	if opts.SessionRotation != 0 {
 		t.Errorf("SessionRotation after --session-rotation 0 = %v, want 0", opts.SessionRotation)

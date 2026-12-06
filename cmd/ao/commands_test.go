@@ -151,6 +151,12 @@ func TestServeFlags(t *testing.T) {
 	} else if verifyTimeoutFlag.DefValue != "10m0s" {
 		t.Errorf("expected default verify-timeout to be 10m0s, got %s", verifyTimeoutFlag.DefValue)
 	}
+	defaultMaxDurationFlag := cmd.Flag("default-max-duration")
+	if defaultMaxDurationFlag == nil {
+		t.Error("expected --default-max-duration flag on ao serve")
+	} else if defaultMaxDurationFlag.DefValue != "1h0m0s" {
+		t.Errorf("expected default default-max-duration to be 1h0m0s, got %s", defaultMaxDurationFlag.DefValue)
+	}
 	maxRunDurationFlag := cmd.Flag("max-run-duration")
 	if maxRunDurationFlag == nil {
 		t.Error("expected --max-run-duration flag on ao serve")
@@ -496,8 +502,8 @@ func TestServeMaxTurnsValidation(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for unparseable AO_MAX_TURNS, got nil")
 		}
-		if !strings.Contains(err.Error(), "parsing AO_MAX_TURNS") {
-			t.Errorf("error = %q, want containing 'parsing AO_MAX_TURNS'", err.Error())
+		if !strings.Contains(err.Error(), "AO_MAX_TURNS") {
+			t.Errorf("error = %q, want containing 'AO_MAX_TURNS'", err.Error())
 		}
 	})
 
@@ -511,8 +517,8 @@ func TestServeMaxTurnsValidation(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for zero AO_MAX_TURNS, got nil")
 		}
-		if !strings.Contains(err.Error(), "AO_MAX_TURNS must be positive") {
-			t.Errorf("error = %q, want containing 'AO_MAX_TURNS must be positive'", err.Error())
+		if !strings.Contains(err.Error(), "max-turns must be positive") {
+			t.Errorf("error = %q, want containing 'max-turns must be positive'", err.Error())
 		}
 	})
 
@@ -526,8 +532,8 @@ func TestServeMaxTurnsValidation(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for negative AO_MAX_TURNS, got nil")
 		}
-		if !strings.Contains(err.Error(), "AO_MAX_TURNS must be positive") {
-			t.Errorf("error = %q, want containing 'AO_MAX_TURNS must be positive'", err.Error())
+		if !strings.Contains(err.Error(), "max-turns must be positive") {
+			t.Errorf("error = %q, want containing 'max-turns must be positive'", err.Error())
 		}
 	})
 
@@ -582,19 +588,23 @@ func TestServeMaxTurnsValidation(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error from ExecuteContext, got nil")
 		}
-		if !strings.Contains(err.Error(), "parsing AO_MAX_TURNS") {
-			t.Errorf("error = %q, want containing 'parsing AO_MAX_TURNS'", err.Error())
+		if !strings.Contains(err.Error(), "AO_MAX_TURNS") {
+			t.Errorf("error = %q, want containing 'AO_MAX_TURNS'", err.Error())
 		}
 	})
 
 	t.Run("flag overrides AO_MAX_SESSION_DEPTH", func(t *testing.T) {
 		t.Setenv("AO_MAX_SESSION_DEPTH", "1")
-		cmd := newServeCommand()
+		var opts serveOptions
+		cmd := newServeCommandWithOptions(&opts)
 		if err := cmd.ParseFlags([]string{"--max-session-depth", "5"}); err != nil {
 			t.Fatalf("ParseFlags: %v", err)
 		}
 		if err := cmd.PreRunE(cmd, nil); err != nil {
 			t.Fatalf("PreRunE failed unexpectedly: %v", err)
+		}
+		if opts.orchestrator.MaxSessionDepth != 5 {
+			t.Errorf("orchestrator.MaxSessionDepth = %d, want 5", opts.orchestrator.MaxSessionDepth)
 		}
 	})
 
@@ -606,8 +616,8 @@ func TestServeMaxTurnsValidation(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error from ExecuteContext, got nil")
 		}
-		if !strings.Contains(err.Error(), "parsing AO_MAX_SESSION_DEPTH") {
-			t.Errorf("error = %q, want containing 'parsing AO_MAX_SESSION_DEPTH'", err.Error())
+		if !strings.Contains(err.Error(), "AO_MAX_SESSION_DEPTH") {
+			t.Errorf("error = %q, want containing 'AO_MAX_SESSION_DEPTH'", err.Error())
 		}
 	})
 }
@@ -1058,6 +1068,101 @@ func TestServeWorkspaceEnvironmentOverrides(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServeOrchestratorOptionsPrecedence(t *testing.T) {
+	t.Run("AO env vars override defaults and legacy workspace env vars", func(t *testing.T) {
+		t.Setenv("AO_DEFAULT_MAX_DURATION", "2h")
+		t.Setenv("AO_READY_TIMEOUT", "6m")
+		t.Setenv("AO_MAX_TURNS", "77")
+		t.Setenv("AO_MAX_SESSION_DEPTH", "4")
+		t.Setenv("AO_SESSION_ROTATION", "12h")
+		t.Setenv("WORKSPACE_STORAGE_CLASS", "legacy-sc")
+		t.Setenv("WORKSPACE_SIZE", "15Gi")
+		t.Setenv("AO_WORKSPACE_STORAGE_CLASS", "ao-sc")
+		t.Setenv("AO_WORKSPACE_SIZE", "30Gi")
+
+		var opts serveOptions
+		cmd := newServeCommandWithOptions(&opts)
+		if err := cmd.ParseFlags(nil); err != nil {
+			t.Fatalf("ParseFlags: %v", err)
+		}
+		if err := cmd.PreRunE(cmd, nil); err != nil {
+			t.Fatalf("PreRunE: %v", err)
+		}
+
+		if opts.orchestrator.DefaultMaxDuration != 2*time.Hour {
+			t.Errorf("DefaultMaxDuration = %v, want 2h", opts.orchestrator.DefaultMaxDuration)
+		}
+		if opts.orchestrator.ReadyTimeout != 6*time.Minute {
+			t.Errorf("ReadyTimeout = %v, want 6m", opts.orchestrator.ReadyTimeout)
+		}
+		if opts.orchestrator.MaxTurns != 77 {
+			t.Errorf("MaxTurns = %d, want 77", opts.orchestrator.MaxTurns)
+		}
+		if opts.orchestrator.MaxSessionDepth != 4 {
+			t.Errorf("MaxSessionDepth = %d, want 4", opts.orchestrator.MaxSessionDepth)
+		}
+		if opts.orchestrator.SessionRotation != 12*time.Hour {
+			t.Errorf("SessionRotation = %v, want 12h", opts.orchestrator.SessionRotation)
+		}
+		if opts.orchestrator.WorkspaceStorageClass != "ao-sc" {
+			t.Errorf("WorkspaceStorageClass = %q, want %q", opts.orchestrator.WorkspaceStorageClass, "ao-sc")
+		}
+		if opts.orchestrator.WorkspaceSize != "30Gi" {
+			t.Errorf("WorkspaceSize = %q, want %q", opts.orchestrator.WorkspaceSize, "30Gi")
+		}
+	})
+
+	t.Run("CLI flags override AO env vars", func(t *testing.T) {
+		t.Setenv("AO_DEFAULT_MAX_DURATION", "2h")
+		t.Setenv("AO_READY_TIMEOUT", "6m")
+		t.Setenv("AO_MAX_TURNS", "77")
+		t.Setenv("AO_MAX_SESSION_DEPTH", "4")
+		t.Setenv("AO_SESSION_ROTATION", "12h")
+		t.Setenv("AO_WORKSPACE_STORAGE_CLASS", "ao-sc")
+		t.Setenv("AO_WORKSPACE_SIZE", "30Gi")
+
+		var opts serveOptions
+		cmd := newServeCommandWithOptions(&opts)
+		args := []string{
+			"--default-max-duration", "45m",
+			"--ready-timeout", "90s",
+			"--max-turns", "33",
+			"--max-session-depth", "2",
+			"--session-rotation", "0",
+			"--workspace-storage-class", "flag-sc",
+			"--workspace-size", "64Gi",
+		}
+		if err := cmd.ParseFlags(args); err != nil {
+			t.Fatalf("ParseFlags: %v", err)
+		}
+		if err := cmd.PreRunE(cmd, nil); err != nil {
+			t.Fatalf("PreRunE: %v", err)
+		}
+
+		if opts.orchestrator.DefaultMaxDuration != 45*time.Minute {
+			t.Errorf("DefaultMaxDuration = %v, want 45m", opts.orchestrator.DefaultMaxDuration)
+		}
+		if opts.orchestrator.ReadyTimeout != 90*time.Second {
+			t.Errorf("ReadyTimeout = %v, want 90s", opts.orchestrator.ReadyTimeout)
+		}
+		if opts.orchestrator.MaxTurns != 33 {
+			t.Errorf("MaxTurns = %d, want 33", opts.orchestrator.MaxTurns)
+		}
+		if opts.orchestrator.MaxSessionDepth != 2 {
+			t.Errorf("MaxSessionDepth = %d, want 2", opts.orchestrator.MaxSessionDepth)
+		}
+		if opts.orchestrator.SessionRotation != 0 {
+			t.Errorf("SessionRotation = %v, want 0", opts.orchestrator.SessionRotation)
+		}
+		if opts.orchestrator.WorkspaceStorageClass != "flag-sc" {
+			t.Errorf("WorkspaceStorageClass = %q, want %q", opts.orchestrator.WorkspaceStorageClass, "flag-sc")
+		}
+		if opts.orchestrator.WorkspaceSize != "64Gi" {
+			t.Errorf("WorkspaceSize = %q, want %q", opts.orchestrator.WorkspaceSize, "64Gi")
+		}
+	})
 }
 
 func TestSessionRunCommand_DefaultHomeDir(t *testing.T) {
