@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestRunVerify_Passing(t *testing.T) {
@@ -166,6 +168,24 @@ func TestRunVerify_TimeoutReturnsPartialTail(t *testing.T) {
 	defer cancel()
 
 	res, err := sb.RunVerify(ctx, "/workspace/repo", "go test ./...", 50)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RunVerify() error = %v, want DeadlineExceeded", err)
+	}
+	wantTail := "step 1 ok\nrunning slow test...\n"
+	if res == nil || res.Tail != wantTail {
+		t.Errorf("RunVerify() result = %+v, want Tail=%q", res, wantTail)
+	}
+}
+
+func TestRunVerify_GRPCDeadlineExceededReturnsPartialTail(t *testing.T) {
+	srv := &fakeProcessServer{
+		startStdout:    [][]byte{[]byte("step 1 ok\nrunning slow test...\n")},
+		startStreamErr: status.Error(codes.DeadlineExceeded, "context deadline exceeded"),
+	}
+	sb, cleanup := setupTestProcessClient(t, srv, nil, "")
+	defer cleanup()
+
+	res, err := sb.RunVerify(t.Context(), "/workspace/repo", "go test ./...", 50)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("RunVerify() error = %v, want DeadlineExceeded", err)
 	}

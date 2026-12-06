@@ -54,6 +54,7 @@ type fakeProcessServer struct {
 	startStderr     [][]byte
 	startExit       int32
 	startErr        error
+	startStreamErr  error
 	startedCh       chan struct{}
 	startBlockCh    chan struct{}
 	stdinReceivedCh chan struct{}
@@ -101,6 +102,7 @@ func (f *fakeProcessServer) Start(req *processv1.StartRequest, stream processv1.
 	stdoutChunks := f.startStdout
 	stderrChunks := f.startStderr
 	exitCode := f.startExit
+	streamErr := f.startStreamErr
 	blockCh := f.startBlockCh
 	stdinCh := f.stdinReceivedCh
 	f.mu.Unlock()
@@ -130,6 +132,10 @@ func (f *fakeProcessServer) Start(req *processv1.StartRequest, stream processv1.
 		}); err != nil {
 			return err
 		}
+	}
+
+	if streamErr != nil {
+		return streamErr
 	}
 
 	if stdinCh != nil {
