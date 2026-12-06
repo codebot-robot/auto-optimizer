@@ -71,6 +71,19 @@ The rules that matter most here:
   and `README.md`, code comments, docstrings, proto and script comments, error
   and log messages, flag help, the commit message and the PR description.
 
+## Tests
+
+- Write tests that verify real behavior and realistic failure modes rather than
+  checking static constants, embedded CSS strings, or hardcoded HTML template
+  copy.
+- Do not write unit tests for thin wrappers or tests that merely mirror code
+  structure. The Go compiler already checks types and wiring, and upstream
+  libraries test their own behavior.
+- Prefer end-to-end tests over unit tests, reserving unit tests for genuinely
+  complicated logic.
+- Avoid adding test-only constructor seams or heavy fake scaffolding just to
+  unit-test simple wiring fixes.
+
 ## Development workflow
 
 Maintainers file issues and assign them to a coding agent, which sends the PR.
