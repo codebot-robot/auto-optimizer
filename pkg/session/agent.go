@@ -38,8 +38,10 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1069,6 +1071,8 @@ func (s *Sandbox) execStart(ctx context.Context, opts tools.ExecCommandOptions) 
 // If the command returns a non-zero exit code, that is _not_ treated as an error; the exit code is returned in the result.
 // When the caller's context is cancelled, ExecCommand returns ctx.Err() even if the exit event arrives first,
 // because the caller asked to stop and the exit code is a consequence of the signal, not a result.
+// When gRPC reports codes.DeadlineExceeded before the local context deadline fires, ExecCommand wraps
+// context.DeadlineExceeded so callers can detect timeouts reliably with errors.Is.
 func (s *Sandbox) ExecCommand(ctx context.Context, opts tools.ExecCommandOptions) (*tools.ExecCommandResult, error) {
 	if err := s.ensureClient(ctx); err != nil {
 		return nil, err
@@ -1083,6 +1087,9 @@ func (s *Sandbox) ExecCommand(ctx context.Context, opts tools.ExecCommandOptions
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
+	}
+	if err != nil && status.Code(err) == codes.DeadlineExceeded {
+		return nil, fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
 	}
 	return res, err
 }
