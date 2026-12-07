@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -571,6 +572,41 @@ func TestReconcile_Failure(t *testing.T) {
 		}
 		if !strings.Contains(got.Status.Error, "upstream 503") {
 			t.Errorf("Error = %q, want substring %q", got.Status.Error, "upstream 503")
+		}
+		if got.Status.StartedAt == nil || got.Status.FinishedAt == nil {
+			t.Errorf("expected StartedAt and FinishedAt set; got %+v", got.Status)
+		}
+	})
+
+	t.Run("LLM request timeout before session deadline", func(t *testing.T) {
+		reqErr := fmt.Errorf("llm: http request failed: %w", &url.Error{
+			Op:  "Post",
+			URL: "https://example.test/chat/completions",
+			Err: context.DeadlineExceeded,
+		})
+		fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+				return nil, reqErr
+			},
+		}}
+		deadline := metav1.NewTime(time.Date(2026, 11, 24, 12, 30, 0, 0, time.UTC))
+		sessObj := pendingSession("sessreqtimeout", herorunv1alpha1.SessionSpec{
+			InitialPrompt: "Work.",
+			Deadline:      &deadline,
+		})
+		env := newTestEnv(t, fakeLLM, []client.Object{sessObj})
+
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: "sessreqtimeout"}}
+		if _, err := env.reconciler.Reconcile(t.Context(), req); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+
+		got := env.getSession(t, "sessreqtimeout")
+		if got.Status.Phase != herorunv1alpha1.SessionPhaseFailed || got.Status.Outcome != herorunv1alpha1.SessionOutcomeFailed {
+			t.Fatalf("got Phase=%q Outcome=%q, want Failed/Failed", got.Status.Phase, got.Status.Outcome)
+		}
+		if !strings.Contains(got.Status.Error, "llm: http request failed") || !strings.Contains(got.Status.Error, context.DeadlineExceeded.Error()) {
+			t.Errorf("Error = %q, want underlying HTTP timeout message preserved", got.Status.Error)
 		}
 		if got.Status.StartedAt == nil || got.Status.FinishedAt == nil {
 			t.Errorf("expected StartedAt and FinishedAt set; got %+v", got.Status)

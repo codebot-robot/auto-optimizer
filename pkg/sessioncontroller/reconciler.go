@@ -292,7 +292,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Session) (func(*herorunv1alpha1.SessionStatus), runState) {
 	fail := func(err error) (func(*herorunv1alpha1.SessionStatus), runState) {
-		deadlineExceeded := errors.Is(err, context.DeadlineExceeded) || r.deadlinePassed(obj)
+		deadlineExceeded := r.deadlinePassed(obj)
 		if !deadlineExceeded && isCanceled(err) {
 			scoped.Log(ctx).V(1).Info("session interrupted by cancellation; will resume", "session", obj.Name, "error", err)
 			return nil, runCanceled
@@ -425,8 +425,7 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 	if errors.Is(err, session.ErrSessionWaiting) {
 		return nil, runWaiting
 	}
-	deadlineExceeded := err != nil && (errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(turnCtx.Err(), context.DeadlineExceeded) ||
+	deadlineExceeded := err != nil && (errors.Is(turnCtx.Err(), context.DeadlineExceeded) ||
 		r.deadlinePassed(obj))
 	if err != nil && !deadlineExceeded && isCanceled(err) {
 		scoped.Log(ctx).V(1).Info("session turn interrupted by cancellation; will resume", "session", obj.Name, "error", err)
