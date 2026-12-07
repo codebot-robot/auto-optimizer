@@ -168,6 +168,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.handleGetRepo(w, r, parts[0], parts[1], parts[2])
 			return
 		}
+		if len(parts) == 6 && parts[0] != "" && parts[1] != "" && parts[2] != "" && parts[3] == "goals" && parts[4] != "" && parts[5] == "run" && r.Method == http.MethodPost {
+			s.handlePostGoalRun(w, r, parts[0], parts[1], parts[2], parts[4])
+			return
+		}
 		s.render404(w, r, "Repository not found")
 	case strings.HasPrefix(r.URL.Path, "/runs/"):
 		rest := strings.TrimPrefix(r.URL.Path, "/runs/")
@@ -284,60 +288,60 @@ func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleGetRepo(w http.ResponseWriter, r *http.Request, host, owner, name string) {
+func (s *Server) lookupRepo(w http.ResponseWriter, r *http.Request, host, owner, name string) (*state.Repo, bool) {
 	if s.stateStore == nil {
 		s.render404(w, r, "Repository not found")
-		return
+		return nil, false
 	}
 
 	key := state.RepoKey{Host: host, Owner: owner, Name: name}
 	if err := state.ValidateRepoKey(key); err != nil {
 		s.render404(w, r, fmt.Sprintf("Invalid repository %q: %v", key, err))
-		return
+		return nil, false
 	}
 
 	repo, err := s.stateStore.GetRepo(r.Context(), key)
 	if err != nil {
 		if errors.Is(err, state.ErrNotFound) {
 			s.render404(w, r, fmt.Sprintf("Repository %q not found", key))
-			return
+			return nil, false
 		}
 		scoped.Log(r.Context()).Error(err, "getting repository", "repo", key)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		return nil, false
 	}
+	return repo, true
+}
 
-	goals, err := s.stateStore.ListGoals(r.Context(), key)
+func (s *Server) loadRepoPageData(ctx context.Context, repo *state.Repo) (RepoPageData, error) {
+	key := repo.Key()
+	goals, err := s.stateStore.ListGoals(ctx, key)
 	if err != nil {
-		scoped.Log(r.Context()).Error(err, "listing goals", "repo", key)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		return RepoPageData{}, fmt.Errorf("listing goals: %w", err)
 	}
 
-	var goalEntries []GoalEntry
+	runs, err := run.ListRuns(ctx, s.kubeClient, s.namespace, key)
+	if err != nil {
+		return RepoPageData{}, fmt.Errorf("listing runs: %w", err)
+	}
+
+	latestByGoal := make(map[string]*state.Run, len(goals))
+	for _, runRec := range runs {
+		if cur := latestByGoal[runRec.GoalName]; cur == nil || runRec.ID > cur.ID {
+			latestByGoal[runRec.GoalName] = runRec
+		}
+	}
+
+	goalEntries := make([]GoalEntry, 0, len(goals))
 	for _, g := range goals {
-		var latestPhase state.RunPhase
-		if g.LastRunID != "" {
-			runRec, err := run.GetRun(r.Context(), s.kubeClient, s.namespace, g.LastRunID)
-			if err != nil {
-				if !errors.Is(err, state.ErrNotFound) {
-					scoped.Log(r.Context()).V(2).Info("getting latest run for goal", "run", g.LastRunID, "error", err)
-				}
-			} else {
-				latestPhase = runRec.Phase
-			}
+		var latest *state.Run
+		if g.Goal != nil {
+			latest = latestByGoal[g.Goal.Name]
 		}
 		goalEntries = append(goalEntries, GoalEntry{
-			Record:      g,
-			LatestPhase: latestPhase,
+			Record:    g,
+			LatestRun: latest,
 		})
-	}
-
-	runs, err := run.ListRuns(r.Context(), s.kubeClient, s.namespace, key)
-	if err != nil {
-		scoped.Log(r.Context()).Error(err, "listing runs", "repo", key)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
 	}
 
 	// Reverse runs so newest runs appear first
@@ -346,13 +350,83 @@ func (s *Server) handleGetRepo(w http.ResponseWriter, r *http.Request, host, own
 		recentRuns[len(runs)-1-i] = runRec
 	}
 
-	if err := RenderRepoPage(r.Context(), w, RepoPageData{
+	return RepoPageData{
 		Repo:       repo,
 		Goals:      goalEntries,
 		RecentRuns: recentRuns,
-	}); err != nil {
-		scoped.Log(r.Context()).Error(err, "rendering repo page", "repo", key)
+	}, nil
+}
+
+func (s *Server) handleGetRepo(w http.ResponseWriter, r *http.Request, host, owner, name string) {
+	repo, ok := s.lookupRepo(w, r, host, owner, name)
+	if !ok {
+		return
 	}
+
+	data, err := s.loadRepoPageData(r.Context(), repo)
+	if err != nil {
+		scoped.Log(r.Context()).Error(err, "loading repo page data", "repo", repo.Key())
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	if err := RenderRepoPage(r.Context(), w, data); err != nil {
+		scoped.Log(r.Context()).Error(err, "rendering repo page", "repo", repo.Key())
+	}
+}
+
+func (s *Server) handlePostGoalRun(w http.ResponseWriter, r *http.Request, host, owner, name, goalName string) {
+	var form struct{}
+	if err := s.parseForm(r, &form); err != nil {
+		s.writeFormError(w, err)
+		return
+	}
+
+	repo, ok := s.lookupRepo(w, r, host, owner, name)
+	if !ok {
+		return
+	}
+
+	if err := state.ValidateGoalName(goalName); err != nil {
+		s.render404(w, r, fmt.Sprintf("Invalid goal %q: %v", goalName, err))
+		return
+	}
+
+	if s.starter == nil {
+		scoped.Log(r.Context()).Error(errors.New("starter not configured"), "starting run", "repo", repo.Key(), "goal", goalName)
+		http.Error(w, "Run starter not configured", http.StatusInternalServerError)
+		return
+	}
+
+	by := "anonymous"
+	if u, ok := auth.UserFromContext(r.Context()); ok {
+		by = u
+	}
+
+	newRun, err := s.starter.StartRun(r.Context(), repo, goalName, run.StartOptions{
+		Reason:        "manual",
+		StartedByUser: by,
+	})
+	if err != nil {
+		if isConflict(err) {
+			data, loadErr := s.loadRepoPageData(r.Context(), repo)
+			if loadErr != nil {
+				scoped.Log(r.Context()).V(2).Info("loading repo page data for refusal", "repo", repo.Key(), "error", loadErr)
+				data = RepoPageData{Repo: repo}
+			}
+			data.ActionError = err.Error()
+			w.WriteHeader(http.StatusConflict)
+			if renderErr := RenderRepoPage(r.Context(), w, data); renderErr != nil {
+				scoped.Log(r.Context()).Error(renderErr, "rendering repo page with refusal error", "repo", repo.Key(), "goal", goalName)
+			}
+			return
+		}
+		scoped.Log(r.Context()).Error(err, "starting run", "repo", repo.Key(), "goal", goalName)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	http.Redirect(w, r, "/runs/"+url.PathEscape(newRun.ID), http.StatusSeeOther)
 }
 
 func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request, runID string) {

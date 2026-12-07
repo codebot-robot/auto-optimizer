@@ -44,10 +44,13 @@
         <tr>
           <th>Name</th>
           <th>Kind</th>
+          <th>Schedule</th>
           <th>Hash</th>
           <th>Base Commit</th>
           <th>Latest Run</th>
           <th>Latest Phase</th>
+          <th>PR</th>
+          <th>Action</th>
         </tr>
       </thead>
       <tbody>
@@ -55,6 +58,10 @@
         <tr>
           <td><strong>throughput</strong></td>
           <td><span class="meta-badge">judged</span></td>
+          <td>
+            <span class="meta-badge">daily</span>
+            <span class="badge badge-idle">eternal</span>
+          </td>
           <td><code>1122334455667788</code></td>
           <td><code>abcdef1234567890</code></td>
           <td>
@@ -67,11 +74,21 @@
               <span class="badge phase-Working">Working</span>
             
           </td>
+          <td><a href="https://github.com/gke-labs/auto-optimizer/pull/10" target="_blank">PR</a></td>
+          <td>
+            <form method="POST" action="/repos/github.com/gke-labs/auto-optimizer/goals/throughput/run">
+              <input type="hidden" name="csrf" value="">
+              <button type="submit" class="btn primary">Run</button>
+            </form>
+          </td>
         </tr>
         
         <tr>
           <td><strong>cleanup</strong></td>
           <td><span class="meta-badge">judged</span></td>
+          <td>
+            <span class="meta-badge">on-change</span>
+          </td>
           <td><code>8877665544332211</code></td>
           <td><code>abcdef1234567890</code></td>
           <td>
@@ -83,6 +100,13 @@
             
               <span class="text-muted">-</span>
             
+          </td>
+          <td><span class="text-muted">-</span></td>
+          <td>
+            <form method="POST" action="/repos/github.com/gke-labs/auto-optimizer/goals/cleanup/run">
+              <input type="hidden" name="csrf" value="">
+              <button type="submit" class="btn primary">Run</button>
+            </form>
           </td>
         </tr>
         
@@ -102,6 +126,7 @@
           <th>Run ID</th>
           <th>Goal</th>
           <th>Phase</th>
+          <th>Started</th>
           <th>Base Commit</th>
           <th>Branch</th>
           <th>PR</th>
@@ -114,6 +139,7 @@
           <td><a href="/runs/20261024T140000Z-abcd"><strong>20261024T140000Z-abcd</strong></a></td>
           <td>throughput</td>
           <td><span class="badge phase-Working">Working</span></td>
+          <td>2026-10-24 14:00:00 UTC</td>
           <td><code>abcdef1234567890</code></td>
           <td><code>ao/throughput/run-1</code></td>
           <td><a href="https://github.com/gke-labs/auto-optimizer/pull/10" target="_blank">PR</a></td>

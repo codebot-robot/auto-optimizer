@@ -20,22 +20,39 @@ import (
 	"html/template"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/gke-labs/auto-optimizer/pkg/state"
 )
 
-// GoalEntry pairs a goal record with the phase of its latest run.
+// GoalEntry pairs a goal record with its most recent run, if any.
 type GoalEntry struct {
-	Record      *state.GoalRecord
-	LatestPhase state.RunPhase
+	Record    *state.GoalRecord
+	LatestRun *state.Run
 }
 
 // RepoPageData contains data for rendering the repository detail page.
 type RepoPageData struct {
-	Repo       *state.Repo
-	Goals      []GoalEntry
-	RecentRuns []*state.Run
-	User       string
+	Repo        *state.Repo
+	Goals       []GoalEntry
+	RecentRuns  []*state.Run
+	ActionError string
+	User        string
+}
+
+// RunStartTime returns the run's pending timestamp, falling back to the timestamp encoded in its ID.
+func (RepoPageData) RunStartTime(r *state.Run) time.Time {
+	if r == nil {
+		return time.Time{}
+	}
+	if t, ok := r.PhaseTimestamps[state.PhasePending]; ok && !t.IsZero() {
+		return t
+	}
+	t, err := state.ParseRunIDTime(r.ID)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
 }
 
 // Title returns the page title for the layout header.
