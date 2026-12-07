@@ -127,9 +127,9 @@ With `ao serve` running, use the `ao session` client subcommands (all take `--se
 ./bin/ao serve --listen 127.0.0.1:8081 --http 127.0.0.1:8080
 ```
 
-Open `http://127.0.0.1:8080/` in a browser to:
+Open `http://127.0.0.1:8080/sessions` in a browser to:
 - View all active sessions and whether a turn is in flight.
-- Create new sessions using the form on `/`.
+- Create new sessions using the form on `/sessions`.
 - View transcripts with tool calls and expandable tool results at `/sessions/{name}`.
 - Send messages directly to sessions from the browser form; pages auto-refresh while turns execute.
 

@@ -86,6 +86,10 @@ func TestRenderRunPage(t *testing.T) {
 
 	body := rec.Body.String()
 	for _, expected := range []string{
+		`<nav class="breadcrumb" aria-label="Breadcrumb">`,
+		`<a href="/">Repositories</a>`,
+		`<a href="/repos/github.com/gke-labs/auto-optimizer">github.com/gke-labs/auto-optimizer</a>`,
+		`<span aria-current="page">Run 20261028T120000Z-abcd</span>`,
 		"Run: 20261028T120000Z-abcd",
 		"github.com/gke-labs/auto-optimizer",
 		"optimize-throughput",
