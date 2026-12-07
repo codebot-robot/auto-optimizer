@@ -1296,3 +1296,86 @@ func TestScheduler_EternalGoal(t *testing.T) {
 		t.Errorf("run 3 phase=%s deadline=%v, want Pending and nil", runs[2].Phase, runs[2].Deadline)
 	}
 }
+
+func TestScheduler_GoalStatus(t *testing.T) {
+	ctx := t.Context()
+	store := state.NewFileStore(t.TempDir())
+	repo := &state.Repo{URL: "https://github.com/gke-labs/example-repo", Host: "github.com", Owner: "gke-labs", Name: "example-repo", DefaultBranch: "main"}
+	if err := store.PutRepo(ctx, repo); err != nil {
+		t.Fatalf("PutRepo: %v", err)
+	}
+	for name, sched := range map[string]string{"manual-goal": "manual", "bad-sched": "hourly", "daily-goal": "daily", "change-goal": "on-change"} {
+		rec := &state.GoalRecord{Goal: &goals.Goal{Name: name, Schedule: sched, Hash: "h1", Body: "body"}, Hash: "h1", BaseCommit: "c1"}
+		if err := store.PutGoal(ctx, repo.Key(), rec); err != nil {
+			t.Fatalf("PutGoal(%s): %v", name, err)
+		}
+	}
+
+	t0 := time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC)
+	now := t0
+	fakeForge := forge.NewFake()
+	scheduler := newTestScheduler(t, SchedulerOptions{
+		Store:    store,
+		Clock:    func() time.Time { return now },
+		ForgeFor: func(string) (forge.Forge, error) { return fakeForge, nil },
+	})
+	if _, ok := scheduler.GoalStatus(repo.Key(), "manual-goal"); ok {
+		t.Fatal("expected no status before first tick")
+	}
+
+	tick := func(step string) {
+		t.Helper()
+		if err := scheduler.Tick(ctx); err != nil {
+			t.Fatalf("%s: Tick: %v", step, err)
+		}
+	}
+	check := func(goal, wantStatus, wantReason string, wantNext *time.Time) {
+		t.Helper()
+		got, ok := scheduler.GoalStatus(repo.Key(), goal)
+		if !ok || got.Status != wantStatus || got.Reason != wantReason || !got.CheckedAt.Equal(now) {
+			t.Fatalf("GoalStatus(%s) = %+v (ok=%v), want status=%q reason=%q checkedAt=%v", goal, got, ok, wantStatus, wantReason, now)
+		}
+		if (wantNext == nil) != (got.NextRunAt == nil) || (wantNext != nil && !got.NextRunAt.Equal(*wantNext)) {
+			t.Errorf("GoalStatus(%s).NextRunAt = %v, want %v", goal, got.NextRunAt, wantNext)
+		}
+	}
+
+	tick("initial")
+	check("manual-goal", "skipped", "manual schedule", nil)
+	check("bad-sched", "skipped", `unsupported schedule "hourly"`, nil)
+	check("daily-goal", "scheduled", "new goal", nil)
+	check("change-goal", "scheduled", "new goal", nil)
+
+	runs, err := scheduler.listRuns(ctx, repo)
+	if err != nil {
+		t.Fatalf("listRuns: %v", err)
+	}
+	for _, r := range runs {
+		r.SetPhase(state.PhaseSucceeded, t0.Add(time.Minute))
+		saveTestHeroRun(t, ctx, scheduler.Orchestrator, r)
+	}
+
+	now = t0.Add(2 * time.Hour)
+	tick("waiting")
+	nextDaily := t0.Add(24 * time.Hour)
+	check("daily-goal", "waiting", "next daily run at 2026-12-08 14:00 UTC", &nextDaily)
+	check("change-goal", "waiting", "no changes since last run", nil)
+
+	now = nextDaily
+	fakeForge.SetPullRequests(repo.URL, []forge.PullRequest{
+		{Number: 123, Head: "auto-optimizer/daily-goal/r1", State: "open", URL: repo.URL + "/pull/123"},
+	})
+	tick("open PR")
+	check("daily-goal", "waiting", "open PR #123", nil)
+
+	fakeForge.SetPullRequests(repo.URL, nil)
+	now = nextDaily.Add(time.Minute)
+	tick("daily due")
+	check("daily-goal", "scheduled", "scheduled daily", nil)
+
+	now = nextDaily.Add(2 * time.Minute)
+	tick("active")
+	if got, ok := scheduler.GoalStatus(repo.Key(), "daily-goal"); !ok || got.Status != "active" || !strings.Contains(got.Reason, "Pending") {
+		t.Errorf("GoalStatus(daily-goal) while active = %+v (ok=%v), want active Pending", got, ok)
+	}
+}

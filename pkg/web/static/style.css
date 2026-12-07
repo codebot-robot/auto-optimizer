@@ -420,7 +420,8 @@ details.tool-result pre {
   color: var(--muted);
 }
 
-.badge.phase-Succeeded {
+.badge.phase-Succeeded,
+.badge.sched-scheduled {
   background: var(--good-soft);
   color: var(--good);
 }
@@ -428,7 +429,8 @@ details.tool-result pre {
 .badge.phase-Failed,
 .badge.phase-VerifyFailed,
 .badge.phase-Cancelled,
-.badge.phase-Expired {
+.badge.phase-Expired,
+.badge.sched-error {
   background: var(--bad-soft);
   color: var(--bad);
 }
@@ -436,13 +438,16 @@ details.tool-result pre {
 .badge.phase-Working,
 .badge.phase-Preparing,
 .badge.phase-OpeningPR,
-.badge.phase-Selecting {
+.badge.phase-Selecting,
+.badge.sched-active {
   background: var(--warn-soft);
   color: var(--warn);
 }
 
 .badge.phase-Pending,
-.badge.phase-NoImprovement {
+.badge.phase-NoImprovement,
+.badge.sched-waiting,
+.badge.sched-skipped {
   background: var(--indigo-soft);
   color: var(--ink-2);
 }

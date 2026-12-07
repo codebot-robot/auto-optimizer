@@ -30,6 +30,7 @@
           <th>Name</th>
           <th>Kind</th>
           <th>Schedule</th>
+          <th>Scheduler Status</th>
           <th>Hash</th>
           <th>Base Commit</th>
           <th>Latest Run</th>
@@ -47,6 +48,11 @@
             <span class="meta-badge">{{if .Record.Goal.Schedule}}{{.Record.Goal.Schedule}}{{else}}on-change{{end}}</span>{{if .Record.Goal.Eternal}}
             <span class="badge badge-idle">eternal</span>{{end}}
           </td>
+          <td>{{if .ScheduleStatus}}
+            <span class="badge sched-{{.ScheduleStatus.Status}}">{{.ScheduleStatus.Status}}</span>
+            <span>{{.ScheduleStatus.Reason}}</span>{{if not .ScheduleStatus.CheckedAt.IsZero}}
+            <div class="text-muted"><small>checked {{formatTime .ScheduleStatus.CheckedAt}}</small></div>{{end}}
+          {{else}}<span class="text-muted">-</span>{{end}}</td>
           <td><code>{{truncate .Record.Hash}}</code></td>
           <td><code>{{truncate .Record.BaseCommit}}</code></td>
           <td>
