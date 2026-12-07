@@ -928,7 +928,7 @@ func TestSessionAPIInCluster(t *testing.T) {
 	defer stopHTTP()
 
 	httpClient := &http.Client{Timeout: 5 * time.Second}
-	uiURL := fmt.Sprintf("http://%s/", httpAddr)
+	uiURL := fmt.Sprintf("http://%s/sessions", httpAddr)
 	var uiBody string
 	var lastStatus int
 	uiOK := false
