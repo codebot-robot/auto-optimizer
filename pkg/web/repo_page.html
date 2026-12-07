@@ -42,7 +42,7 @@
       <tbody>
         {{range .Goals}}
         <tr>
-          <td><strong>{{.Record.Goal.Name}}</strong></td>
+          <td><a href="/repos/{{$.Repo.Host}}/{{$.Repo.Owner}}/{{$.Repo.Name}}/goals/{{.Record.Goal.Name}}"><strong>{{.Record.Goal.Name}}</strong></a></td>
           <td><span class="meta-badge">{{.Record.Goal.Kind}}</span></td>
           <td>
             <span class="meta-badge">{{if .Record.Goal.Schedule}}{{.Record.Goal.Schedule}}{{else}}on-change{{end}}</span>{{if .Record.Goal.Eternal}}
@@ -109,7 +109,7 @@
         {{range .RecentRuns}}
         <tr>
           <td><a href="/runs/{{.ID}}"><strong>{{.ID}}</strong></a></td>
-          <td>{{.GoalName}}</td>
+          <td>{{if .GoalName}}<a href="/repos/{{$.Repo.Host}}/{{$.Repo.Owner}}/{{$.Repo.Name}}/goals/{{.GoalName}}">{{.GoalName}}</a>{{else}}<span class="text-muted">-</span>{{end}}</td>
           <td><span class="badge phase-{{.Phase}}">{{.Phase}}</span></td>
           <td>{{- $started := $.RunStartTime . -}}{{if not $started.IsZero}}{{formatTime $started}}{{else}}<span class="text-muted">-</span>{{end}}</td>
           <td>{{if .BaseCommit}}<code>{{truncate .BaseCommit}}</code>{{else}}<span class="text-muted">-</span>{{end}}</td>

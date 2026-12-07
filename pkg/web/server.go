@@ -31,6 +31,7 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/gke-labs/auto-optimizer/pkg/goals"
 	"github.com/gke-labs/auto-optimizer/pkg/run"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 	"github.com/gke-labs/auto-optimizer/pkg/session"
@@ -174,6 +175,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(rest, "/")
 		if len(parts) == 3 && parts[0] != "" && parts[1] != "" && parts[2] != "" && r.Method == http.MethodGet {
 			s.handleGetRepo(w, r, parts[0], parts[1], parts[2])
+			return
+		}
+		if len(parts) == 5 && parts[0] != "" && parts[1] != "" && parts[2] != "" && parts[3] == "goals" && parts[4] != "" && r.Method == http.MethodGet {
+			s.handleGetGoal(w, r, parts[0], parts[1], parts[2], parts[4])
 			return
 		}
 		if len(parts) == 6 && parts[0] != "" && parts[1] != "" && parts[2] != "" && parts[3] == "goals" && parts[4] != "" && parts[5] == "run" && r.Method == http.MethodPost {
@@ -387,6 +392,61 @@ func (s *Server) handleGetRepo(w http.ResponseWriter, r *http.Request, host, own
 
 	if err := RenderRepoPage(r.Context(), w, data); err != nil {
 		scoped.Log(r.Context()).Error(err, "rendering repo page", "repo", repo.Key())
+	}
+}
+
+func (s *Server) handleGetGoal(w http.ResponseWriter, r *http.Request, host, owner, name, goalName string) {
+	repo, ok := s.lookupRepo(w, r, host, owner, name)
+	if !ok {
+		return
+	}
+
+	if err := state.ValidateGoalName(goalName); err != nil {
+		s.render404(w, r, fmt.Sprintf("Invalid goal %q: %v", goalName, err))
+		return
+	}
+
+	rec, err := s.stateStore.GetGoal(r.Context(), repo.Key(), goalName)
+	if err != nil {
+		if errors.Is(err, state.ErrNotFound) {
+			s.render404(w, r, fmt.Sprintf("Goal %q not found", goalName))
+			return
+		}
+		scoped.Log(r.Context()).Error(err, "getting goal", "repo", repo.Key(), "goal", goalName)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if rec.Goal == nil {
+		rec.Goal = &goals.Goal{Name: goalName}
+	}
+
+	runs, err := run.ListRuns(r.Context(), s.kubeClient, s.namespace, repo.Key())
+	if err != nil {
+		scoped.Log(r.Context()).Error(err, "listing runs for goal", "repo", repo.Key(), "goal", goalName)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	var goalRuns []*state.Run
+	for i := len(runs) - 1; i >= 0; i-- {
+		if runs[i].GoalName == goalName {
+			goalRuns = append(goalRuns, runs[i])
+		}
+	}
+
+	var schedStatus *run.GoalScheduleStatus
+	if s.goalStatus != nil {
+		if st, ok := s.goalStatus.GoalStatus(repo.Key(), goalName); ok {
+			schedStatus = &st
+		}
+	}
+
+	if err := RenderGoalPage(r.Context(), w, GoalPageData{
+		Repo:           repo,
+		Record:         rec,
+		ScheduleStatus: schedStatus,
+		Runs:           goalRuns,
+	}); err != nil {
+		scoped.Log(r.Context()).Error(err, "rendering goal page", "repo", repo.Key(), "goal", goalName)
 	}
 }
 
