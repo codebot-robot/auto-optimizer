@@ -6,6 +6,7 @@
   
   <title>github.com/gke-labs/auto-optimizer · auto-optimizer</title>
   <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/ui.js" defer></script>
 </head>
 <body>
   <header class="header-bar">
@@ -84,7 +85,7 @@
           <td>
             <form method="POST" action="/repos/github.com/gke-labs/auto-optimizer/goals/throughput/run">
               <input type="hidden" name="csrf" value="">
-              <button type="submit" class="btn primary">Run</button>
+              <button type="submit" class="btn primary" data-pending-label="Starting...">Run</button>
             </form>
           </td>
         </tr>
@@ -112,7 +113,7 @@
           <td>
             <form method="POST" action="/repos/github.com/gke-labs/auto-optimizer/goals/cleanup/run">
               <input type="hidden" name="csrf" value="">
-              <button type="submit" class="btn primary">Run</button>
+              <button type="submit" class="btn primary" data-pending-label="Starting...">Run</button>
             </form>
           </td>
         </tr>

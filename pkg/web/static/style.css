@@ -405,6 +405,34 @@ details.tool-result pre {
   cursor: not-allowed;
 }
 
+.btn.is-loading {
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.btn.is-loading::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: btn-spin 0.75s linear infinite;
+}
+
+@keyframes btn-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn.is-loading::before {
+    animation: none;
+  }
+}
+
 .error-page {
   text-align: center;
   padding: 48px 24px;
