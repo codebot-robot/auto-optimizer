@@ -129,13 +129,18 @@ type Choice struct {
 	FinishReason string  `json:"finish_reason"`
 }
 
+// DefaultHTTPTimeout bounds a single chat completion HTTP request when callers
+// do not provide a custom http.Client. Reasoning models with large contexts can
+// spend several minutes on a single turn.
+const DefaultHTTPTimeout = 10 * time.Minute
+
 // NewClient initializes a new OpenAI-compatible LLM client.
 func NewClient(baseURL, apiKey string, opts ...ClientOption) (*Client, error) {
 	c := &Client{
 		baseURL: baseURL,
 		apiKey:  apiKey,
 		httpClient: &http.Client{
-			Timeout: 60 * time.Second,
+			Timeout: DefaultHTTPTimeout,
 		},
 	}
 	for _, opt := range opts {
