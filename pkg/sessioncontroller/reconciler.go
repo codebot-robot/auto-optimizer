@@ -62,6 +62,9 @@ const (
 	defaultPRPollInterval = forge.DefaultPRPollInterval
 	cancelRequeueDelay    = time.Second
 	prEventsBufferSize    = 256
+	llmRetryInitialDelay  = 15 * time.Second
+	llmRetryMaxDelay      = 5 * time.Minute
+	llmRetryWindow        = 2 * time.Hour
 )
 
 // Options configures a Session Reconciler.
@@ -86,6 +89,11 @@ type prWatchKey struct {
 	number  int
 }
 
+type llmRetryState struct {
+	attempts     int
+	firstFailure time.Time
+}
+
 // Reconciler watches Session custom resources and drives each session's LLM loop.
 type Reconciler struct {
 	opts Options
@@ -101,6 +109,9 @@ type Reconciler struct {
 
 	prWaitMu  sync.Mutex
 	prWaiters map[prWatchKey]map[types.NamespacedName]struct{}
+
+	llmRetriesMu sync.Mutex
+	llmRetries   map[types.NamespacedName]llmRetryState
 }
 
 type runState int
@@ -109,6 +120,7 @@ const (
 	runTerminal runState = iota
 	runCanceled
 	runWaiting
+	runRetry
 )
 
 // NewReconciler validates opts and constructs a Session Reconciler.
@@ -138,6 +150,7 @@ func NewReconciler(opts Options) (*Reconciler, error) {
 		active:     make(map[types.NamespacedName]*context.CancelFunc),
 		prEvents:   make(chan event.GenericEvent, prEventsBufferSize),
 		prWaiters:  make(map[prWatchKey]map[types.NamespacedName]struct{}),
+		llmRetries: make(map[types.NamespacedName]llmRetryState),
 	}
 	if r.opts.PRPoller != nil {
 		r.opts.PRPoller.Subscribe(r.onPRUpdate)
@@ -187,6 +200,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if err := r.opts.Client.Get(ctx, req.NamespacedName, &obj); err != nil {
 		if k8serrors.IsNotFound(err) {
 			r.clearPRWaiters(req.NamespacedName)
+			r.clearLLMRetry(req.NamespacedName)
 		}
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
@@ -254,17 +268,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	defer cancelRun()
 	defer r.trackActive(req.NamespacedName, cancelRun)()
 
-	applyTerminal, state := r.runSession(runCtx, &obj)
+	applyTerminal, state, retryDelay := r.runSession(runCtx, &obj)
 	if ctx.Err() != nil {
 		return reconcile.Result{}, nil
 	}
 	switch state {
 	case runWaiting:
+		r.clearLLMRetry(req.NamespacedName)
 		if obj.Status.Phase.IsTerminal() {
 			return reconcile.Result{}, r.handleTerminal(ctx, &obj)
 		}
 		return r.waitRequeueResult(&obj), nil
-	case runCanceled:
+	case runRetry, runCanceled:
 		var latest herorunv1alpha1.Session
 		if err := r.opts.Client.Get(ctx, req.NamespacedName, &latest); err != nil {
 			return reconcile.Result{}, client.IgnoreNotFound(err)
@@ -272,10 +287,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		if latest.Status.Phase.IsTerminal() {
 			return reconcile.Result{}, r.handleTerminal(ctx, &latest)
 		}
-		delay := cancelRequeueDelay
-		if obj.Spec.Deadline != nil {
-			if rem := obj.Spec.Deadline.Time.Sub(r.opts.Clock().UTC()); rem < delay {
-				delay = max(rem, time.Millisecond)
+		delay := retryDelay
+		if state == runCanceled {
+			delay = cancelRequeueDelay
+			if obj.Spec.Deadline != nil {
+				if rem := obj.Spec.Deadline.Time.Sub(r.opts.Clock().UTC()); rem < delay {
+					delay = max(rem, time.Millisecond)
+				}
 			}
 		}
 		return reconcile.Result{RequeueAfter: delay}, nil
@@ -290,14 +308,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	return reconcile.Result{}, r.handleTerminal(ctx, &obj)
 }
 
-func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Session) (func(*herorunv1alpha1.SessionStatus), runState) {
-	fail := func(err error) (func(*herorunv1alpha1.SessionStatus), runState) {
+func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Session) (func(*herorunv1alpha1.SessionStatus), runState, time.Duration) {
+	fail := func(err error) (func(*herorunv1alpha1.SessionStatus), runState, time.Duration) {
 		deadlineExceeded := r.deadlinePassed(obj)
 		if !deadlineExceeded && isCanceled(err) {
 			scoped.Log(ctx).V(1).Info("session interrupted by cancellation; will resume", "session", obj.Name, "error", err)
-			return nil, runCanceled
+			return nil, runCanceled, 0
 		}
-		return func(st *herorunv1alpha1.SessionStatus) { applyOutcome(st, err, nil, nil, deadlineExceeded) }, runTerminal
+		return func(st *herorunv1alpha1.SessionStatus) { applyOutcome(st, err, nil, nil, deadlineExceeded) }, runTerminal, 0
 	}
 	toolset := cmp.Or(obj.Spec.Toolset, r.opts.DefaultToolset)
 	harness, err := r.opts.HarnessFactory(toolset)
@@ -385,6 +403,7 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 
 	model := harness.RunOptions().ModelName
 	events := turnEvents(func(evCtx context.Context) {
+		r.clearLLMRetry(client.ObjectKeyFromObject(obj))
 		if ctx.Err() != nil {
 			return
 		}
@@ -423,18 +442,24 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 		}
 	}
 	if errors.Is(err, session.ErrSessionWaiting) {
-		return nil, runWaiting
+		return nil, runWaiting, 0
 	}
 	deadlineExceeded := err != nil && (errors.Is(turnCtx.Err(), context.DeadlineExceeded) ||
 		r.deadlinePassed(obj))
 	if err != nil && !deadlineExceeded && isCanceled(err) {
 		scoped.Log(ctx).V(1).Info("session turn interrupted by cancellation; will resume", "session", obj.Name, "error", err)
-		return nil, runCanceled
+		return nil, runCanceled, 0
+	}
+	if err != nil && !deadlineExceeded && llm.IsRetryable(err) {
+		if attempt, delay, ok := r.nextLLMRetryDelay(client.ObjectKeyFromObject(obj), obj, err); ok {
+			scoped.Log(ctx).Info("retrying session after transient LLM error", "session", obj.Name, "attempt", attempt, "retryAfter", delay, "error", err)
+			return nil, runRetry, delay
+		}
 	}
 	return func(st *herorunv1alpha1.SessionStatus) {
 		r.recordMetrics(st, sess, model)
 		applyOutcome(st, err, prTool, finishTool, deadlineExceeded)
-	}, runTerminal
+	}, runTerminal, 0
 }
 
 func (r *Reconciler) deliverPendingMessages(ctx context.Context, obj *herorunv1alpha1.Session, sess *session.Session) error {
@@ -1018,9 +1043,56 @@ func seenStoppedChildren(msgs []llm.Message) map[string]bool {
 }
 
 func (r *Reconciler) handleTerminal(ctx context.Context, obj *herorunv1alpha1.Session) error {
-	r.clearPRWaiters(client.ObjectKeyFromObject(obj))
+	key := client.ObjectKeyFromObject(obj)
+	r.clearPRWaiters(key)
+	r.clearLLMRetry(key)
 	r.releaseRunBudgetIfRoot(obj)
 	return r.cancelChildren(ctx, obj)
+}
+
+func (r *Reconciler) nextLLMRetryDelay(key types.NamespacedName, obj *herorunv1alpha1.Session, err error) (int, time.Duration, bool) {
+	now := r.opts.Clock().UTC()
+	if obj.Spec.Deadline != nil && !now.Before(obj.Spec.Deadline.Time) {
+		r.clearLLMRetry(key)
+		return 0, 0, false
+	}
+
+	r.llmRetriesMu.Lock()
+	st := r.llmRetries[key]
+	if st.attempts == 0 {
+		st.firstFailure = now
+	}
+	if now.Sub(st.firstFailure) >= llmRetryWindow {
+		delete(r.llmRetries, key)
+		r.llmRetriesMu.Unlock()
+		return 0, 0, false
+	}
+	st.attempts++
+	r.llmRetries[key] = st
+	r.llmRetriesMu.Unlock()
+
+	delay := llmRetryInitialDelay
+	for i := 1; i < st.attempts && delay < llmRetryMaxDelay; i++ {
+		delay = min(delay*2, llmRetryMaxDelay)
+	}
+	if retryAfter := llm.RetryAfter(err); retryAfter > delay {
+		delay = retryAfter
+	}
+	if windowRem := llmRetryWindow - now.Sub(st.firstFailure); delay > windowRem {
+		delay = windowRem
+	}
+	if obj.Spec.Deadline != nil {
+		if deadlineRem := obj.Spec.Deadline.Time.Sub(now); deadlineRem < delay {
+			delay = deadlineRem
+		}
+	}
+	return st.attempts, max(delay, time.Millisecond), true
+}
+
+func (r *Reconciler) clearLLMRetry(key types.NamespacedName) {
+	r.llmRetriesMu.Lock()
+	delete(r.llmRetries, key)
+	r.llmRetriesMu.Unlock()
 }
 
 func (r *Reconciler) markCanceled(ctx context.Context, obj *herorunv1alpha1.Session) error {

@@ -17,6 +17,8 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -290,6 +292,128 @@ func TestNewFromEnv(t *testing.T) {
 		_, err := NewFromEnv("gemini-3.5-flash")
 		if err == nil {
 			t.Fatalf("expected error, got nil")
+		}
+	})
+}
+
+func TestCreateChatCompletion_RetryClassification(t *testing.T) {
+	statusCases := []struct {
+		code      int
+		retryable bool
+	}{
+		{http.StatusRequestTimeout, true},
+		{http.StatusTooManyRequests, true},
+		{http.StatusInternalServerError, true},
+		{http.StatusBadGateway, true},
+		{http.StatusServiceUnavailable, true},
+		{http.StatusGatewayTimeout, true},
+		{529, true},
+		{http.StatusBadRequest, false},
+		{http.StatusUnauthorized, false},
+		{http.StatusForbidden, false},
+		{http.StatusNotFound, false},
+		{http.StatusUnprocessableEntity, false},
+	}
+	for _, tc := range statusCases {
+		t.Run(fmt.Sprintf("status_%d", tc.code), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.code == http.StatusTooManyRequests {
+					w.Header().Set("Retry-After", "45")
+				}
+				w.WriteHeader(tc.code)
+				_, _ = w.Write([]byte("error body"))
+			}))
+			defer srv.Close()
+
+			c, err := NewClient(srv.URL, "test-key")
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			_, err = c.CreateChatCompletion(t.Context(), ChatCompletionRequest{Model: "m"})
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if got := IsRetryable(err); got != tc.retryable {
+				t.Fatalf("IsRetryable(%v) = %v, want %v", err, got, tc.retryable)
+			}
+			if tc.code == http.StatusTooManyRequests && RetryAfter(err) != 45*time.Second {
+				t.Errorf("RetryAfter = %v, want 45s", RetryAfter(err))
+			}
+		})
+	}
+
+	t.Run("parseRetryAfter", func(t *testing.T) {
+		now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+		if got, err := parseRetryAfter("120", now); err != nil || got != 2*time.Minute {
+			t.Errorf("delta-seconds = (%v, %v), want (2m, nil)", got, err)
+		}
+		if got, err := parseRetryAfter(now.Add(90*time.Second).Format(http.TimeFormat), now); err != nil || got != 90*time.Second {
+			t.Errorf("http-date = (%v, %v), want (90s, nil)", got, err)
+		}
+		if got, err := parseRetryAfter(now.Add(-time.Minute).Format(http.TimeFormat), now); err != nil || got != 0 {
+			t.Errorf("past http-date = (%v, %v), want (0, nil)", got, err)
+		}
+		if got, err := parseRetryAfter("invalid", now); err == nil || got != 0 {
+			t.Errorf("invalid = (%v, %v), want (0, non-nil err)", got, err)
+		}
+	})
+
+	t.Run("per-request timeout and transport error are retryable", func(t *testing.T) {
+		done := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-done:
+			}
+		}))
+
+		c, err := NewClient(srv.URL, "test-key", WithHTTPClient(&http.Client{Timeout: 20 * time.Millisecond}))
+		if err != nil {
+			close(done)
+			srv.Close()
+			t.Fatalf("NewClient: %v", err)
+		}
+		_, err = c.CreateChatCompletion(t.Context(), ChatCompletionRequest{Model: "m"})
+		if !IsRetryable(err) || !errors.Is(err, context.DeadlineExceeded) {
+			close(done)
+			srv.Close()
+			t.Fatalf("timeout err = %v (retryable=%v), want retryable DeadlineExceeded", err, IsRetryable(err))
+		}
+
+		close(done)
+		srv.Close()
+		_, err = c.CreateChatCompletion(t.Context(), ChatCompletionRequest{Model: "m"})
+		if !IsRetryable(err) {
+			t.Fatalf("transport err = %v, want retryable", err)
+		}
+	})
+
+	t.Run("caller cancellation and deadline are not retryable", func(t *testing.T) {
+		done := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-done:
+			}
+		}))
+		defer func() {
+			close(done)
+			srv.Close()
+		}()
+
+		c, err := NewClient(srv.URL, "test-key")
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := c.CreateChatCompletion(cancelCtx, ChatCompletionRequest{Model: "m"}); err == nil || IsRetryable(err) {
+			t.Fatalf("canceled err = %v (retryable=%v), want non-retryable error", err, IsRetryable(err))
+		}
+		dlCtx, dlCancel := context.WithTimeout(t.Context(), 15*time.Millisecond)
+		defer dlCancel()
+		if _, err := c.CreateChatCompletion(dlCtx, ChatCompletionRequest{Model: "m"}); err == nil || IsRetryable(err) {
+			t.Fatalf("caller deadline err = %v (retryable=%v), want non-retryable error", err, IsRetryable(err))
 		}
 	})
 }
