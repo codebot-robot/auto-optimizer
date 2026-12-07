@@ -639,6 +639,164 @@ func TestReconcile_Failure(t *testing.T) {
 	})
 }
 
+func TestReconcile_LLMRetry(t *testing.T) {
+	retryableErr := func(code int, retryAfter time.Duration) func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+		return func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+			return nil, &llm.RetryableError{
+				StatusCode: code,
+				RetryAfter: retryAfter,
+				Err:        fmt.Errorf("llm: api error (status %d): overloaded", code),
+			}
+		}
+	}
+
+	t.Run("exponential backoff honors Retry-After resets on progress and recovers", func(t *testing.T) {
+		fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			retryableErr(503, 0),
+			retryableErr(503, 0),
+			retryableErr(503, 0),
+			retryableErr(503, 0),
+			retryableErr(503, 0),
+			retryableErr(503, 0),
+			retryableErr(429, 10*time.Minute),
+			toolCallReply("call-1", "run_command", map[string]any{"command": "echo ok"}),
+			retryableErr(503, 0),
+			textReply("Recovered."),
+		}}
+		sessObj := pendingSession("sessretryok", herorunv1alpha1.SessionSpec{
+			RunID:         "run-retry",
+			InitialPrompt: "Work.",
+			MaxTurns:      2,
+		})
+		env := newTestEnv(t, fakeLLM, []client.Object{sessObj})
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: "sessretryok"}}
+
+		wantDelays := []time.Duration{
+			15 * time.Second,
+			30 * time.Second,
+			1 * time.Minute,
+			2 * time.Minute,
+			4 * time.Minute,
+			5 * time.Minute,
+			10 * time.Minute,
+			15 * time.Second, // reset after toolCallReply progressed turn 1
+		}
+		for i, want := range wantDelays {
+			res, err := env.reconciler.Reconcile(t.Context(), req)
+			if err != nil {
+				t.Fatalf("attempt %d Reconcile: %v", i+1, err)
+			}
+			if res.RequeueAfter != want {
+				t.Fatalf("attempt %d RequeueAfter = %v, want %v", i+1, res.RequeueAfter, want)
+			}
+			got := env.getSession(t, "sessretryok")
+			if got.Status.Phase != herorunv1alpha1.SessionPhaseRunning || got.Status.FinishedAt != nil {
+				t.Fatalf("attempt %d Phase=%q FinishedAt=%v, want non-terminal Running", i+1, got.Status.Phase, got.Status.FinishedAt)
+			}
+			env.mu.Lock()
+			env.now = env.now.Add(res.RequeueAfter)
+			env.mu.Unlock()
+		}
+
+		res, err := env.reconciler.Reconcile(t.Context(), req)
+		if err != nil {
+			t.Fatalf("final Reconcile: %v", err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Errorf("final RequeueAfter = %v, want 0", res.RequeueAfter)
+		}
+		got := env.getSession(t, "sessretryok")
+		if got.Status.Phase != herorunv1alpha1.SessionPhaseSucceeded || got.Status.Outcome != herorunv1alpha1.SessionOutcomeCompleted {
+			t.Fatalf("got Phase=%q Outcome=%q, want Succeeded/Completed", got.Status.Phase, got.Status.Outcome)
+		}
+		if got.Status.Turns != 2 {
+			t.Errorf("Turns = %d, want 2", got.Status.Turns)
+		}
+	})
+
+	t.Run("non-retryable HTTP 400 fails immediately", func(t *testing.T) {
+		fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+				return nil, errors.New("llm: api error (status 400): bad request")
+			},
+		}}
+		sessObj := pendingSession("sessretry400", herorunv1alpha1.SessionSpec{InitialPrompt: "Work."})
+		env := newTestEnv(t, fakeLLM, []client.Object{sessObj})
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: "sessretry400"}}
+
+		res, err := env.reconciler.Reconcile(t.Context(), req)
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Errorf("RequeueAfter = %v, want 0", res.RequeueAfter)
+		}
+		got := env.getSession(t, "sessretry400")
+		if got.Status.Phase != herorunv1alpha1.SessionPhaseFailed || got.Status.Outcome != herorunv1alpha1.SessionOutcomeFailed {
+			t.Fatalf("got Phase=%q Outcome=%q, want Failed/Failed", got.Status.Phase, got.Status.Outcome)
+		}
+	})
+
+	t.Run("retry window exhaustion fails session", func(t *testing.T) {
+		fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			retryableErr(503, 0),
+		}}
+		sessObj := pendingSession("sessretrywindow", herorunv1alpha1.SessionSpec{InitialPrompt: "Work."})
+		env := newTestEnv(t, fakeLLM, []client.Object{sessObj})
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: "sessretrywindow"}}
+
+		res, err := env.reconciler.Reconcile(t.Context(), req)
+		if err != nil || res.RequeueAfter != 15*time.Second {
+			t.Fatalf("first Reconcile = (%+v, %v), want RequeueAfter=15s", res, err)
+		}
+		env.mu.Lock()
+		env.now = env.now.Add(llmRetryWindow)
+		env.mu.Unlock()
+
+		res, err = env.reconciler.Reconcile(t.Context(), req)
+		if err != nil || res.RequeueAfter != 0 {
+			t.Fatalf("exhausted Reconcile = (%+v, %v), want RequeueAfter=0", res, err)
+		}
+		got := env.getSession(t, "sessretrywindow")
+		if got.Status.Phase != herorunv1alpha1.SessionPhaseFailed || got.Status.Outcome != herorunv1alpha1.SessionOutcomeFailed {
+			t.Fatalf("got Phase=%q Outcome=%q, want Failed/Failed", got.Status.Phase, got.Status.Outcome)
+		}
+		if !strings.Contains(got.Status.Error, "status 503") {
+			t.Errorf("Error = %q, want status 503", got.Status.Error)
+		}
+	})
+
+	t.Run("deadline caps requeue delay and fails session", func(t *testing.T) {
+		fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			retryableErr(503, 0),
+		}}
+		deadline := metav1.NewTime(time.Date(2026, 11, 24, 12, 0, 10, 0, time.UTC))
+		sessObj := pendingSession("sessretrydeadline", herorunv1alpha1.SessionSpec{
+			InitialPrompt: "Work.",
+			Deadline:      &deadline,
+		})
+		env := newTestEnv(t, fakeLLM, []client.Object{sessObj})
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: "sessretrydeadline"}}
+
+		res, err := env.reconciler.Reconcile(t.Context(), req)
+		if err != nil || res.RequeueAfter != 10*time.Second {
+			t.Fatalf("Reconcile = (%+v, %v), want RequeueAfter=10s capped by deadline", res, err)
+		}
+		env.mu.Lock()
+		env.now = deadline.Time
+		env.mu.Unlock()
+
+		res, err = env.reconciler.Reconcile(t.Context(), req)
+		if err != nil || res.RequeueAfter != 0 {
+			t.Fatalf("at deadline Reconcile = (%+v, %v), want RequeueAfter=0", res, err)
+		}
+		got := env.getSession(t, "sessretrydeadline")
+		if got.Status.Phase != herorunv1alpha1.SessionPhaseFailed || got.Status.Outcome != herorunv1alpha1.SessionOutcomeDeadlineExceeded {
+			t.Fatalf("got Phase=%q Outcome=%q, want Failed/DeadlineExceeded", got.Status.Phase, got.Status.Outcome)
+		}
+	})
+}
+
 func TestReconcile_ShutdownCanceledDoesNotFailAndResumes(t *testing.T) {
 	turn2Started := make(chan struct{})
 	fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){

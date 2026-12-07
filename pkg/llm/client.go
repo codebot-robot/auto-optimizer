@@ -20,15 +20,92 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 	"golang.org/x/oauth2"
 )
+
+// RetryableError wraps a transient LLM failure that callers can retry after a delay.
+type RetryableError struct {
+	StatusCode int
+	RetryAfter time.Duration
+	Err        error
+}
+
+// Error returns the underlying error message.
+func (e *RetryableError) Error() string {
+	if e == nil || e.Err == nil {
+		return "llm: retryable error"
+	}
+	return e.Err.Error()
+}
+
+// Unwrap returns the wrapped error.
+func (e *RetryableError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// IsRetryable reports whether err is or wraps a RetryableError.
+func IsRetryable(err error) bool {
+	var re *RetryableError
+	return errors.As(err, &re)
+}
+
+// RetryAfter returns the server-requested retry delay from err, or zero when unset.
+func RetryAfter(err error) time.Duration {
+	var re *RetryableError
+	if errors.As(err, &re) && re.RetryAfter > 0 {
+		return re.RetryAfter
+	}
+	return 0
+}
+
+func isRetryableStatusCode(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+		529:
+		return true
+	default:
+		return false
+	}
+}
+
+func parseRetryAfter(header string, now time.Time) (time.Duration, error) {
+	v := strings.TrimSpace(header)
+	if v == "" {
+		return 0, nil
+	}
+	secs, atoiErr := strconv.Atoi(v)
+	if atoiErr == nil {
+		if secs > 0 {
+			return time.Duration(secs) * time.Second, nil
+		}
+		return 0, nil
+	}
+	t, timeErr := http.ParseTime(v)
+	if timeErr != nil {
+		return 0, fmt.Errorf("invalid Retry-After %q: %w", v, errors.Join(atoiErr, timeErr))
+	}
+	if d := t.Sub(now); d > 0 {
+		return d, nil
+	}
+	return 0, nil
+}
 
 // Client interacts with an OpenAI-compatible API endpoint using net/http.
 type Client struct {
@@ -191,7 +268,11 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req ChatCompletionReq
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("llm: http request failed: %w", err)
+		wrapped := fmt.Errorf("llm: http request failed: %w", err)
+		if ctx.Err() == nil {
+			return nil, &RetryableError{Err: wrapped}
+		}
+		return nil, wrapped
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
@@ -201,12 +282,28 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req ChatCompletionReq
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("llm: failed to read response body: %w", err)
+		wrapped := fmt.Errorf("llm: failed to read response body: %w", err)
+		if ctx.Err() == nil {
+			return nil, &RetryableError{Err: wrapped}
+		}
+		return nil, wrapped
 	}
 	log.V(1).Info("response from LLM", "status", resp.StatusCode, "body", string(respBody))
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("llm: api error (status %d): %s", resp.StatusCode, string(respBody))
+		apiErr := fmt.Errorf("llm: api error (status %d): %s", resp.StatusCode, string(respBody))
+		if isRetryableStatusCode(resp.StatusCode) && ctx.Err() == nil {
+			retryAfter, parseErr := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			if parseErr != nil {
+				log.V(2).Info("ignoring invalid Retry-After header", "error", parseErr)
+			}
+			return nil, &RetryableError{
+				StatusCode: resp.StatusCode,
+				RetryAfter: retryAfter,
+				Err:        apiErr,
+			}
+		}
+		return nil, apiErr
 	}
 
 	var chatResp ChatCompletionResponse

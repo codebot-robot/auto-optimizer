@@ -1864,6 +1864,19 @@ func (b *TurnBudget) Take() bool {
 	return true
 }
 
+// Release returns a previously taken turn to the budget when an LLM call fails
+// before completing a turn.
+func (b *TurnBudget) Release() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.used > 0 {
+		b.used--
+	}
+}
+
 // MaxTurns returns the maximum turns limit configured for this budget.
 func (b *TurnBudget) MaxTurns() int {
 	if b == nil {
@@ -2245,6 +2258,9 @@ func (h *Harness) runLoop(ctx context.Context, session *Session, events TurnEven
 
 		assistantResponse, err := h.llmClient.CreateChatCompletion(ctx, req)
 		if err != nil {
+			if llm.IsRetryable(err) {
+				budget.Release()
+			}
 			return fmt.Errorf("failed to call LLM: %w", err)
 		}
 
