@@ -478,9 +478,9 @@ func TestCSRFToken_RenderedInPage(t *testing.T) {
 	})
 
 	client := &http.Client{Jar: jar}
-	resp, err := client.Get(ts.URL + "/")
+	resp, err := client.Get(ts.URL + "/sessions")
 	if err != nil {
-		t.Fatalf("GET /: %v", err)
+		t.Fatalf("GET /sessions: %v", err)
 	}
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
@@ -1000,40 +1000,47 @@ func TestServer_ReposAndRuns(t *testing.T) {
 		t.Fatalf("CreateNewSession: %v", err)
 	}
 
-	// 2. Test GET /repos
-	resp, err := client.Get(ts.URL + "/repos")
-	if err != nil {
-		t.Fatalf("GET /repos: %v", err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /repos status = %d, want 200", resp.StatusCode)
-	}
-	bodyStr := string(body)
-	for _, want := range []string{
-		"github.com/gke-labs/auto-optimizer",
-		"main",
-		"github",
-		"2026-10-29 14:00:00 UTC",
-	} {
-		if !strings.Contains(bodyStr, want) {
-			t.Errorf("GET /repos missing expected substring %q", want)
+	// 2. Test GET / and GET /repos both serve the repositories list
+	for _, path := range []string{"/", "/repos"} {
+		resp, err := client.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+		bodyStr := string(body)
+		for _, want := range []string{
+			"github.com/gke-labs/auto-optimizer",
+			"main",
+			"github",
+			"2026-10-29 14:00:00 UTC",
+			`<a href="/">Repositories</a>`,
+		} {
+			if !strings.Contains(bodyStr, want) {
+				t.Errorf("GET %s missing expected substring %q", path, want)
+			}
+		}
+		if strings.Contains(bodyStr, `<a href="/">Sessions</a>`) {
+			t.Errorf("GET %s header nav should not contain Sessions link", path)
 		}
 	}
 
 	// 3. Test GET /repos/github.com/gke-labs/auto-optimizer
-	resp, err = client.Get(ts.URL + "/repos/github.com/gke-labs/auto-optimizer")
+	resp, err := client.Get(ts.URL + "/repos/github.com/gke-labs/auto-optimizer")
 	if err != nil {
 		t.Fatalf("GET /repos/...: %v", err)
 	}
-	body, _ = io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /repos/... status = %d, want 200", resp.StatusCode)
 	}
-	bodyStr = string(body)
+	bodyStr := string(body)
 	for _, want := range []string{
+		`<nav class="breadcrumb" aria-label="Breadcrumb">`,
 		"latency-reduction",
 		"Working",
 		runID,
@@ -1068,6 +1075,7 @@ func TestServer_ReposAndRuns(t *testing.T) {
 	}
 	bodyStr = string(body)
 	for _, want := range []string{
+		`<nav class="breadcrumb" aria-label="Breadcrumb">`,
 		"Run: " + runID,
 		"Working",
 		"Cloning repository",
@@ -1093,15 +1101,15 @@ func TestServer_ReposAndRuns(t *testing.T) {
 		t.Errorf("expected 404 for missing run, got %d", resp.StatusCode)
 	}
 
-	// 7. Test GET / (session list page shows run next to session)
-	resp, err = client.Get(ts.URL + "/")
+	// 7. Test GET /sessions (session list page shows run next to session)
+	resp, err = client.Get(ts.URL + "/sessions")
 	if err != nil {
-		t.Fatalf("GET /: %v", err)
+		t.Fatalf("GET /sessions: %v", err)
 	}
 	body, _ = io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET / status = %d, want 200", resp.StatusCode)
+		t.Fatalf("GET /sessions status = %d, want 200", resp.StatusCode)
 	}
 	bodyStr = string(body)
 	wantRunPath := "github.com/gke-labs/auto-optimizer/latency-reduction/" + runID
@@ -1114,8 +1122,8 @@ func TestServer_ReposAndRuns(t *testing.T) {
 	if !strings.Contains(bodyStr, `/runs/`+runID) {
 		t.Errorf("expected session list to link to run /runs/%s, got:\n%s", runID, bodyStr)
 	}
-	if !strings.Contains(bodyStr, `href="/repos"`) {
-		t.Errorf("expected session list to link to /repos, got:\n%s", bodyStr)
+	if !strings.Contains(bodyStr, `href="/"`) {
+		t.Errorf("expected session list to link to /, got:\n%s", bodyStr)
 	}
 }
 
@@ -1518,9 +1526,9 @@ func TestCSRFValidation(t *testing.T) {
 		jar, _ := cookiejar.New(nil)
 		client := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
-		getResp, err := client.Get(ts.URL + "/")
+		getResp, err := client.Get(ts.URL + "/sessions")
 		if err != nil {
-			t.Fatalf("GET /: %v", err)
+			t.Fatalf("GET /sessions: %v", err)
 		}
 		body, _ := io.ReadAll(getResp.Body)
 		_ = getResp.Body.Close()

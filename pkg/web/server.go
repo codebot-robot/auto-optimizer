@@ -159,9 +159,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
-	case r.URL.Path == "/" && r.Method == http.MethodGet:
-		s.handleListSessions(w, r)
-	case r.URL.Path == "/repos" && r.Method == http.MethodGet:
+	case (r.URL.Path == "/" || r.URL.Path == "/repos") && r.Method == http.MethodGet:
 		s.handleListRepos(w, r)
 	case strings.HasPrefix(r.URL.Path, "/repos/"):
 		rest := strings.TrimPrefix(r.URL.Path, "/repos/")
@@ -183,6 +181,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.render404(w, r, "Run not found")
+	case r.URL.Path == "/sessions" && r.Method == http.MethodGet:
+		s.handleListSessions(w, r)
 	case r.URL.Path == "/sessions" && r.Method == http.MethodPost:
 		s.handleCreateSession(w, r)
 	case strings.HasPrefix(r.URL.Path, "/sessions/"):

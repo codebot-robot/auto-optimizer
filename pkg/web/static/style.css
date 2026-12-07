@@ -124,6 +124,21 @@ a:hover { text-decoration: underline; }
   padding: 0 24px;
 }
 
+.breadcrumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink-2);
+  margin-bottom: 12px;
+}
+
+.breadcrumb-sep {
+  color: var(--muted);
+  user-select: none;
+}
+
 .page-header {
   display: flex;
   justify-content: space-between;

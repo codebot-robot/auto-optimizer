@@ -84,6 +84,9 @@ func TestRenderRepoPage(t *testing.T) {
 
 	body := rec.Body.String()
 	for _, expected := range []string{
+		`<nav class="breadcrumb" aria-label="Breadcrumb">`,
+		`<a href="/">Repositories</a>`,
+		`<span aria-current="page">github.com/gke-labs/auto-optimizer</span>`,
 		"github.com/gke-labs/auto-optimizer",
 		"latency",
 		"Working",

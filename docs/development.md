@@ -114,7 +114,7 @@ To access the server-rendered web UI running in the cluster:
 kubectl -n ao-system port-forward svc/ao 8080:8080
 ```
 
-Open `http://localhost:8080/` in your browser to view sessions and transcripts.
+Open `http://localhost:8080/` in your browser to view repositories, runs, and transcripts.
 
 ##### Configuring a Real Model (e.g. Gemini)
 

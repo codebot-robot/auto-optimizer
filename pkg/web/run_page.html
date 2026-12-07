@@ -1,4 +1,11 @@
 {{define "content"}}
+<nav class="breadcrumb" aria-label="Breadcrumb">
+  <a href="/">Repositories</a>
+  <span class="breadcrumb-sep" aria-hidden="true">/</span>
+  <a href="/repos/{{.Run.Repo.Host}}/{{.Run.Repo.Owner}}/{{.Run.Repo.Name}}">{{.Run.Repo.Host}}/{{.Run.Repo.Owner}}/{{.Run.Repo.Name}}</a>
+  <span class="breadcrumb-sep" aria-hidden="true">/</span>
+  <span aria-current="page">Run {{.Run.ID}}</span>
+</nav>
 <div class="page-header">
   <div>
     <h1 class="page-title">Run: {{.Run.ID}}</h1>
