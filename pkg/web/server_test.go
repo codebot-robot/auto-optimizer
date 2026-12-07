@@ -582,6 +582,21 @@ func TestHealthzAndStatic(t *testing.T) {
 	if !strings.Contains(string(cssBody), ".badge.phase-VerifyFailed") {
 		t.Error("expected CSS to include .badge.phase-VerifyFailed")
 	}
+
+	// GET /static/ui.js
+	resp, err = client.Get(ts.URL + "/static/ui.js")
+	if err != nil {
+		t.Fatalf("GET /static/ui.js: %v", err)
+	}
+	jsBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("static ui.js status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(string(jsBody), "data-pending-label") {
+		t.Errorf("expected ui.js content, got: %s", string(jsBody))
+	}
 }
 
 func TestTruncateRunes(t *testing.T) {

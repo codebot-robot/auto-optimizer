@@ -73,7 +73,7 @@
           <td>
             <form method="POST" action="/repos/{{$.Repo.Host}}/{{$.Repo.Owner}}/{{$.Repo.Name}}/goals/{{.Record.Goal.Name}}/run">
               <input type="hidden" name="csrf" value="{{csrfToken}}">
-              <button type="submit" class="btn primary">Run</button>
+              <button type="submit" class="btn primary" data-pending-label="Starting...">Run</button>
             </form>
           </td>
         </tr>
