@@ -44,6 +44,10 @@ type RepoPageData struct {
 
 // RunStartTime returns the run's pending timestamp, falling back to the timestamp encoded in its ID.
 func (RepoPageData) RunStartTime(r *state.Run) time.Time {
+	return runStartTime(r)
+}
+
+func runStartTime(r *state.Run) time.Time {
 	if r == nil {
 		return time.Time{}
 	}

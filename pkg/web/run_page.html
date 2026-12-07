@@ -11,7 +11,7 @@
     <h1 class="page-title">Run: {{.Run.ID}}</h1>
     <div class="meta-badges">
       <span class="meta-badge">repo: <a href="/repos/{{.Run.Repo.Host}}/{{.Run.Repo.Owner}}/{{.Run.Repo.Name}}">{{.Run.Repo.Host}}/{{.Run.Repo.Owner}}/{{.Run.Repo.Name}}</a></span>
-      <span class="meta-badge">goal: {{.Run.GoalName}}</span>
+      <span class="meta-badge">goal: <a href="/repos/{{.Run.Repo.Host}}/{{.Run.Repo.Owner}}/{{.Run.Repo.Name}}/goals/{{.Run.GoalName}}">{{.Run.GoalName}}</a></span>
       <span class="badge phase-{{.Run.Phase}}">{{.Run.Phase}}</span>
       {{if .InFlight}}<span class="badge badge-in-flight">active</span>{{end}}
     </div>
