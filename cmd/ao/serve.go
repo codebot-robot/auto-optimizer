@@ -503,6 +503,7 @@ func runServe(ctx context.Context, opts serveOptions) error {
 			RequireSignIn: opts.github.ClientID != "",
 			SessionKey:    sessionKey,
 			Orchestrator:  orchestrator,
+			GoalStatus:    scheduler,
 			KubeClient:    mgr.GetClient(),
 			Namespace:     opts.sandbox.Namespace,
 		})

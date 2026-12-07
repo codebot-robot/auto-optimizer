@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/auto-optimizer/pkg/goals"
+	"github.com/gke-labs/auto-optimizer/pkg/run"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
 )
 
@@ -64,6 +65,11 @@ func TestRenderRepoPage(t *testing.T) {
 					BaseCommit: "commit1234567890",
 				},
 				LatestRun: latestRun,
+				ScheduleStatus: &run.GoalScheduleStatus{
+					Status:    "waiting",
+					Reason:    "open PR #123",
+					CheckedAt: time.Date(2026, 10, 28, 12, 5, 0, 0, time.UTC),
+				},
 			},
 			{
 				Record: &state.GoalRecord{
@@ -102,6 +108,9 @@ func TestRenderRepoPage(t *testing.T) {
 		"latency",
 		"daily",
 		"eternal",
+		"waiting",
+		"open PR #123",
+		"checked 2026-10-28 12:05:00 UTC",
 		"on-change",
 		"Working",
 		"20261028T120000Z-abcd",

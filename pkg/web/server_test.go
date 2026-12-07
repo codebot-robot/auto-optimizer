@@ -911,7 +911,17 @@ func TestServer_ReposAndRuns(t *testing.T) {
 		t.Fatalf("sessionapi.NewServer: %v", err)
 	}
 
+	syncTime := time.Date(2026, 10, 29, 14, 0, 0, 0, time.UTC)
+	goalStatus := fakeGoalStatusReader{
+		"github.com/gke-labs/auto-optimizer/latency-reduction": {
+			Status:    "active",
+			Reason:    "run 20261029T140000Z-0001 is Working",
+			CheckedAt: syncTime,
+		},
+	}
+
 	webServer, err := NewServer(srv, stateStore, nil, ServerOptions{
+		GoalStatus: goalStatus,
 		KubeClient: fakeClient,
 		Namespace:  session.DefaultNamespace,
 	})
@@ -930,7 +940,6 @@ func TestServer_ReposAndRuns(t *testing.T) {
 		Owner: "gke-labs",
 		Name:  "auto-optimizer",
 	}
-	syncTime := time.Date(2026, 10, 29, 14, 0, 0, 0, time.UTC)
 	repo := &state.Repo{
 		URL:            "https://github.com/gke-labs/auto-optimizer",
 		Host:           repoKey.Host,
@@ -1052,6 +1061,7 @@ func TestServer_ReposAndRuns(t *testing.T) {
 	for _, want := range []string{
 		`<nav class="breadcrumb" aria-label="Breadcrumb">`,
 		"latency-reduction",
+		"run 20261029T140000Z-0001 is Working",
 		"Working",
 		runID,
 		"commit-head-123456",
@@ -1140,6 +1150,13 @@ func TestServer_ReposAndRuns(t *testing.T) {
 	if !strings.Contains(bodyStr, `href="/"`) {
 		t.Errorf("expected session list to link to /, got:\n%s", bodyStr)
 	}
+}
+
+type fakeGoalStatusReader map[string]run.GoalScheduleStatus
+
+func (f fakeGoalStatusReader) GoalStatus(repo state.RepoKey, goalName string) (run.GoalScheduleStatus, bool) {
+	st, ok := f[repo.String()+"/"+goalName]
+	return st, ok
 }
 
 type fakeRunStarter struct {

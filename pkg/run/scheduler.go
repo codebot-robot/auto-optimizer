@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
@@ -28,6 +29,30 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
 )
+
+// GoalScheduleStatus records the scheduler's most recent decision for a goal.
+type GoalScheduleStatus struct {
+	Status    string
+	Reason    string
+	CheckedAt time.Time
+	NextRunAt *time.Time
+}
+
+type goalStatusKey struct {
+	repo state.RepoKey
+	goal string
+}
+
+type openPullRequestError struct {
+	goalName string
+	pr       *forge.PullRequest
+}
+
+func (e *openPullRequestError) Error() string {
+	return fmt.Sprintf("%s: goal %q has pull request %s", ErrOpenPullRequest, e.goalName, e.pr.URL)
+}
+
+func (e *openPullRequestError) Unwrap() error { return ErrOpenPullRequest }
 
 // ErrActiveRun is returned by StartRun when the goal already has an active run.
 var ErrActiveRun = errors.New("goal already has an active run")
@@ -87,6 +112,9 @@ type Scheduler struct {
 	Clock        func() time.Time
 	Interval     time.Duration
 	ForgeFor     func(repoURL string) (forge.Forge, error)
+
+	mu       sync.RWMutex
+	statuses map[goalStatusKey]GoalScheduleStatus
 }
 
 // NewScheduler creates a new Scheduler with the given options.
@@ -103,6 +131,27 @@ func NewScheduler(opts SchedulerOptions) (*Scheduler, error) {
 		Interval:     opts.Interval,
 		ForgeFor:     opts.ForgeFor,
 	}, nil
+}
+
+// GoalStatus returns the scheduler's most recent decision for a goal.
+func (s *Scheduler) GoalStatus(repo state.RepoKey, goalName string) (GoalScheduleStatus, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	st, ok := s.statuses[goalStatusKey{repo: repo, goal: goalName}]
+	if ok && st.NextRunAt != nil {
+		t := *st.NextRunAt
+		st.NextRunAt = &t
+	}
+	return st, ok
+}
+
+func (s *Scheduler) setGoalStatus(repo state.RepoKey, goalName string, st GoalScheduleStatus) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.statuses == nil {
+		s.statuses = make(map[goalStatusKey]GoalScheduleStatus)
+	}
+	s.statuses[goalStatusKey{repo: repo, goal: goalName}] = st
 }
 
 func (s *Scheduler) now() time.Time {
@@ -194,6 +243,10 @@ func (s *Scheduler) tickRepo(ctx context.Context, repo *state.Repo) error {
 			continue
 		}
 
+		now := s.now()
+		record := func(status, reason string, next *time.Time) {
+			s.setGoalStatus(key, g.Name, GoalScheduleStatus{Status: status, Reason: reason, CheckedAt: now, NextRunAt: next})
+		}
 		sched := g.Schedule
 		if sched == "" {
 			sched = "on-change"
@@ -209,9 +262,11 @@ func (s *Scheduler) tickRepo(ctx context.Context, repo *state.Repo) error {
 			periodicInterval = 7 * 24 * time.Hour
 		case "manual":
 			log.Info("skipping goal: manual schedule goals are not triggered automatically", "repo", repo.URL, "goal", g.Name, "schedule", sched)
+			record("skipped", "manual schedule", nil)
 			continue
 		default:
 			log.Info("skipping goal: unsupported schedule", "repo", repo.URL, "goal", g.Name, "schedule", sched)
+			record("skipped", fmt.Sprintf("unsupported schedule %q", sched), nil)
 			continue
 		}
 
@@ -221,11 +276,13 @@ func (s *Scheduler) tickRepo(ctx context.Context, repo *state.Repo) error {
 		// One active run per goal: if the latest run is not in a terminal phase, do nothing.
 		if latestRun != nil && !latestRun.Phase.IsTerminal() {
 			log.V(2).Info("goal already has an active run; doing nothing", "repo", repo.URL, "goal", g.Name, "run", latestRun.ID, "phase", latestRun.Phase)
+			record("active", fmt.Sprintf("run %s is %s", latestRun.ID, latestRun.Phase), nil)
 			continue
 		}
 
 		// Create a new run when there is no run yet, for eternal goals, or when the schedule condition is met.
 		var reason string
+		var nextRunAt *time.Time
 		if latestRun == nil {
 			reason = "new goal"
 		} else if g.Eternal {
@@ -238,8 +295,13 @@ func (s *Scheduler) tickRepo(ctx context.Context, repo *state.Repo) error {
 			if goalRec.Hash != latestGoalHash {
 				reason = "hash changed"
 			} else if periodicInterval > 0 {
-				if createdAt := runCreatedAt(latestRun); !createdAt.IsZero() && s.now().Sub(createdAt) >= periodicInterval {
-					reason = "scheduled " + sched
+				if createdAt := runCreatedAt(latestRun); !createdAt.IsZero() {
+					due := createdAt.Add(periodicInterval).UTC()
+					if !now.Before(due) {
+						reason = "scheduled " + sched
+					} else {
+						nextRunAt = &due
+					}
 				}
 			} else if goalRec.BaseCommit != latestRun.BaseCommit {
 				reason = "base commit changed"
@@ -247,7 +309,11 @@ func (s *Scheduler) tickRepo(ctx context.Context, repo *state.Repo) error {
 		}
 
 		if reason == "" {
-			// Unchanged goal; no run needed
+			if nextRunAt != nil {
+				record("waiting", fmt.Sprintf("next %s run at %s", sched, nextRunAt.Format("2006-01-02 15:04 UTC")), nextRunAt)
+			} else {
+				record("waiting", "no changes since last run", nil)
+			}
 			continue
 		}
 
@@ -255,15 +321,28 @@ func (s *Scheduler) tickRepo(ctx context.Context, repo *state.Repo) error {
 		if err != nil {
 			if errors.Is(err, ErrOpenPullRequest) {
 				log.V(2).Info("goal already has an open pull request; doing nothing", "repo", repo.URL, "goal", g.Name, "error", err)
+				prReason := "open pull request"
+				var prErr *openPullRequestError
+				if errors.As(err, &prErr) && prErr.pr != nil {
+					if prErr.pr.Number > 0 {
+						prReason = fmt.Sprintf("open PR #%d", prErr.pr.Number)
+					} else if prErr.pr.URL != "" {
+						prReason = "open PR " + prErr.pr.URL
+					}
+				}
+				record("waiting", prReason, nil)
 				continue
 			}
 			if errors.Is(err, ErrActiveRun) {
 				log.V(2).Info("goal already has an active run; doing nothing", "repo", repo.URL, "goal", g.Name, "error", err)
+				record("active", "active run in progress", nil)
 				continue
 			}
+			record("error", err.Error(), nil)
 			errs = append(errs, fmt.Errorf("starting run for goal %s: %w", g.Name, err))
 			continue
 		}
+		record("scheduled", reason, nil)
 		runs = append(runs, run)
 	}
 
@@ -321,7 +400,7 @@ func (s *Scheduler) StartRun(ctx context.Context, repo *state.Repo, goalName str
 	if err != nil {
 		scoped.Log(ctx).Error(err, "listing pull requests; continuing", "repo", repo.URL, "goal", goalName)
 	} else if openPR != nil {
-		return nil, fmt.Errorf("%w: goal %q has pull request %s", ErrOpenPullRequest, goalName, openPR.URL)
+		return nil, &openPullRequestError{goalName: goalName, pr: openPR}
 	}
 
 	now := s.now()

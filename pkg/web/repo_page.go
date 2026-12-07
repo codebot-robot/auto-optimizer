@@ -22,13 +22,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gke-labs/auto-optimizer/pkg/run"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
 )
 
-// GoalEntry pairs a goal record with its most recent run, if any.
+// GoalEntry pairs a goal record with its most recent run and scheduler status, if any.
 type GoalEntry struct {
-	Record    *state.GoalRecord
-	LatestRun *state.Run
+	Record         *state.GoalRecord
+	LatestRun      *state.Run
+	ScheduleStatus *run.GoalScheduleStatus
 }
 
 // RepoPageData contains data for rendering the repository detail page.

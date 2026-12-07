@@ -64,11 +64,17 @@ type Orchestrator interface {
 	RunningSessions(runID string) map[string]bool
 }
 
+// GoalStatusReader reports the scheduler's most recent decision for a goal.
+type GoalStatusReader interface {
+	GoalStatus(repo state.RepoKey, goalName string) (run.GoalScheduleStatus, bool)
+}
+
 // ServerOptions configures optional settings for Server.
 type ServerOptions struct {
 	RequireSignIn bool
 	SessionKey    []byte
 	Orchestrator  Orchestrator
+	GoalStatus    GoalStatusReader
 	KubeClient    client.Client
 	Namespace     string
 }
@@ -79,6 +85,7 @@ type Server struct {
 	stateStore    state.Store
 	starter       RunStarter
 	orchestrator  Orchestrator
+	goalStatus    GoalStatusReader
 	kubeClient    client.Client
 	namespace     string
 	requireSignIn bool
@@ -105,6 +112,7 @@ func NewServer(service SessionService, stateStore state.Store, starter RunStarte
 		stateStore:    stateStore,
 		starter:       starter,
 		orchestrator:  opts.Orchestrator,
+		goalStatus:    opts.GoalStatus,
 		kubeClient:    opts.KubeClient,
 		namespace:     opts.Namespace,
 		requireSignIn: opts.RequireSignIn,
@@ -335,12 +343,19 @@ func (s *Server) loadRepoPageData(ctx context.Context, repo *state.Repo) (RepoPa
 	goalEntries := make([]GoalEntry, 0, len(goals))
 	for _, g := range goals {
 		var latest *state.Run
+		var schedStatus *run.GoalScheduleStatus
 		if g.Goal != nil {
 			latest = latestByGoal[g.Goal.Name]
+			if s.goalStatus != nil {
+				if st, ok := s.goalStatus.GoalStatus(key, g.Goal.Name); ok {
+					schedStatus = &st
+				}
+			}
 		}
 		goalEntries = append(goalEntries, GoalEntry{
-			Record:    g,
-			LatestRun: latest,
+			Record:         g,
+			LatestRun:      latest,
+			ScheduleStatus: schedStatus,
 		})
 	}
 

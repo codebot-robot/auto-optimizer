@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/auto-optimizer/pkg/goals"
+	"github.com/gke-labs/auto-optimizer/pkg/run"
 	"github.com/gke-labs/auto-optimizer/pkg/session"
 	"github.com/gke-labs/auto-optimizer/pkg/sessionapi"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
@@ -391,6 +392,11 @@ func TestGoldenFiles(t *testing.T) {
 						BaseCommit: "abcdef1234567890",
 					},
 					LatestRun: latestRun,
+					ScheduleStatus: &run.GoalScheduleStatus{
+						Status:    "active",
+						Reason:    "run 20261024T140000Z-abcd is Working",
+						CheckedAt: fixedTime.Add(2 * time.Hour),
+					},
 				},
 				{
 					Record: &state.GoalRecord{
