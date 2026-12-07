@@ -40,33 +40,44 @@ func TestRenderRepoPage(t *testing.T) {
 		LastChangeTime: time.Date(2026, 10, 28, 12, 0, 0, 0, time.UTC),
 	}
 
+	latestRun := &state.Run{
+		ID:         "20261028T120000Z-abcd",
+		Repo:       repo.Key(),
+		GoalName:   "latency",
+		Phase:      state.PhaseWorking,
+		BaseCommit: "commit1234567890",
+		Branch:     "ao/latency/run-1",
+		PRURL:      "https://github.com/gke-labs/auto-optimizer/pull/1",
+		SessionID:  "sess-latency-1",
+		PhaseTimestamps: map[state.RunPhase]time.Time{
+			state.PhasePending: time.Date(2026, 10, 28, 12, 0, 5, 0, time.UTC),
+		},
+	}
+
 	data := RepoPageData{
 		Repo: repo,
 		Goals: []GoalEntry{
 			{
 				Record: &state.GoalRecord{
-					Goal: &goals.Goal{
-						Name: "latency",
-					},
+					Goal:       &goals.Goal{Name: "latency", Schedule: "daily", Eternal: true},
 					Hash:       "hash1234567890",
 					BaseCommit: "commit1234567890",
-					LastRunID:  "20261028T120000Z-abcd",
 				},
-				LatestPhase: state.PhaseWorking,
+				LatestRun: latestRun,
+			},
+			{
+				Record: &state.GoalRecord{
+					Goal:       &goals.Goal{Name: "cleanup"},
+					Hash:       "hash0000000000",
+					BaseCommit: "commit1234567890",
+				},
 			},
 		},
 		RecentRuns: []*state.Run{
-			{
-				ID:         "20261028T120000Z-abcd",
-				Repo:       repo.Key(),
-				GoalName:   "latency",
-				Phase:      state.PhaseWorking,
-				BaseCommit: "commit1234567890",
-				Branch:     "ao/latency/run-1",
-				PRURL:      "https://github.com/gke-labs/auto-optimizer/pull/1",
-				SessionID:  "sess-latency-1",
-			},
+			latestRun,
+			{ID: "20261027T093000Z-1234", Repo: repo.Key(), GoalName: "cleanup", Phase: state.PhaseFailed},
 		},
+		ActionError: "goal already has an active run",
 	}
 
 	err := RenderRepoPage(t.Context(), rec, data)
@@ -89,11 +100,19 @@ func TestRenderRepoPage(t *testing.T) {
 		`<span aria-current="page">github.com/gke-labs/auto-optimizer</span>`,
 		"github.com/gke-labs/auto-optimizer",
 		"latency",
+		"daily",
+		"eternal",
+		"on-change",
 		"Working",
 		"20261028T120000Z-abcd",
+		"2026-10-28 12:00:05 UTC",
+		"2026-10-27 09:30:00 UTC",
 		"ao/latency/run-1",
 		"sess-latency-1",
 		"https://github.com/gke-labs/auto-optimizer/pull/1",
+		`action="/repos/github.com/gke-labs/auto-optimizer/goals/latency/run"`,
+		"Cannot Start Run",
+		"goal already has an active run",
 	} {
 		if !strings.Contains(body, expected) {
 			t.Errorf("expected body to contain %q, got:\n%s", expected, body)

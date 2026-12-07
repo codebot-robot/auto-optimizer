@@ -946,6 +946,7 @@ func TestServer_ReposAndRuns(t *testing.T) {
 		t.Fatalf("PutRepo: %v", err)
 	}
 
+	olderRunID := "20261029T130000Z-0000"
 	runID := "20261029T140000Z-0001"
 	sessionID := "sessrun1"
 
@@ -957,10 +958,19 @@ func TestServer_ReposAndRuns(t *testing.T) {
 		},
 		Hash:       "goal-hash-9999",
 		BaseCommit: "commit-head-123456",
-		LastRunID:  runID,
 	}
 	if err := stateStore.PutGoal(ctx, repoKey, goalRec); err != nil {
 		t.Fatalf("PutGoal: %v", err)
+	}
+
+	olderRun := &state.Run{
+		ID:       olderRunID,
+		Repo:     repoKey,
+		GoalName: "latency-reduction",
+		Phase:    state.PhaseFailed,
+	}
+	if err := createHeroRun(ctx, fakeClient, olderRun, repo.URL); err != nil {
+		t.Fatalf("createHeroRun older: %v", err)
 	}
 
 	run := &state.Run{
@@ -1047,10 +1057,15 @@ func TestServer_ReposAndRuns(t *testing.T) {
 		"commit-head-123456",
 		"ao/latency-reduction/run-1",
 		"https://github.com/gke-labs/auto-optimizer/pull/99",
+		`action="/repos/github.com/gke-labs/auto-optimizer/goals/latency-reduction/run"`,
 	} {
 		if !strings.Contains(bodyStr, want) {
 			t.Errorf("GET /repos/... missing expected substring %q", want)
 		}
+	}
+	goalsSection, _, _ := strings.Cut(bodyStr, "<h2>Recent Runs</h2>")
+	if !strings.Contains(goalsSection, `/runs/`+runID) || strings.Contains(goalsSection, `/runs/`+olderRunID) {
+		t.Errorf("Goals table should link to newest run %s and not older run %s", runID, olderRunID)
 	}
 
 	// 4. Test GET /repos/missing/repo/here returns 404
@@ -1401,12 +1416,14 @@ func (f *failRunStarter) StartRun(_ context.Context, _ *state.Repo, _ string, _ 
 }
 
 type recordRunStarter struct {
+	lastGoal string
 	lastOpts run.StartOptions
 	run      *state.Run
 	err      error
 }
 
-func (r *recordRunStarter) StartRun(_ context.Context, _ *state.Repo, _ string, opts run.StartOptions) (*state.Run, error) {
+func (r *recordRunStarter) StartRun(_ context.Context, _ *state.Repo, goalName string, opts run.StartOptions) (*state.Run, error) {
+	r.lastGoal = goalName
 	r.lastOpts = opts
 	return r.run, r.err
 }
@@ -1489,6 +1506,100 @@ func TestRunAgain_Actor(t *testing.T) {
 	}
 	if starter.lastOpts.StartedByUser != "anonymous" {
 		t.Errorf("starter startedByUser = %q, want anonymous", starter.lastOpts.StartedByUser)
+	}
+}
+
+func TestTriggerGoalRun(t *testing.T) {
+	ctx := t.Context()
+	stateStore := state.NewFileStore(t.TempDir())
+	fakeClient := setupFakeKubeClient(t)
+
+	repoKey := state.RepoKey{Host: "github.com", Owner: "gke-labs", Name: "auto-optimizer"}
+	repo := &state.Repo{
+		URL:           "https://github.com/gke-labs/auto-optimizer",
+		Host:          repoKey.Host,
+		Owner:         repoKey.Owner,
+		Name:          repoKey.Name,
+		DefaultBranch: "main",
+	}
+	if err := stateStore.PutRepo(ctx, repo); err != nil {
+		t.Fatalf("PutRepo: %v", err)
+	}
+	if err := stateStore.PutGoal(ctx, repoKey, &state.GoalRecord{
+		Goal:       &goals.Goal{Name: "fresh-goal", Body: "New goal"},
+		BaseCommit: "abc123",
+	}); err != nil {
+		t.Fatalf("PutGoal: %v", err)
+	}
+
+	starter := &recordRunStarter{run: &state.Run{ID: "20261116T120000Z-aaaa"}}
+	srv, err := NewServer(&fakeSessionService{}, stateStore, starter, ServerOptions{
+		KubeClient: fakeClient,
+		Namespace:  session.DefaultNamespace,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	goalPath := "/repos/github.com/gke-labs/auto-optimizer/goals/fresh-goal/run"
+	post := func(path, csrf, user string) *httptest.ResponseRecorder {
+		var body io.Reader
+		if csrf != "" {
+			body = strings.NewReader(url.Values{"csrf": {csrf}}.Encode())
+		}
+		req := httptest.NewRequest(http.MethodPost, path, body)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if csrf != "" {
+			req.AddCookie(&http.Cookie{Name: csrfCookieName, Value: csrf})
+		}
+		if user != "" {
+			req = req.WithContext(auth.WithUser(req.Context(), user))
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Missing CSRF returns 403
+	if rec := post(goalPath, "", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("missing CSRF status = %d, want 403", rec.Code)
+	}
+
+	// Valid POST triggers run and redirects 303 to the new run page
+	rec := post(goalPath, "valid-csrf", "octocat")
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST goal run status = %d, want 303", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/runs/20261116T120000Z-aaaa" {
+		t.Errorf("Location = %q, want /runs/20261116T120000Z-aaaa", loc)
+	}
+	if starter.lastGoal != "fresh-goal" || starter.lastOpts.Reason != "manual" || starter.lastOpts.StartedByUser != "octocat" {
+		t.Errorf("got goal=%q opts=%+v, want goal=fresh-goal Reason=manual StartedByUser=octocat", starter.lastGoal, starter.lastOpts)
+	}
+
+	// Conflict errors re-render repo page with 409 Conflict and ActionError banner
+	for _, conflictErr := range []error{run.ErrActiveRun, run.ErrOpenPullRequest, run.ErrGoalNotFound} {
+		starter.err = conflictErr
+		rec := post(goalPath, "valid-csrf", "")
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("conflict (%v) status = %d, want 409", conflictErr, rec.Code)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, "Cannot Start Run") || !strings.Contains(body, conflictErr.Error()) {
+			t.Errorf("conflict (%v) body missing error banner:\n%s", conflictErr, body)
+		}
+	}
+
+	// Non-conflict error returns 500
+	starter.err = errors.New("boom")
+	if rec := post(goalPath, "valid-csrf", ""); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("internal error status = %d, want 500", rec.Code)
+	}
+
+	// Unknown repo returns 404
+	starter.err = nil
+	if rec := post("/repos/github.com/missing/repo/goals/fresh-goal/run", "valid-csrf", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing repo status = %d, want 404", rec.Code)
 	}
 }
 

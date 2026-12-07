@@ -364,19 +364,33 @@ func TestGoldenFiles(t *testing.T) {
 			RegisteredTime: fixedTime,
 			LastChangeTime: fixedTime.Add(2 * time.Hour),
 		}
+		latestRun := &state.Run{
+			ID:         "20261024T140000Z-abcd",
+			Repo:       repo.Key(),
+			GoalName:   "throughput",
+			Phase:      state.PhaseWorking,
+			BaseCommit: "abcdef1234567890",
+			Branch:     "ao/throughput/run-1",
+			PRURL:      "https://github.com/gke-labs/auto-optimizer/pull/10",
+			SessionID:  "sess-run-10",
+			PhaseTimestamps: map[state.RunPhase]time.Time{
+				state.PhasePending: fixedTime.Add(2 * time.Hour),
+			},
+		}
 		data := RepoPageData{
 			Repo: repo,
 			Goals: []GoalEntry{
 				{
 					Record: &state.GoalRecord{
 						Goal: &goals.Goal{
-							Name: "throughput",
+							Name:     "throughput",
+							Schedule: "daily",
+							Eternal:  true,
 						},
 						Hash:       "1122334455667788",
 						BaseCommit: "abcdef1234567890",
-						LastRunID:  "20261024T140000Z-abcd",
 					},
-					LatestPhase: state.PhaseWorking,
+					LatestRun: latestRun,
 				},
 				{
 					Record: &state.GoalRecord{
@@ -388,18 +402,7 @@ func TestGoldenFiles(t *testing.T) {
 					},
 				},
 			},
-			RecentRuns: []*state.Run{
-				{
-					ID:         "20261024T140000Z-abcd",
-					Repo:       repo.Key(),
-					GoalName:   "throughput",
-					Phase:      state.PhaseWorking,
-					BaseCommit: "abcdef1234567890",
-					Branch:     "ao/throughput/run-1",
-					PRURL:      "https://github.com/gke-labs/auto-optimizer/pull/10",
-					SessionID:  "sess-run-10",
-				},
-			},
+			RecentRuns: []*state.Run{latestRun},
 		}
 		if err := RenderRepoPage(ctx, rec, data); err != nil {
 			t.Fatalf("RenderRepoPage: %v", err)
