@@ -48,8 +48,12 @@ func (f *Forge) getJSON(ctx context.Context, repoURL, endpoint string, out any) 
 	return nil
 }
 
-// GetPullRequest fetches pull request metadata, comments, inline review comments,
-// reviews, and CI check runs for the pull request on GitHub.
+// GetPullRequest fetches metadata, top-level comments, inline review comments,
+// reviews, CI check runs, and check-run annotations for pull request number in
+// repoURL. It caches each read response by ETag and returns a
+// [forge.RateLimitFloorError] when the remaining rate limit drops below the
+// configured floor. If GitHub returns HTTP 403 or 404 for check runs or
+// check-run annotations, GetPullRequest omits them instead of failing.
 func (f *Forge) GetPullRequest(ctx context.Context, repoURL string, number int) (*forge.PullRequestDetails, error) {
 	if number <= 0 {
 		return nil, fmt.Errorf("invalid pull request number %d", number)
@@ -165,8 +169,11 @@ func (f *Forge) GetPullRequest(ctx context.Context, repoURL string, number int) 
 	return details, nil
 }
 
-// ListCheckRuns lists CI check run summaries for commitSHA on GitHub without
-// fetching individual annotation bodies.
+// ListCheckRuns queries CI check-run summaries for commitSHA in repoURL without
+// fetching individual annotation bodies. It returns nil and a nil error when
+// commitSHA is empty. ListCheckRuns caches responses by ETag and fails with a
+// [forge.RateLimitFloorError] when the remaining rate limit drops below the
+// configured floor.
 func (f *Forge) ListCheckRuns(ctx context.Context, repoURL, commitSHA string) ([]forge.CheckRun, error) {
 	if commitSHA == "" {
 		return nil, nil

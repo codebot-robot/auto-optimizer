@@ -28,8 +28,10 @@ import (
 
 var _ forge.PullRequestUpdater = (*Forge)(nil)
 
-// UpdatePullRequest updates the title and body of an existing pull request on GitHub.
-// It omits nil fields from the PATCH request so they remain unchanged.
+// UpdatePullRequest updates the title and body of pull request number in
+// repoURL. It omits nil fields from the PATCH request so those fields remain
+// unchanged on GitHub. UpdatePullRequest returns an error when number is
+// non-positive or when both title and body are nil.
 func (f *Forge) UpdatePullRequest(ctx context.Context, repoURL string, number int, title, body *string) (*forge.PullRequest, error) {
 	if number <= 0 {
 		return nil, fmt.Errorf("invalid pull request number %d", number)

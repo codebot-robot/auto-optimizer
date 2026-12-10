@@ -29,8 +29,11 @@ import (
 
 var _ forge.PullRequestCommenter = (*Forge)(nil)
 
-// CreatePullRequestComment posts a top-level comment on a pull request when replyTo is 0,
-// or replies to the inline review comment identified by replyTo when positive.
+// CreatePullRequestComment posts body on pull request number in repoURL. It
+// posts a top-level comment when replyTo is 0 and replies to the inline review
+// comment with ID replyTo when replyTo is positive. CreatePullRequestComment
+// returns an error when number is non-positive, body is blank, or replyTo is
+// negative.
 func (f *Forge) CreatePullRequestComment(ctx context.Context, repoURL string, number int, body string, replyTo int64) (*forge.PullRequestComment, error) {
 	if number <= 0 {
 		return nil, fmt.Errorf("invalid pull request number %d", number)
