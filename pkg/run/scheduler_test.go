@@ -25,6 +25,7 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
 	"github.com/gke-labs/auto-optimizer/pkg/goals"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -1377,5 +1378,107 @@ func TestScheduler_GoalStatus(t *testing.T) {
 	tick("active")
 	if got, ok := scheduler.GoalStatus(repo.Key(), "daily-goal"); !ok || got.Status != "active" || !strings.Contains(got.Reason, "Pending") {
 		t.Errorf("GoalStatus(daily-goal) while active = %+v (ok=%v), want active Pending", got, ok)
+	}
+}
+
+func TestScheduler_EternalSessionWatchesOpenPR(t *testing.T) {
+	repo := &state.Repo{
+		URL: "https://github.com/gke-labs/example-repo", Host: "github.com",
+		Owner: "gke-labs", Name: "example-repo", DefaultBranch: "main",
+	}
+	goalRec := &state.GoalRecord{
+		Goal:       &goals.Goal{Name: "always-on", Body: "Continuously improve repo", Hash: "hash-v1", Schedule: "on-change", Eternal: true},
+		Hash:       "hash-v1",
+		BaseCommit: "commit-aaa",
+	}
+
+	cases := []struct {
+		name      string
+		phase     herorunv1alpha1.SessionPhase
+		waitFor   *herorunv1alpha1.SessionWaitFor
+		wantCount int
+	}{
+		{
+			name:      "already waiting on open PR",
+			phase:     herorunv1alpha1.SessionPhaseWaiting,
+			waitFor:   &herorunv1alpha1.SessionWaitFor{Messages: true, PullRequests: []herorunv1alpha1.PullRequestWait{{Repository: repo.URL, Number: 42}}},
+			wantCount: 0,
+		},
+		{
+			name:      "waiting without open PR injects idempotent wake-up",
+			phase:     herorunv1alpha1.SessionPhaseWaiting,
+			waitFor:   &herorunv1alpha1.SessionWaitFor{Messages: true, PullRequests: []herorunv1alpha1.PullRequestWait{{Repository: repo.URL, Number: 7}}},
+			wantCount: 1,
+		},
+		{
+			name:      "running session receives no wake-up",
+			phase:     herorunv1alpha1.SessionPhaseRunning,
+			wantCount: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := state.NewFileStore(t.TempDir())
+			if err := store.PutRepo(ctx, repo); err != nil {
+				t.Fatalf("PutRepo: %v", err)
+			}
+			if err := store.PutGoal(ctx, repo.Key(), goalRec); err != nil {
+				t.Fatalf("PutGoal: %v", err)
+			}
+
+			fakeForge := forge.NewFake()
+			fakeForge.SetPullRequests(repo.URL, []forge.PullRequest{
+				{Number: 42, Head: "auto-optimizer/always-on/20261030T120000Z-0001", State: "open", URL: repo.URL + "/pull/42"},
+			})
+			scheduler := newTestScheduler(t, SchedulerOptions{
+				Store:    store,
+				ForgeFor: func(string) (forge.Forge, error) { return fakeForge, nil },
+			})
+
+			runID := "20261030T120000Z-0001"
+			sessID := generateSessionID(runID)
+			putTestRun(t, ctx, scheduler.Orchestrator, &state.Run{
+				ID: runID, Repo: repo.Key(), GoalName: goalRec.Goal.Name, BaseCommit: goalRec.BaseCommit,
+				Phase: state.PhaseWorking, SessionID: sessID, Goal: goalRec.Goal,
+			})
+			createTestSession(t, ctx, scheduler.Orchestrator.kubeClient, &herorunv1alpha1.Session{
+				ObjectMeta: metav1.ObjectMeta{Name: sessID, Namespace: scheduler.Orchestrator.namespace(), UID: "sess-uid"},
+				Spec:       herorunv1alpha1.SessionSpec{RunID: runID, Repository: repo.URL},
+				Status:     herorunv1alpha1.SessionStatus{Phase: tc.phase, WaitFor: tc.waitFor},
+			})
+
+			// Tick twice to verify wake-up creation is idempotent.
+			for i := range 2 {
+				if err := scheduler.Tick(ctx); err != nil {
+					t.Fatalf("Tick %d: %v", i+1, err)
+				}
+			}
+
+			var msgs herorunv1alpha1.SessionMessageList
+			if err := scheduler.Orchestrator.kubeClient.List(ctx, &msgs); err != nil {
+				t.Fatalf("List SessionMessages: %v", err)
+			}
+			if len(msgs.Items) != tc.wantCount {
+				t.Fatalf("got %d SessionMessages, want %d", len(msgs.Items), tc.wantCount)
+			}
+			if tc.wantCount == 0 {
+				return
+			}
+
+			msg := msgs.Items[0]
+			if msg.Name != watchPRMessageName(sessID, 42) || msg.Spec.SessionName != sessID || msg.Spec.RunID != runID {
+				t.Errorf("unexpected SessionMessage identity: name=%q spec=%+v", msg.Name, msg.Spec)
+			}
+			if len(msg.OwnerReferences) != 1 || msg.OwnerReferences[0].UID != "sess-uid" {
+				t.Errorf("unexpected OwnerReferences: %+v", msg.OwnerReferences)
+			}
+			for _, want := range []string{"#42", "wait", "pull_requests"} {
+				if !strings.Contains(msg.Spec.Text, want) {
+					t.Errorf("wake-up message %q missing %q", msg.Spec.Text, want)
+				}
+			}
+		})
 	}
 }
