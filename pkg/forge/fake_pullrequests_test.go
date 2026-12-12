@@ -254,3 +254,56 @@ func TestFakeForge_CreatePullRequestComment(t *testing.T) {
 		t.Errorf("expected injected error, got %v", err)
 	}
 }
+
+func TestFakeForge_UpdatePullRequest(t *testing.T) {
+	ctx := t.Context()
+	f := NewFake()
+	repoURL := "https://github.com/gke-labs/test-repo"
+
+	pr, err := f.OpenPullRequest(ctx, repoURL, "ao/goal-1/run-1", "main", "Initial title", "Initial body")
+	if err != nil {
+		t.Fatalf("OpenPullRequest: %v", err)
+	}
+
+	newTitle := "Updated title"
+	updated, err := f.UpdatePullRequest(ctx, repoURL, pr.Number, &newTitle, nil)
+	if err != nil {
+		t.Fatalf("UpdatePullRequest title: %v", err)
+	}
+	if updated.Title != newTitle || updated.Body != "Initial body" || updated.UpdatedAt.IsZero() {
+		t.Errorf("unexpected PR after title update: %+v", updated)
+	}
+
+	newBody := "Updated body"
+	updated, err = f.UpdatePullRequest(ctx, repoURL, pr.Number, nil, &newBody)
+	if err != nil {
+		t.Fatalf("UpdatePullRequest body: %v", err)
+	}
+	if updated.Title != newTitle || updated.Body != newBody {
+		t.Errorf("unexpected PR after body update: %+v", updated)
+	}
+
+	got, err := f.GetPullRequest(ctx, repoURL, pr.Number)
+	if err != nil {
+		t.Fatalf("GetPullRequest: %v", err)
+	}
+	if got.Title != newTitle || got.Body != newBody || !got.UpdatedAt.Equal(updated.UpdatedAt) {
+		t.Errorf("GetPullRequest did not reflect update: %+v", got)
+	}
+
+	if _, err := f.UpdatePullRequest(ctx, repoURL, 0, &newTitle, nil); err == nil {
+		t.Error("expected error for non-positive PR number")
+	}
+	if _, err := f.UpdatePullRequest(ctx, repoURL, pr.Number, nil, nil); err == nil {
+		t.Error("expected error when both title and body are nil")
+	}
+	if _, err := f.UpdatePullRequest(ctx, repoURL, 999, &newTitle, nil); err == nil {
+		t.Error("expected error for unknown PR")
+	}
+
+	injected := errors.New("update failed")
+	f.SetUpdatePullRequestError(injected)
+	if _, err := f.UpdatePullRequest(ctx, repoURL, pr.Number, &newTitle, nil); !errors.Is(err, injected) {
+		t.Errorf("expected injected error, got %v", err)
+	}
+}
