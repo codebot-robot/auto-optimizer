@@ -17,7 +17,7 @@
 # It bundles the geminicli-toolbox binary and the Go toolchain on top
 # of a Debian base that provides build essentials for cgo and race detection.
 
-FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm AS build
 ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -26,7 +26,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -buildvcs=false -ldflags="-s -w" \
       -o /geminicli-toolbox ./cmd/geminicli-toolbox
 
-FROM golang:1.27.4-bookworm AS go-dist
+FROM golang:1.27.5-bookworm AS go-dist
 
 FROM debian:bookworm-slim
 RUN apt-get update \
