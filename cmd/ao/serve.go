@@ -585,6 +585,8 @@ func setupSessionController(
 		DefaultMaxTurns: opts.orchestrator.MaxTurns,
 		DefaultMaxDepth: opts.orchestrator.MaxSessionDepth,
 		MaxConcurrent:   max(opts.orchestrator.MaxConcurrentRuns*4, 16),
+		GitAuthor:       opts.git.Author,
+		VerifyTimeout:   opts.orchestrator.VerifyTimeout,
 	})
 	if err != nil {
 		return fmt.Errorf("initializing session controller: %w", err)
