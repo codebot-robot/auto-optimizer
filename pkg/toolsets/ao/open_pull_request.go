@@ -109,14 +109,26 @@ func (t *OpenPullRequestTool) Run(ctx context.Context, sandbox tools.Sandbox) (l
 		return llm.Message{}, errors.New("title is required")
 	}
 
+	if err := checkCleanWorkingTree(ctx, sandbox, "open_pull_request"); err != nil {
+		return llm.Message{}, err
+	}
+
+	content := "Pull request recorded. The control plane will review and push your changes."
+	return llm.Message{
+		Role:    "tool",
+		Content: &content,
+	}, session.ErrPullRequestRequested
+}
+
+func checkCleanWorkingTree(ctx context.Context, sandbox tools.Sandbox, toolName string) error {
 	if sandbox == nil {
-		return llm.Message{}, errors.New("sandbox is required")
+		return errors.New("sandbox is required")
 	}
 
 	git := session.NewGit(sandbox, "/workspace/repo")
 	entries, err := git.Status(ctx)
 	if err != nil {
-		return llm.Message{}, fmt.Errorf("git status: %w", err)
+		return fmt.Errorf("git status: %w", err)
 	}
 
 	if len(entries) > 0 {
@@ -127,18 +139,13 @@ func (t *OpenPullRequestTool) Run(ctx context.Context, sandbox tools.Sandbox) (l
 				break
 			}
 		}
-		msg := "the working tree has uncommitted changes; commit them with git, then call open_pull_request again"
+		msg := fmt.Sprintf("the working tree has uncommitted changes; commit them with git, then call %s again", toolName)
 		if len(paths) > 0 {
 			msg += ": " + strings.Join(paths, ", ")
 		}
-		return llm.Message{}, errors.New(msg)
+		return errors.New(msg)
 	}
-
-	content := "Pull request recorded. The control plane will review and push your changes."
-	return llm.Message{
-		Role:    "tool",
-		Content: &content,
-	}, session.ErrPullRequestRequested
+	return nil
 }
 
 func repoMatches(got, expected string) bool {

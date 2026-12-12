@@ -40,6 +40,15 @@ func (s *Sandbox) RunVerify(ctx context.Context, repoDir, command string, tailLi
 	if s == nil {
 		return nil, errors.New("sandbox is nil")
 	}
+	return RunVerify(ctx, s, repoDir, command, tailLines)
+}
+
+// RunVerify runs a goal's verify command in sb at repoDir and keeps the last
+// tailLines lines of combined stdout and stderr.
+func RunVerify(ctx context.Context, sb tools.Sandbox, repoDir, command string, tailLines int) (*VerifyResult, error) {
+	if sb == nil {
+		return nil, errors.New("sandbox is nil")
+	}
 
 	fullCmd := command
 	if repoDir != "" {
@@ -53,7 +62,7 @@ func (s *Sandbox) RunVerify(ctx context.Context, repoDir, command string, tailLi
 		Stderr:  tw,
 	}
 
-	res, err := s.ExecCommand(ctx, opts)
+	res, err := sb.ExecCommand(ctx, opts)
 	if err != nil {
 		if tail := tw.String(); tail != "" {
 			return &VerifyResult{Tail: tail}, err

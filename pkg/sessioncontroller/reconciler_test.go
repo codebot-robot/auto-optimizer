@@ -15,6 +15,7 @@
 package sessioncontroller
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	cryptorand "crypto/rand"
@@ -22,6 +23,9 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -3339,6 +3343,491 @@ func TestReconcile_CreatePullRequestComment(t *testing.T) {
 				)
 				if sawTool {
 					t.Error("create_pull_request_comment should not be registered")
+				}
+			})
+		}
+	})
+}
+
+type localRepoSandbox struct {
+	repoDir string
+}
+
+func (s *localRepoSandbox) ExecCommand(ctx context.Context, opts tools.ExecCommandOptions) (*tools.ExecCommandResult, error) {
+	args := make([]string, len(opts.Command))
+	for i, arg := range opts.Command {
+		args[i] = strings.ReplaceAll(arg, "/workspace/repo", s.repoDir)
+	}
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Stdin = opts.Stdin
+	var outBuf, errBuf bytes.Buffer
+	if opts.Stdout != nil {
+		cmd.Stdout = opts.Stdout
+	} else {
+		cmd.Stdout = &outBuf
+	}
+	if opts.Stderr != nil {
+		cmd.Stderr = opts.Stderr
+	} else {
+		cmd.Stderr = &errBuf
+	}
+	err := cmd.Run()
+	exitCode := 0
+	if err != nil {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			return nil, err
+		}
+		exitCode = ee.ExitCode()
+	}
+	return &tools.ExecCommandResult{
+		ExitCode: exitCode,
+		Stdout:   outBuf.String(),
+		Stderr:   errBuf.String(),
+	}, nil
+}
+
+func runGitAs(t *testing.T, dir, name, email string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME="+name,
+		"GIT_AUTHOR_EMAIL="+email,
+		"GIT_COMMITTER_NAME="+name,
+		"GIT_COMMITTER_EMAIL="+email,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	return runGitAs(t, dir, "Auto Optimizer", "ao@example.com", args...)
+}
+
+func initTestPRRepo(t *testing.T, branch string) (string, string, string, string) {
+	t.Helper()
+	bareDir := filepath.Join(t.TempDir(), "remote.git")
+	if err := os.MkdirAll(bareDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll bare: %v", err)
+	}
+	runGit(t, bareDir, "init", "--bare", "--initial-branch=main")
+	remoteURL := "file://" + bareDir
+
+	workDir := filepath.Join(t.TempDir(), "work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll work: %v", err)
+	}
+	runGit(t, workDir, "init", "--initial-branch=main")
+	runGit(t, workDir, "remote", "add", "origin", remoteURL)
+	if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	runGit(t, workDir, "add", ".")
+	runGit(t, workDir, "commit", "-m", "initial")
+	baseSHA := runGit(t, workDir, "rev-parse", "HEAD")
+	runGit(t, workDir, "push", "-u", "origin", "main")
+
+	runGit(t, workDir, "checkout", "-b", branch)
+	if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\n// v1\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile v1: %v", err)
+	}
+	runGit(t, workDir, "add", ".")
+	runGit(t, workDir, "commit", "-m", "v1")
+	runGit(t, workDir, "push", "-u", "origin", branch)
+	return remoteURL, bareDir, workDir, baseSHA
+}
+
+func TestReconcile_UpdatePullRequest(t *testing.T) {
+	const (
+		branch    = "auto-optimizer/goal/run-update"
+		gitAuthor = "Auto Optimizer <ao@example.com>"
+	)
+
+	runCase := func(
+		t *testing.T,
+		name, repoURL, runID, baseSHA, verifyCmd string,
+		workDir string,
+		allowPR bool,
+		forgeFor func(string) (forge.Forge, error),
+		stateStore state.Store,
+		handlers ...func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error),
+	) *testEnv {
+		t.Helper()
+		sess := pendingSession(name, herorunv1alpha1.SessionSpec{
+			RunID:            runID,
+			Repository:       repoURL,
+			AllowPullRequest: allowPR,
+			InitialPrompt:    "Update PR.",
+		})
+		objs := []client.Object{sess}
+		if runID != "" {
+			hr := &herorunv1alpha1.HeroRun{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "run-" + strings.ToLower(runID),
+					Namespace: "ao-sandboxes",
+				},
+				Spec: herorunv1alpha1.HeroRunSpec{
+					RunID:      runID,
+					Repository: repoURL,
+					Goal:       "goal",
+					BaseCommit: baseSHA,
+				},
+			}
+			if verifyCmd != "" {
+				hr.Spec.GoalDefinition = &herorunv1alpha1.GoalDefinition{Verify: verifyCmd}
+			}
+			objs = append(objs, hr)
+		}
+		fakeLLM := &scriptedLLM{handlers: handlers}
+		env := newTestEnv(t, fakeLLM, objs, func(o *Options) {
+			o.ForgeFor = forgeFor
+			o.StateStore = stateStore
+			o.GitAuthor = gitAuthor
+			if workDir != "" {
+				o.HarnessFactory = func(_ string) (*session.Harness, error) {
+					reg := tools.NewRegistry()
+					reg.Add(&tools.RunCommand{})
+					var runOpts session.RunOptions
+					runOpts.InitDefaults()
+					runOpts.ModelName = "default-model"
+					runOpts.SystemPrompt = "default system prompt"
+					h := session.NewHarness(fakeLLM, nil, reg, runOpts)
+					h.SetSandboxOverride(&localRepoSandbox{repoDir: workDir})
+					return h, nil
+				}
+			}
+		})
+		if _, err := env.reconciler.Reconcile(t.Context(), reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: sess.Name},
+		}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if got := env.getSession(t, sess.Name); got.Status.Phase != herorunv1alpha1.SessionPhaseSucceeded {
+			t.Fatalf("phase = %q (err=%q), want Succeeded", got.Status.Phase, got.Status.Error)
+		}
+		return env
+	}
+
+	captureTool := func(callID string, out *string) func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+		return func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+			for _, m := range req.Messages {
+				if m.Role == "tool" && m.ToolCallID == callID && m.Content != nil {
+					*out = *m.Content
+				}
+			}
+			return textReply("Done.")(ctx, req)
+		}
+	}
+
+	t.Run("fast-forward update pushes commits, updates PR metadata, and records events", func(t *testing.T) {
+		repoURL, bareDir, workDir, baseSHA := initTestPRRepo(t, branch)
+		if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\n// v2\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile v2: %v", err)
+		}
+		runGit(t, workDir, "add", ".")
+		runGit(t, workDir, "commit", "-m", "v2 follow-up")
+		wantTip := runGit(t, workDir, "rev-parse", "HEAD")
+
+		fakeForge := forge.NewFake()
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{
+			Number: 42, Title: "Old title", Body: "Old body",
+			Head: branch, Base: "main", State: "open", URL: repoURL + "/pull/42",
+		}})
+		stateStore := state.NewFileStore(t.TempDir())
+		repoKey, err := state.ParseRepoURL(repoURL)
+		if err != nil {
+			t.Fatalf("ParseRepoURL: %v", err)
+		}
+		if err := stateStore.PutRepo(t.Context(), &state.Repo{URL: repoURL, Host: repoKey.Host, Owner: repoKey.Owner, Name: repoKey.Name}); err != nil {
+			t.Fatalf("PutRepo: %v", err)
+		}
+
+		var toolResult string
+		runCase(t, "updateff", repoURL, "run-ff", baseSHA, "test -f main.go", workDir, true,
+			func(string) (forge.Forge, error) { return fakeForge, nil },
+			stateStore,
+			toolCallReply("call-upd", "update_pull_request", map[string]any{
+				"number": 42, "title": "New title", "body": "New body",
+			}),
+			captureTool("call-upd", &toolResult),
+		)
+
+		for _, want := range []string{"#42", repoURL + "/pull/42", wantTip, "wait"} {
+			if !strings.Contains(toolResult, want) {
+				t.Errorf("tool result = %q, want substring %q", toolResult, want)
+			}
+		}
+		if gotTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch); gotTip != wantTip {
+			t.Errorf("remote branch tip = %s, want %s", gotTip, wantTip)
+		}
+		details, err := fakeForge.GetPullRequest(t.Context(), repoURL, 42)
+		if err != nil {
+			t.Fatalf("GetPullRequest: %v", err)
+		}
+		if details.Title != "New title" || details.Body != "New body" {
+			t.Errorf("PR metadata = (%q, %q), want (%q, %q)", details.Title, details.Body, "New title", "New body")
+		}
+		events, err := stateStore.ReadEvents(t.Context(), repoKey, "run-ff")
+		if err != nil {
+			t.Fatalf("ReadEvents: %v", err)
+		}
+		var sawPushed, sawUpdated bool
+		for _, ev := range events {
+			if ev.Kind == "branch_pushed" {
+				sawPushed = true
+			}
+			if ev.Kind == "pull_request_updated" {
+				sawUpdated = true
+			}
+		}
+		if !sawPushed || !sawUpdated {
+			t.Errorf("events = %+v, want branch_pushed and pull_request_updated", events)
+		}
+	})
+
+	t.Run("force-with-lease update pushes amended commit", func(t *testing.T) {
+		repoURL, bareDir, workDir, baseSHA := initTestPRRepo(t, branch)
+		if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\n// amended\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		runGit(t, workDir, "add", ".")
+		runGit(t, workDir, "commit", "--amend", "-m", "v1 amended")
+		wantTip := runGit(t, workDir, "rev-parse", "HEAD")
+
+		fakeForge := forge.NewFake()
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{
+			Number: 42, Title: "Title", Head: branch, Base: "main", State: "open", URL: repoURL + "/pull/42",
+		}})
+
+		var toolResult string
+		runCase(t, "updateamend", repoURL, "run-amend", baseSHA, "", workDir, true,
+			func(string) (forge.Forge, error) { return fakeForge, nil },
+			nil,
+			toolCallReply("call-amend", "update_pull_request", map[string]any{"number": 42}),
+			captureTool("call-amend", &toolResult),
+		)
+		if gotTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch); gotTip != wantTip {
+			t.Errorf("remote branch tip = %s, want %s", gotTip, wantTip)
+		}
+		if !strings.Contains(toolResult, wantTip) {
+			t.Errorf("tool result = %q, want tip %s", toolResult, wantTip)
+		}
+	})
+
+	t.Run("rebase onto newer main commit by another author touching .goals/ succeeds", func(t *testing.T) {
+		repoURL, bareDir, workDir, baseSHA := initTestPRRepo(t, branch)
+
+		// Push a new human commit to main that modifies .goals/ and another file.
+		humanDir := filepath.Join(t.TempDir(), "human")
+		runGit(t, t.TempDir(), "clone", repoURL, humanDir)
+		runGit(t, humanDir, "checkout", "main")
+		if err := os.MkdirAll(filepath.Join(humanDir, ".goals"), 0o755); err != nil {
+			t.Fatalf("MkdirAll .goals: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(humanDir, ".goals", "goal.md"), []byte("upstream goal update\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile .goals: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(humanDir, "README.md"), []byte("upstream\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile README: %v", err)
+		}
+		runGitAs(t, humanDir, "Human Maintainer", "human@example.com", "add", ".")
+		runGitAs(t, humanDir, "Human Maintainer", "human@example.com", "commit", "-m", "upstream main change")
+		newMainSHA := runGit(t, humanDir, "rev-parse", "HEAD")
+		runGit(t, humanDir, "push", "origin", "main")
+
+		// Rebase the PR branch onto the new main in the sandbox.
+		runGit(t, workDir, "fetch", "origin", "main")
+		runGit(t, workDir, "rebase", "origin/main")
+		wantTip := runGit(t, workDir, "rev-parse", "HEAD")
+
+		fakeForge := forge.NewFake()
+		fakeForge.SetRefs(repoURL, map[string]string{"refs/heads/main": newMainSHA})
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{
+			Number: 42, Title: "Title", Head: branch, Base: "main", State: "open", URL: repoURL + "/pull/42",
+		}})
+
+		var toolResult string
+		runCase(t, "updaterebase", repoURL, "run-rebase", baseSHA, "", workDir, true,
+			func(string) (forge.Forge, error) { return fakeForge, nil },
+			nil,
+			toolCallReply("call-rebase", "update_pull_request", map[string]any{"number": 42}),
+			captureTool("call-rebase", &toolResult),
+		)
+		if gotTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch); gotTip != wantTip {
+			t.Errorf("remote branch tip = %s, want %s", gotTip, wantTip)
+		}
+		if !strings.Contains(toolResult, wantTip) {
+			t.Errorf("tool result = %q, want tip %s", toolResult, wantTip)
+		}
+	})
+
+	t.Run("metadata update error notes branch was already pushed", func(t *testing.T) {
+		repoURL, bareDir, workDir, baseSHA := initTestPRRepo(t, branch)
+		if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\n// v2\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile v2: %v", err)
+		}
+		runGit(t, workDir, "add", ".")
+		runGit(t, workDir, "commit", "-m", "v2")
+		wantTip := runGit(t, workDir, "rev-parse", "HEAD")
+
+		fakeForge := forge.NewFake()
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{
+			Number: 42, Title: "Old", Head: branch, Base: "main", State: "open",
+		}})
+		fakeForge.SetUpdatePullRequestError(errors.New("transient 502"))
+
+		var toolResult string
+		runCase(t, "updatemetaerr", repoURL, "run-metaerr", baseSHA, "", workDir, true,
+			func(string) (forge.Forge, error) { return fakeForge, nil },
+			nil,
+			toolCallReply("call-metaerr", "update_pull_request", map[string]any{"number": 42, "title": "New"}),
+			captureTool("call-metaerr", &toolResult),
+		)
+		if gotTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch); gotTip != wantTip {
+			t.Errorf("remote branch tip = %s, want %s", gotTip, wantTip)
+		}
+		for _, want := range []string{branch, wantTip, "was pushed", "transient 502"} {
+			if !strings.Contains(toolResult, want) {
+				t.Errorf("tool result = %q, want substring %q", toolResult, want)
+			}
+		}
+	})
+
+	t.Run("verification failure returns tool error without pushing", func(t *testing.T) {
+		repoURL, bareDir, workDir, baseSHA := initTestPRRepo(t, branch)
+		oldTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch)
+		if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\n// broken\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		runGit(t, workDir, "add", ".")
+		runGit(t, workDir, "commit", "-m", "broken")
+
+		fakeForge := forge.NewFake()
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{
+			Number: 42, Head: branch, Base: "main", State: "open",
+		}})
+
+		var toolResult string
+		runCase(t, "updateverifyfail", repoURL, "run-vfail", baseSHA, "echo test failed >&2; exit 1", workDir, true,
+			func(string) (forge.Forge, error) { return fakeForge, nil },
+			nil,
+			toolCallReply("call-vfail", "update_pull_request", map[string]any{"number": 42}),
+			captureTool("call-vfail", &toolResult),
+		)
+		if !strings.Contains(toolResult, "verify command failed") || !strings.Contains(toolResult, "test failed") {
+			t.Errorf("tool result = %q, want verify failure output", toolResult)
+		}
+		if gotTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch); gotTip != oldTip {
+			t.Errorf("remote branch moved to %s despite verify failure, want %s", gotTip, oldTip)
+		}
+	})
+
+	t.Run("refuses closed pull request", func(t *testing.T) {
+		repoURL, bareDir, workDir, baseSHA := initTestPRRepo(t, branch)
+		oldTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch)
+		fakeForge := forge.NewFake()
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{
+			Number: 43, Head: branch, Base: "main", State: "closed",
+		}})
+
+		var toolResult string
+		runCase(t, "updateclosed", repoURL, "run-closed", baseSHA, "", workDir, true,
+			func(string) (forge.Forge, error) { return fakeForge, nil },
+			nil,
+			toolCallReply("call-closed", "update_pull_request", map[string]any{"number": 43}),
+			captureTool("call-closed", &toolResult),
+		)
+		if !strings.Contains(toolResult, "refusing to update") || !strings.Contains(toolResult, "closed") {
+			t.Errorf("tool result = %q, want refusal for closed PR", toolResult)
+		}
+		if gotTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch); gotTip != oldTip {
+			t.Errorf("remote branch moved on closed PR")
+		}
+	})
+
+	t.Run("refuses non-auto-optimizer branch", func(t *testing.T) {
+		repoURL, _, workDir, baseSHA := initTestPRRepo(t, branch)
+		fakeForge := forge.NewFake()
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{
+			Number: 44, Head: "feature/human-branch", Base: "main", State: "open",
+		}})
+
+		var toolResult string
+		runCase(t, "updatehuman", repoURL, "run-human", baseSHA, "", workDir, true,
+			func(string) (forge.Forge, error) { return fakeForge, nil },
+			nil,
+			toolCallReply("call-human", "update_pull_request", map[string]any{"number": 44}),
+			captureTool("call-human", &toolResult),
+		)
+		if !strings.Contains(toolResult, "refusing to update") || !strings.Contains(toolResult, "auto-optimizer/") {
+			t.Errorf("tool result = %q, want refusal referencing auto-optimizer/", toolResult)
+		}
+	})
+
+	t.Run("refuses when .goals/ is modified", func(t *testing.T) {
+		repoURL, bareDir, workDir, baseSHA := initTestPRRepo(t, branch)
+		oldTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch)
+		if err := os.MkdirAll(filepath.Join(workDir, ".goals"), 0o755); err != nil {
+			t.Fatalf("MkdirAll .goals: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, ".goals", "goal.md"), []byte("tampered\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile .goals: %v", err)
+		}
+		runGit(t, workDir, "add", ".")
+		runGit(t, workDir, "commit", "-m", "modify goals")
+		// Even if an untrusted sandbox points local main and origin/main at the tampered commit,
+		// resolveUpdateBaseCommit must ignore sandbox refs and still refuse the .goals/ change.
+		tamperedSHA := runGit(t, workDir, "rev-parse", "HEAD")
+		runGit(t, workDir, "branch", "-f", "main", tamperedSHA)
+		runGit(t, workDir, "update-ref", "refs/remotes/origin/main", tamperedSHA)
+
+		fakeForge := forge.NewFake()
+		fakeForge.SetRefs(repoURL, map[string]string{"refs/heads/main": baseSHA})
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{
+			Number: 45, Head: branch, Base: "main", State: "open",
+		}})
+
+		var toolResult string
+		runCase(t, "updategoals", repoURL, "run-goals", baseSHA, "", workDir, true,
+			func(string) (forge.Forge, error) { return fakeForge, nil },
+			nil,
+			toolCallReply("call-goals", "update_pull_request", map[string]any{"number": 45}),
+			captureTool("call-goals", &toolResult),
+		)
+		if !strings.Contains(toolResult, ".goals/") {
+			t.Errorf("tool result = %q, want .goals/ refusal", toolResult)
+		}
+		if gotTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch); gotTip != oldTip {
+			t.Errorf("remote branch moved despite .goals/ modification: got %s, want %s", gotTip, oldTip)
+		}
+	})
+
+	t.Run("omitted when not allowed, standalone, or nil ForgeFor", func(t *testing.T) {
+		const repoURL = "https://github.com/gke-labs/test-repo"
+		for _, tc := range []struct {
+			name     string
+			runID    string
+			allowPR  bool
+			forgeFor func(string) (forge.Forge, error)
+		}{
+			{"standalone", "", true, func(string) (forge.Forge, error) { return forge.NewFake(), nil }},
+			{"noallowpr", "run-noallow", false, func(string) (forge.Forge, error) { return forge.NewFake(), nil }},
+			{"nilforge", "run-noforge", true, nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var sawTool bool
+				runCase(t, "upd"+tc.name, repoURL, tc.runID, "", "", "", tc.allowPR, tc.forgeFor, nil,
+					func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+						sawTool = slices.ContainsFunc(req.Tools, func(tl llm.Tool) bool { return tl.Function.Name == "update_pull_request" })
+						return textReply("Done.")(ctx, req)
+					},
+				)
+				if sawTool {
+					t.Error("update_pull_request should not be registered")
 				}
 			})
 		}

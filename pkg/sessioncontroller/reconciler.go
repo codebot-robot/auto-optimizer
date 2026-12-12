@@ -23,12 +23,14 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/go-git/go-git/v5/plumbing"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -60,6 +62,7 @@ const (
 	defaultMaxConcurrent  = 4
 	defaultMaxDepth       = 3
 	defaultPRPollInterval = forge.DefaultPRPollInterval
+	defaultVerifyTimeout  = 10 * time.Minute
 	cancelRequeueDelay    = time.Second
 	prEventsBufferSize    = 256
 	llmRetryInitialDelay  = 15 * time.Second
@@ -82,6 +85,8 @@ type Options struct {
 	DefaultMaxTurns int
 	DefaultMaxDepth int
 	MaxConcurrent   int
+	GitAuthor       string
+	VerifyTimeout   time.Duration
 	Clock           func() time.Time
 	EstimateCost    func(model string, messages []llm.Message) float64
 }
@@ -142,6 +147,9 @@ func NewReconciler(opts Options) (*Reconciler, error) {
 		} else {
 			opts.PRPollInterval = defaultPRPollInterval
 		}
+	}
+	if opts.VerifyTimeout <= 0 {
+		opts.VerifyTimeout = defaultVerifyTimeout
 	}
 	if opts.Clock == nil {
 		opts.Clock = time.Now
@@ -387,6 +395,11 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 					return r.createPullRequestComment(toolCtx, obj, number, body, replyTo)
 				}),
 			)
+			if obj.Spec.AllowPullRequest {
+				extra = append(extra, ao.NewUpdatePullRequestTool(func(toolCtx context.Context, sb tools.Sandbox, req ao.UpdatePullRequestRequest) (*ao.UpdatePullRequestResult, error) {
+					return r.updatePullRequest(toolCtx, obj, sb, req)
+				}))
+			}
 		}
 		harness = harness.WithMessageSource(func(msgCtx context.Context, s *session.Session) error {
 			return r.deliverPendingMessages(msgCtx, obj, s)
@@ -731,6 +744,206 @@ func (r *Reconciler) createPullRequestComment(ctx context.Context, obj *herorunv
 		return nil, fmt.Errorf("refusing to comment on pull request #%d: head branch %q does not start with %q", number, details.Head, managedPRHeadPrefix)
 	}
 	return commenter.CreatePullRequestComment(ctx, obj.Spec.Repository, number, body, replyTo)
+}
+
+func (r *Reconciler) updatePullRequest(ctx context.Context, obj *herorunv1alpha1.Session, sb tools.Sandbox, req ao.UpdatePullRequestRequest) (*ao.UpdatePullRequestResult, error) {
+	if !obj.Spec.AllowPullRequest {
+		return nil, errors.New("cannot call update_pull_request: pull requests are not enabled for this session")
+	}
+	f, err := r.forgeForSession(obj, "update_pull_request")
+	if err != nil {
+		return nil, err
+	}
+	reader, ok := f.(forge.PullRequestReader)
+	if !ok {
+		return nil, fmt.Errorf("forge for %s does not support reading pull requests", obj.Spec.Repository)
+	}
+	var updater forge.PullRequestUpdater
+	if req.Title != nil || req.Body != nil {
+		updater, ok = f.(forge.PullRequestUpdater)
+		if !ok {
+			return nil, fmt.Errorf("forge for %s does not support updating pull requests", obj.Spec.Repository)
+		}
+	}
+	details, err := reader.GetPullRequest(ctx, obj.Spec.Repository, req.Number)
+	if err != nil {
+		return nil, err
+	}
+	if details == nil {
+		return nil, fmt.Errorf("pull request #%d returned no details", req.Number)
+	}
+	if !strings.EqualFold(strings.TrimSpace(details.State), "open") {
+		return nil, fmt.Errorf("refusing to update pull request #%d: state is %q, want \"open\"", req.Number, details.State)
+	}
+	if !strings.HasPrefix(details.Head, managedPRHeadPrefix) {
+		return nil, fmt.Errorf("refusing to update pull request #%d: head branch %q does not start with %q", req.Number, details.Head, managedPRHeadPrefix)
+	}
+
+	hr, err := r.getHeroRunForSession(ctx, obj)
+	if err != nil {
+		return nil, err
+	}
+	if hr.Spec.GoalDefinition != nil && hr.Spec.GoalDefinition.Verify != "" {
+		if err := r.runGoalVerify(ctx, sb, hr.Spec.GoalDefinition.Verify); err != nil {
+			return nil, err
+		}
+	}
+
+	tip, err := r.exportAndPushUpdate(ctx, obj, sb, f, details.Head, details.Base, hr.Spec.BaseCommit, req.Number)
+	if err != nil {
+		return nil, err
+	}
+	r.appendRunEvent(ctx, obj, "branch_pushed", fmt.Sprintf("Pushed branch %s with tip %s", details.Head, tip), map[string]any{
+		"branch": details.Head, "tip": tip, "number": req.Number,
+	})
+
+	prURL := details.URL
+	if updater != nil {
+		updated, err := updater.UpdatePullRequest(ctx, obj.Spec.Repository, req.Number, req.Title, req.Body)
+		if err != nil {
+			return nil, fmt.Errorf("branch %s was pushed at %s, but updating pull request #%d metadata failed (retrying update_pull_request is safe): %w", details.Head, tip, req.Number, err)
+		}
+		if updated != nil && updated.URL != "" {
+			prURL = updated.URL
+		}
+	}
+
+	updateMsg := fmt.Sprintf("Updated pull request #%d", req.Number)
+	if prURL != "" {
+		updateMsg = fmt.Sprintf("Updated pull request #%d (%s)", req.Number, prURL)
+	}
+	r.appendRunEvent(ctx, obj, "pull_request_updated", updateMsg, map[string]any{
+		"number": req.Number, "url": prURL, "branch": details.Head, "tip": tip,
+	})
+	return &ao.UpdatePullRequestResult{Number: req.Number, URL: prURL, Branch: details.Head, HeadSHA: tip}, nil
+}
+
+func (r *Reconciler) runGoalVerify(ctx context.Context, sb tools.Sandbox, verifyCmd string) error {
+	verifyCtx, cancel := context.WithTimeout(ctx, r.opts.VerifyTimeout)
+	res, err := session.RunVerify(verifyCtx, sb, "/workspace/repo", verifyCmd, 50)
+	timedOut := errors.Is(err, context.DeadlineExceeded) || verifyCtx.Err() == context.DeadlineExceeded || status.Code(err) == codes.DeadlineExceeded
+	cancel()
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if timedOut {
+			if res != nil && res.Tail != "" {
+				return fmt.Errorf("verify command timed out after %s:\n%s", r.opts.VerifyTimeout, res.Tail)
+			}
+			return fmt.Errorf("verify command timed out after %s", r.opts.VerifyTimeout)
+		}
+		return fmt.Errorf("running verify command: %w", err)
+	}
+	if res.ExitCode != 0 {
+		if res.Tail != "" {
+			return fmt.Errorf("verify command failed with exit code %d:\n%s", res.ExitCode, res.Tail)
+		}
+		return fmt.Errorf("verify command failed with exit code %d", res.ExitCode)
+	}
+	return nil
+}
+
+func (r *Reconciler) exportAndPushUpdate(ctx context.Context, obj *herorunv1alpha1.Session, sb tools.Sandbox, f forge.Forge, branch, prBase, runBase string, prNumber int) (string, error) {
+	baseCommit := resolveUpdateBaseCommit(ctx, sb, f, obj.Spec.Repository, prBase, runBase)
+	destDir, err := os.MkdirTemp("", "ao-export-*")
+	if err != nil {
+		return "", fmt.Errorf("creating temp dir for export: %w", err)
+	}
+	defer func() {
+		if rmErr := os.RemoveAll(destDir); rmErr != nil {
+			scoped.Log(ctx).V(2).Info("failed to remove temp export dir", "dir", destDir, "error", rmErr)
+		}
+	}()
+
+	exportRes, err := session.ExportCommits(ctx, sb, session.ExportOptions{
+		RepoDir:        "/workspace/repo",
+		Base:           baseCommit,
+		DestDir:        destDir,
+		ExpectedAuthor: r.opts.GitAuthor,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	packFile, err := os.Open(exportRes.PackfilePath)
+	if err != nil {
+		return "", fmt.Errorf("opening packfile: %w", err)
+	}
+	defer func() {
+		if closeErr := packFile.Close(); closeErr != nil {
+			scoped.Log(ctx).V(2).Info("failed to close packfile", "error", closeErr)
+		}
+	}()
+
+	var creds forge.PushCredentialer
+	if c, ok := f.(forge.PushCredentialer); ok {
+		creds = c
+	}
+	if pushErr := forge.PushPackfile(ctx, forge.PushPackfileOptions{
+		RemoteURL:      obj.Spec.Repository,
+		Branch:         branch,
+		Tip:            plumbing.NewHash(exportRes.Tip),
+		Base:           plumbing.NewHash(baseCommit),
+		Packfile:       packFile,
+		Credentials:    creds,
+		ForceWithLease: true,
+	}); pushErr != nil {
+		if errors.Is(pushErr, forge.ErrBranchMoved) {
+			return "", fmt.Errorf("pull request #%d branch %q moved concurrently on remote; fetch and rebase before retrying: %w", prNumber, branch, pushErr)
+		}
+		return "", fmt.Errorf("pushing branch %s: %w", branch, pushErr)
+	}
+	return exportRes.Tip, nil
+}
+
+func (r *Reconciler) getHeroRunForSession(ctx context.Context, obj *herorunv1alpha1.Session) (*herorunv1alpha1.HeroRun, error) {
+	hrName := cmp.Or(obj.Spec.HeroRunName, fmt.Sprintf("run-%s", strings.ToLower(obj.Spec.RunID)))
+	var hr herorunv1alpha1.HeroRun
+	if err := r.opts.Client.Get(ctx, client.ObjectKey{Namespace: obj.Namespace, Name: hrName}, &hr); err != nil {
+		return nil, fmt.Errorf("getting HeroRun %s: %w", hrName, err)
+	}
+	return &hr, nil
+}
+
+// resolveUpdateBaseCommit computes the merge-base against the control-plane-known
+// remote tip of prBase, falling back to the HeroRun's BaseCommit. It never trusts
+// mutable sandbox-local refs such as main or origin/<prBase>.
+func resolveUpdateBaseCommit(ctx context.Context, sb tools.Sandbox, f forge.Forge, repoURL, prBase, runBase string) string {
+	if prBase != "" {
+		refs, err := f.ListRefs(ctx, repoURL)
+		if err != nil {
+			scoped.Log(ctx).V(2).Info("listing remote refs failed; falling back to run base commit", "repo", repoURL, "error", err)
+		} else if sha := refs["refs/heads/"+prBase]; sha != "" {
+			res, err := session.NewGit(sb, "/workspace/repo").Run(ctx, "merge-base", sha, "HEAD")
+			if err != nil {
+				scoped.Log(ctx).V(2).Info("git merge-base against remote base failed; falling back to run base commit", "ref", sha, "error", err)
+			} else if mb := strings.TrimSpace(res.Stdout); mb != "" {
+				return mb
+			}
+		}
+	}
+	return runBase
+}
+
+func (r *Reconciler) appendRunEvent(ctx context.Context, obj *herorunv1alpha1.Session, kind, message string, data any) {
+	if r.opts.StateStore == nil || obj.Spec.Repository == "" {
+		return
+	}
+	repoKey, err := state.ParseRepoURL(obj.Spec.Repository)
+	if err != nil {
+		scoped.Log(ctx).Error(err, "failed to parse repository for run event", "run", obj.Spec.RunID, "kind", kind)
+		return
+	}
+	if err := r.opts.StateStore.AppendEvent(ctx, repoKey, obj.Spec.RunID, state.Event{
+		Time:    r.opts.Clock().UTC(),
+		Phase:   state.PhaseWorking,
+		Kind:    kind,
+		Message: message,
+		Data:    data,
+	}); err != nil {
+		scoped.Log(ctx).Error(err, "failed to append run event", "run", obj.Spec.RunID, "kind", kind)
+	}
 }
 
 func buildWaitFor(now time.Time, obj *herorunv1alpha1.Session, req ao.WaitRequest) (*herorunv1alpha1.SessionWaitFor, bool, error) {

@@ -60,7 +60,21 @@ var (
 // when ExpectedAuthor is set, and streams a git packfile containing all objects
 // between Base and HEAD to a local file in DestDir.
 func (s *Sandbox) ExportCommits(ctx context.Context, opts ExportOptions) (*ExportResult, error) {
+	if s == nil {
+		return nil, errors.New("sandbox is required")
+	}
+	return ExportCommits(ctx, s, opts)
+}
+
+// ExportCommits verifies that there are no uncommitted changes, checks that
+// changes against Base exist and do not touch .goals/, verifies commit authors
+// when ExpectedAuthor is set, and streams a git packfile containing all objects
+// between Base and HEAD to a local file in DestDir.
+func ExportCommits(ctx context.Context, sb tools.Sandbox, opts ExportOptions) (*ExportResult, error) {
 	log := scoped.Log(ctx)
+	if sb == nil {
+		return nil, errors.New("sandbox is required")
+	}
 	repoDir := opts.RepoDir
 	if repoDir == "" {
 		repoDir = "/workspace/repo"
@@ -72,7 +86,7 @@ func (s *Sandbox) ExportCommits(ctx context.Context, opts ExportOptions) (*Expor
 		return nil, errors.New("destination directory is required")
 	}
 
-	git := s.Git(repoDir)
+	git := NewGit(sb, repoDir)
 
 	// 1. Verify there are no uncommitted changes.
 	status, err := git.Status(ctx)
