@@ -3387,14 +3387,14 @@ func (s *localRepoSandbox) ExecCommand(ctx context.Context, opts tools.ExecComma
 	}, nil
 }
 
-func runGit(t *testing.T, dir string, args ...string) string {
+func runGitAs(t *testing.T, dir, name, email string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 	cmd.Env = append(os.Environ(),
-		"GIT_AUTHOR_NAME=Auto Optimizer",
-		"GIT_AUTHOR_EMAIL=ao@example.com",
-		"GIT_COMMITTER_NAME=Auto Optimizer",
-		"GIT_COMMITTER_EMAIL=ao@example.com",
+		"GIT_AUTHOR_NAME="+name,
+		"GIT_AUTHOR_EMAIL="+email,
+		"GIT_COMMITTER_NAME="+name,
+		"GIT_COMMITTER_EMAIL="+email,
 	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -3403,16 +3403,21 @@ func runGit(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func initTestPRRepo(t *testing.T, branch string) (remoteURL, bareDir, workDir, baseSHA string) {
+func runGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	bareDir = filepath.Join(t.TempDir(), "remote.git")
+	return runGitAs(t, dir, "Auto Optimizer", "ao@example.com", args...)
+}
+
+func initTestPRRepo(t *testing.T, branch string) (string, string, string, string) {
+	t.Helper()
+	bareDir := filepath.Join(t.TempDir(), "remote.git")
 	if err := os.MkdirAll(bareDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll bare: %v", err)
 	}
 	runGit(t, bareDir, "init", "--bare", "--initial-branch=main")
-	remoteURL = "file://" + bareDir
+	remoteURL := "file://" + bareDir
 
-	workDir = filepath.Join(t.TempDir(), "work")
+	workDir := filepath.Join(t.TempDir(), "work")
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll work: %v", err)
 	}
@@ -3423,7 +3428,7 @@ func initTestPRRepo(t *testing.T, branch string) (remoteURL, bareDir, workDir, b
 	}
 	runGit(t, workDir, "add", ".")
 	runGit(t, workDir, "commit", "-m", "initial")
-	baseSHA = runGit(t, workDir, "rev-parse", "HEAD")
+	baseSHA := runGit(t, workDir, "rev-parse", "HEAD")
 	runGit(t, workDir, "push", "-u", "origin", "main")
 
 	runGit(t, workDir, "checkout", "-b", branch)
@@ -3613,6 +3618,85 @@ func TestReconcile_UpdatePullRequest(t *testing.T) {
 		}
 	})
 
+	t.Run("rebase onto newer main commit by another author touching .goals/ succeeds", func(t *testing.T) {
+		repoURL, bareDir, workDir, baseSHA := initTestPRRepo(t, branch)
+
+		// Push a new human commit to main that modifies .goals/ and another file.
+		humanDir := filepath.Join(t.TempDir(), "human")
+		runGit(t, t.TempDir(), "clone", repoURL, humanDir)
+		runGit(t, humanDir, "checkout", "main")
+		if err := os.MkdirAll(filepath.Join(humanDir, ".goals"), 0o755); err != nil {
+			t.Fatalf("MkdirAll .goals: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(humanDir, ".goals", "goal.md"), []byte("upstream goal update\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile .goals: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(humanDir, "README.md"), []byte("upstream\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile README: %v", err)
+		}
+		runGitAs(t, humanDir, "Human Maintainer", "human@example.com", "add", ".")
+		runGitAs(t, humanDir, "Human Maintainer", "human@example.com", "commit", "-m", "upstream main change")
+		newMainSHA := runGit(t, humanDir, "rev-parse", "HEAD")
+		runGit(t, humanDir, "push", "origin", "main")
+
+		// Rebase the PR branch onto the new main in the sandbox.
+		runGit(t, workDir, "fetch", "origin", "main")
+		runGit(t, workDir, "rebase", "origin/main")
+		wantTip := runGit(t, workDir, "rev-parse", "HEAD")
+
+		fakeForge := forge.NewFake()
+		fakeForge.SetRefs(repoURL, map[string]string{"refs/heads/main": newMainSHA})
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{
+			Number: 42, Title: "Title", Head: branch, Base: "main", State: "open", URL: repoURL + "/pull/42",
+		}})
+
+		var toolResult string
+		runCase(t, "updaterebase", repoURL, "run-rebase", baseSHA, "", workDir, true,
+			func(string) (forge.Forge, error) { return fakeForge, nil },
+			nil,
+			toolCallReply("call-rebase", "update_pull_request", map[string]any{"number": 42}),
+			captureTool("call-rebase", &toolResult),
+		)
+		if gotTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch); gotTip != wantTip {
+			t.Errorf("remote branch tip = %s, want %s", gotTip, wantTip)
+		}
+		if !strings.Contains(toolResult, wantTip) {
+			t.Errorf("tool result = %q, want tip %s", toolResult, wantTip)
+		}
+	})
+
+	t.Run("metadata update error notes branch was already pushed", func(t *testing.T) {
+		repoURL, bareDir, workDir, baseSHA := initTestPRRepo(t, branch)
+		if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\n// v2\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile v2: %v", err)
+		}
+		runGit(t, workDir, "add", ".")
+		runGit(t, workDir, "commit", "-m", "v2")
+		wantTip := runGit(t, workDir, "rev-parse", "HEAD")
+
+		fakeForge := forge.NewFake()
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{
+			Number: 42, Title: "Old", Head: branch, Base: "main", State: "open",
+		}})
+		fakeForge.SetUpdatePullRequestError(errors.New("transient 502"))
+
+		var toolResult string
+		runCase(t, "updatemetaerr", repoURL, "run-metaerr", baseSHA, "", workDir, true,
+			func(string) (forge.Forge, error) { return fakeForge, nil },
+			nil,
+			toolCallReply("call-metaerr", "update_pull_request", map[string]any{"number": 42, "title": "New"}),
+			captureTool("call-metaerr", &toolResult),
+		)
+		if gotTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch); gotTip != wantTip {
+			t.Errorf("remote branch tip = %s, want %s", gotTip, wantTip)
+		}
+		for _, want := range []string{branch, wantTip, "was pushed", "transient 502"} {
+			if !strings.Contains(toolResult, want) {
+				t.Errorf("tool result = %q, want substring %q", toolResult, want)
+			}
+		}
+	})
+
 	t.Run("verification failure returns tool error without pushing", func(t *testing.T) {
 		repoURL, bareDir, workDir, baseSHA := initTestPRRepo(t, branch)
 		oldTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch)
@@ -3695,8 +3779,14 @@ func TestReconcile_UpdatePullRequest(t *testing.T) {
 		}
 		runGit(t, workDir, "add", ".")
 		runGit(t, workDir, "commit", "-m", "modify goals")
+		// Even if an untrusted sandbox points local main and origin/main at the tampered commit,
+		// resolveUpdateBaseCommit must ignore sandbox refs and still refuse the .goals/ change.
+		tamperedSHA := runGit(t, workDir, "rev-parse", "HEAD")
+		runGit(t, workDir, "branch", "-f", "main", tamperedSHA)
+		runGit(t, workDir, "update-ref", "refs/remotes/origin/main", tamperedSHA)
 
 		fakeForge := forge.NewFake()
+		fakeForge.SetRefs(repoURL, map[string]string{"refs/heads/main": baseSHA})
 		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{
 			Number: 45, Head: branch, Base: "main", State: "open",
 		}})

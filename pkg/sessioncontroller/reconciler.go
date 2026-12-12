@@ -784,34 +784,71 @@ func (r *Reconciler) updatePullRequest(ctx context.Context, obj *herorunv1alpha1
 		return nil, err
 	}
 	if hr.Spec.GoalDefinition != nil && hr.Spec.GoalDefinition.Verify != "" {
-		verifyCtx, cancel := context.WithTimeout(ctx, r.opts.VerifyTimeout)
-		res, verifyErr := session.RunVerify(verifyCtx, sb, "/workspace/repo", hr.Spec.GoalDefinition.Verify, 50)
-		timedOut := errors.Is(verifyErr, context.DeadlineExceeded) || verifyCtx.Err() == context.DeadlineExceeded || status.Code(verifyErr) == codes.DeadlineExceeded
-		cancel()
-		if verifyErr != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if timedOut {
-				if res != nil && res.Tail != "" {
-					return nil, fmt.Errorf("verify command timed out after %s:\n%s", r.opts.VerifyTimeout, res.Tail)
-				}
-				return nil, fmt.Errorf("verify command timed out after %s", r.opts.VerifyTimeout)
-			}
-			return nil, fmt.Errorf("running verify command: %w", verifyErr)
-		}
-		if res.ExitCode != 0 {
-			if res.Tail != "" {
-				return nil, fmt.Errorf("verify command failed with exit code %d:\n%s", res.ExitCode, res.Tail)
-			}
-			return nil, fmt.Errorf("verify command failed with exit code %d", res.ExitCode)
+		if err := r.runGoalVerify(ctx, sb, hr.Spec.GoalDefinition.Verify); err != nil {
+			return nil, err
 		}
 	}
 
-	baseCommit := resolveUpdateBaseCommit(ctx, sb, f, obj.Spec.Repository, details.Base, hr.Spec.BaseCommit)
+	tip, err := r.exportAndPushUpdate(ctx, obj, sb, f, details.Head, details.Base, hr.Spec.BaseCommit, req.Number)
+	if err != nil {
+		return nil, err
+	}
+	r.appendRunEvent(ctx, obj, "branch_pushed", fmt.Sprintf("Pushed branch %s with tip %s", details.Head, tip), map[string]any{
+		"branch": details.Head, "tip": tip, "number": req.Number,
+	})
+
+	prURL := details.URL
+	if updater != nil {
+		updated, err := updater.UpdatePullRequest(ctx, obj.Spec.Repository, req.Number, req.Title, req.Body)
+		if err != nil {
+			return nil, fmt.Errorf("branch %s was pushed at %s, but updating pull request #%d metadata failed (retrying update_pull_request is safe): %w", details.Head, tip, req.Number, err)
+		}
+		if updated != nil && updated.URL != "" {
+			prURL = updated.URL
+		}
+	}
+
+	updateMsg := fmt.Sprintf("Updated pull request #%d", req.Number)
+	if prURL != "" {
+		updateMsg = fmt.Sprintf("Updated pull request #%d (%s)", req.Number, prURL)
+	}
+	r.appendRunEvent(ctx, obj, "pull_request_updated", updateMsg, map[string]any{
+		"number": req.Number, "url": prURL, "branch": details.Head, "tip": tip,
+	})
+	return &ao.UpdatePullRequestResult{Number: req.Number, URL: prURL, Branch: details.Head, HeadSHA: tip}, nil
+}
+
+func (r *Reconciler) runGoalVerify(ctx context.Context, sb tools.Sandbox, verifyCmd string) error {
+	verifyCtx, cancel := context.WithTimeout(ctx, r.opts.VerifyTimeout)
+	res, err := session.RunVerify(verifyCtx, sb, "/workspace/repo", verifyCmd, 50)
+	timedOut := errors.Is(err, context.DeadlineExceeded) || verifyCtx.Err() == context.DeadlineExceeded || status.Code(err) == codes.DeadlineExceeded
+	cancel()
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if timedOut {
+			if res != nil && res.Tail != "" {
+				return fmt.Errorf("verify command timed out after %s:\n%s", r.opts.VerifyTimeout, res.Tail)
+			}
+			return fmt.Errorf("verify command timed out after %s", r.opts.VerifyTimeout)
+		}
+		return fmt.Errorf("running verify command: %w", err)
+	}
+	if res.ExitCode != 0 {
+		if res.Tail != "" {
+			return fmt.Errorf("verify command failed with exit code %d:\n%s", res.ExitCode, res.Tail)
+		}
+		return fmt.Errorf("verify command failed with exit code %d", res.ExitCode)
+	}
+	return nil
+}
+
+func (r *Reconciler) exportAndPushUpdate(ctx context.Context, obj *herorunv1alpha1.Session, sb tools.Sandbox, f forge.Forge, branch, prBase, runBase string, prNumber int) (string, error) {
+	baseCommit := resolveUpdateBaseCommit(ctx, sb, f, obj.Spec.Repository, prBase, runBase)
 	destDir, err := os.MkdirTemp("", "ao-export-*")
 	if err != nil {
-		return nil, fmt.Errorf("creating temp dir for export: %w", err)
+		return "", fmt.Errorf("creating temp dir for export: %w", err)
 	}
 	defer func() {
 		if rmErr := os.RemoveAll(destDir); rmErr != nil {
@@ -826,12 +863,12 @@ func (r *Reconciler) updatePullRequest(ctx context.Context, obj *herorunv1alpha1
 		ExpectedAuthor: r.opts.GitAuthor,
 	})
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 
 	packFile, err := os.Open(exportRes.PackfilePath)
 	if err != nil {
-		return nil, fmt.Errorf("opening packfile: %w", err)
+		return "", fmt.Errorf("opening packfile: %w", err)
 	}
 	defer func() {
 		if closeErr := packFile.Close(); closeErr != nil {
@@ -845,7 +882,7 @@ func (r *Reconciler) updatePullRequest(ctx context.Context, obj *herorunv1alpha1
 	}
 	if pushErr := forge.PushPackfile(ctx, forge.PushPackfileOptions{
 		RemoteURL:      obj.Spec.Repository,
-		Branch:         details.Head,
+		Branch:         branch,
 		Tip:            plumbing.NewHash(exportRes.Tip),
 		Base:           plumbing.NewHash(baseCommit),
 		Packfile:       packFile,
@@ -853,45 +890,11 @@ func (r *Reconciler) updatePullRequest(ctx context.Context, obj *herorunv1alpha1
 		ForceWithLease: true,
 	}); pushErr != nil {
 		if errors.Is(pushErr, forge.ErrBranchMoved) {
-			return nil, fmt.Errorf("pull request #%d branch %q moved concurrently on remote; fetch and rebase before retrying: %w", req.Number, details.Head, pushErr)
+			return "", fmt.Errorf("pull request #%d branch %q moved concurrently on remote; fetch and rebase before retrying: %w", prNumber, branch, pushErr)
 		}
-		return nil, fmt.Errorf("pushing branch %s: %w", details.Head, pushErr)
+		return "", fmt.Errorf("pushing branch %s: %w", branch, pushErr)
 	}
-
-	r.appendRunEvent(ctx, obj, "branch_pushed", fmt.Sprintf("Pushed branch %s with tip %s", details.Head, exportRes.Tip), map[string]any{
-		"branch": details.Head,
-		"tip":    exportRes.Tip,
-		"number": req.Number,
-	})
-
-	prURL := details.URL
-	if updater != nil {
-		updated, err := updater.UpdatePullRequest(ctx, obj.Spec.Repository, req.Number, req.Title, req.Body)
-		if err != nil {
-			return nil, fmt.Errorf("updating pull request #%d metadata: %w", req.Number, err)
-		}
-		if updated != nil && updated.URL != "" {
-			prURL = updated.URL
-		}
-	}
-
-	updateMsg := fmt.Sprintf("Updated pull request #%d", req.Number)
-	if prURL != "" {
-		updateMsg = fmt.Sprintf("Updated pull request #%d (%s)", req.Number, prURL)
-	}
-	r.appendRunEvent(ctx, obj, "pull_request_updated", updateMsg, map[string]any{
-		"number": req.Number,
-		"url":    prURL,
-		"branch": details.Head,
-		"tip":    exportRes.Tip,
-	})
-
-	return &ao.UpdatePullRequestResult{
-		Number:  req.Number,
-		URL:     prURL,
-		Branch:  details.Head,
-		HeadSHA: exportRes.Tip,
-	}, nil
+	return exportRes.Tip, nil
 }
 
 func (r *Reconciler) getHeroRunForSession(ctx context.Context, obj *herorunv1alpha1.Session) (*herorunv1alpha1.HeroRun, error) {
@@ -903,33 +906,21 @@ func (r *Reconciler) getHeroRunForSession(ctx context.Context, obj *herorunv1alp
 	return &hr, nil
 }
 
+// resolveUpdateBaseCommit computes the merge-base against the control-plane-known
+// remote tip of prBase, falling back to the HeroRun's BaseCommit. It never trusts
+// mutable sandbox-local refs such as main or origin/<prBase>.
 func resolveUpdateBaseCommit(ctx context.Context, sb tools.Sandbox, f forge.Forge, repoURL, prBase, runBase string) string {
-	git := session.NewGit(sb, "/workspace/repo")
-	mergeBase := func(ref string) string {
-		if ref == "" {
-			return ""
-		}
-		res, err := git.Run(ctx, "merge-base", ref, "HEAD")
-		if err != nil {
-			scoped.Log(ctx).V(2).Info("git merge-base failed", "ref", ref, "error", err)
-			return ""
-		}
-		return strings.TrimSpace(res.Stdout)
-	}
 	if prBase != "" {
 		refs, err := f.ListRefs(ctx, repoURL)
 		if err != nil {
-			scoped.Log(ctx).V(2).Info("listing remote refs failed; falling back to local refs", "repo", repoURL, "error", err)
+			scoped.Log(ctx).V(2).Info("listing remote refs failed; falling back to run base commit", "repo", repoURL, "error", err)
 		} else if sha := refs["refs/heads/"+prBase]; sha != "" {
-			if mb := mergeBase(sha); mb != "" {
+			res, err := session.NewGit(sb, "/workspace/repo").Run(ctx, "merge-base", sha, "HEAD")
+			if err != nil {
+				scoped.Log(ctx).V(2).Info("git merge-base against remote base failed; falling back to run base commit", "ref", sha, "error", err)
+			} else if mb := strings.TrimSpace(res.Stdout); mb != "" {
 				return mb
 			}
-		}
-		if mb := mergeBase("origin/" + prBase); mb != "" {
-			return mb
-		}
-		if mb := mergeBase(prBase); mb != "" {
-			return mb
 		}
 	}
 	return runBase

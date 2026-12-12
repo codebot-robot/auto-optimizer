@@ -16,6 +16,7 @@ package ao
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -60,6 +61,25 @@ func NewUpdatePullRequestTool(update UpdatePullRequestFunc) *UpdatePullRequestTo
 	return &UpdatePullRequestTool{update: update}
 }
 
+// UnmarshalJSON decodes tool arguments into a zero-initialized struct so
+// omitted optional fields from prior calls are cleared while preserving fields
+// across dead-sandbox retries of Run.
+func (t *UpdatePullRequestTool) UnmarshalJSON(data []byte) error {
+	type args struct {
+		Number int     `json:"number"`
+		Title  *string `json:"title,omitempty"`
+		Body   *string `json:"body,omitempty"`
+	}
+	var a args
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	t.Number = a.Number
+	t.Title = a.Title
+	t.Body = a.Body
+	return nil
+}
+
 // Schema implements tools.Tool.
 func (t *UpdatePullRequestTool) Schema() llm.Tool {
 	return llm.Tool{
@@ -99,7 +119,6 @@ func (t *UpdatePullRequestTool) Run(ctx context.Context, sandbox tools.Sandbox) 
 		Title:  t.Title,
 		Body:   t.Body,
 	}
-	t.Number, t.Title, t.Body = 0, nil, nil
 
 	if t.update == nil {
 		return llm.Message{}, errors.New("cannot call update_pull_request: session belongs to no run")
