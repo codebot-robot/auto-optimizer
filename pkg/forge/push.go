@@ -59,11 +59,12 @@ func (e *BranchMovedError) Unwrap() error {
 
 // PushPackfileOptions configures a packfile push operation.
 type PushPackfileOptions struct {
-	RemoteURL   string
-	Branch      string        // for example auto-optimizer/<goal>/<run-id>
-	Tip, Base   plumbing.Hash // Tip must be reachable to Base through the packfile's commits
-	Packfile    io.Reader
-	Credentials PushCredentialer // may be nil for unauthenticated remotes
+	RemoteURL      string
+	Branch         string        // for example auto-optimizer/<goal>/<run-id>
+	Tip, Base      plumbing.Hash // Tip must reach Base through the packfile's commits when Base is non-zero
+	Packfile       io.Reader
+	Credentials    PushCredentialer // may be nil for unauthenticated remotes
+	ForceWithLease bool             // allow non-fast-forward updates when the remote branch tip matches
 }
 
 // PushPackfile imports a packfile into a temporary bare repository and pushes Tip to Branch on the remote.
@@ -155,27 +156,34 @@ func PushPackfile(ctx context.Context, opts PushPackfileOptions) error {
 		return fmt.Errorf("tip commit %s is missing after import: %w", opts.Tip, err)
 	}
 
-	baseCommit, err := r.CommitObject(opts.Base)
-	if err != nil {
-		return fmt.Errorf("base commit %s is missing: %w", opts.Base, err)
-	}
+	if opts.Base != plumbing.ZeroHash {
+		baseCommit, err := r.CommitObject(opts.Base)
+		if err != nil {
+			return fmt.Errorf("base commit %s is missing: %w", opts.Base, err)
+		}
 
-	isAncestor, err := baseCommit.IsAncestor(tipCommit)
-	if err != nil {
-		return fmt.Errorf("checking if tip %s reaches base %s: %w", opts.Tip, opts.Base, err)
-	}
-	if !isAncestor {
-		return fmt.Errorf("tip commit %s does not reach base commit %s", opts.Tip, opts.Base)
+		isAncestor, err := baseCommit.IsAncestor(tipCommit)
+		if err != nil {
+			return fmt.Errorf("checking if tip %s reaches base %s: %w", opts.Tip, opts.Base, err)
+		}
+		if !isAncestor {
+			return fmt.Errorf("tip commit %s does not reach base commit %s", opts.Tip, opts.Base)
+		}
 	}
 
 	if err := r.Storer.SetReference(plumbing.NewHashReference(branchRef, opts.Tip)); err != nil {
 		return fmt.Errorf("setting reference %s: %w", branchRef, err)
 	}
 
+	refSpec := fmt.Sprintf("%s:%s", branchRef.String(), branchRef.String())
+	if opts.ForceWithLease {
+		refSpec = "+" + refSpec
+	}
+
 	pushOpts := &git.PushOptions{
 		RemoteName:        "origin",
 		Auth:              auth,
-		RefSpecs:          []config.RefSpec{config.RefSpec(fmt.Sprintf("%s:%s", branchRef.String(), branchRef.String()))},
+		RefSpecs:          []config.RefSpec{config.RefSpec(refSpec)},
 		RequireRemoteRefs: requireRemoteRefs,
 		Force:             false,
 	}
