@@ -30,8 +30,10 @@ type FakeForge struct {
 	defaultBranches       map[string]string                       // repoURL -> default branch
 	requestedBlobs        []string
 	pullRequests          map[string][]PullRequest
+	prDetails             map[fakePRKey]*fakePRDetails
 	openPullRequestError  error
 	listPullRequestsError error
+	getPullRequestError   error
 }
 
 // NewFake creates a new FakeForge.

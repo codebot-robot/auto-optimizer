@@ -83,6 +83,13 @@ type ChangeRequestCreator interface {
 	ListPullRequests(ctx context.Context, repoURL, headPrefix string) ([]PullRequest, error)
 }
 
+// PullRequestReader reads full details for a pull request, including comments,
+// reviews, and CI check runs.
+type PullRequestReader interface {
+	// GetPullRequest fetches pull request metadata, comments, reviews, and check runs.
+	GetPullRequest(ctx context.Context, repoURL string, number int) (*PullRequestDetails, error)
+}
+
 // PushCredentialer provides credentials needed for control-plane git push operations.
 type PushCredentialer interface {
 	// PushCredentials returns username and password for pushing to repoURL.
@@ -100,6 +107,56 @@ type PullRequest struct {
 	URL       string    `json:"url"`
 	State     string    `json:"state"`
 	UpdatedAt time.Time `json:"updatedAt,omitempty"`
+}
+
+// PullRequestComment represents a top-level issue comment on a pull request.
+type PullRequestComment struct {
+	ID        int64     `json:"id"`
+	Author    string    `json:"author,omitempty"`
+	Body      string    `json:"body"`
+	CreatedAt time.Time `json:"createdAt,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt,omitempty"`
+}
+
+// PullRequestReviewComment represents an inline review comment on a pull request diff.
+type PullRequestReviewComment struct {
+	ID          int64     `json:"id"`
+	InReplyToID int64     `json:"inReplyToID,omitempty"`
+	Author      string    `json:"author,omitempty"`
+	Path        string    `json:"path,omitempty"`
+	Line        int       `json:"line,omitempty"`
+	DiffHunk    string    `json:"diffHunk,omitempty"`
+	Body        string    `json:"body"`
+	CreatedAt   time.Time `json:"createdAt,omitempty"`
+	UpdatedAt   time.Time `json:"updatedAt,omitempty"`
+}
+
+// PullRequestReview represents a review submitted on a pull request.
+type PullRequestReview struct {
+	ID          int64     `json:"id"`
+	Author      string    `json:"author,omitempty"`
+	State       string    `json:"state"`
+	Body        string    `json:"body,omitempty"`
+	SubmittedAt time.Time `json:"submittedAt,omitempty"`
+}
+
+// CheckRun represents a CI check run for a pull request head commit.
+type CheckRun struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion,omitempty"`
+	DetailsURL string `json:"detailsURL,omitempty"`
+}
+
+// PullRequestDetails holds pull request metadata alongside comments, reviews, and check runs.
+type PullRequestDetails struct {
+	PullRequest
+	Mergeable      *bool                      `json:"mergeable,omitempty"`
+	MergeableState string                     `json:"mergeableState,omitempty"`
+	Comments       []PullRequestComment       `json:"comments,omitempty"`
+	ReviewComments []PullRequestReviewComment `json:"reviewComments,omitempty"`
+	Reviews        []PullRequestReview        `json:"reviews,omitempty"`
+	Checks         []CheckRun                 `json:"checks,omitempty"`
 }
 
 // ErrPullRequestExists is a sentinel error indicating that a pull request already exists.

@@ -1,0 +1,215 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/gke-labs/auto-optimizer/pkg/forge"
+	"github.com/gke-labs/auto-optimizer/pkg/scoped"
+)
+
+var _ forge.PullRequestReader = (*Forge)(nil)
+
+func (f *Forge) getJSON(ctx context.Context, repoURL, endpoint string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("creating GET request for %s: %w", endpoint, err)
+	}
+	if err := f.setAPIHeaders(ctx, req, repoURL); err != nil {
+		return err
+	}
+	body, err := f.doRead(ctx, req)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("decoding response from %s: %w", req.URL.Path, err)
+	}
+	return nil
+}
+
+// GetPullRequest fetches pull request metadata, comments, inline review comments,
+// reviews, and CI check runs for the pull request on GitHub.
+func (f *Forge) GetPullRequest(ctx context.Context, repoURL string, number int) (*forge.PullRequestDetails, error) {
+	if number <= 0 {
+		return nil, fmt.Errorf("invalid pull request number %d", number)
+	}
+	owner, name, err := parseRepo(repoURL)
+	if err != nil {
+		return nil, err
+	}
+	base := fmt.Sprintf("%s/repos/%s/%s", f.baseURL, owner, name)
+
+	var ghPR githubPullRequestDetail
+	if err := f.getJSON(ctx, repoURL, fmt.Sprintf("%s/pulls/%d", base, number), &ghPR); err != nil {
+		return nil, err
+	}
+
+	var ghComments []githubIssueComment
+	if err := f.getJSON(ctx, repoURL, fmt.Sprintf("%s/issues/%d/comments?per_page=100", base, number), &ghComments); err != nil {
+		return nil, err
+	}
+
+	var ghReviewComments []githubReviewComment
+	if err := f.getJSON(ctx, repoURL, fmt.Sprintf("%s/pulls/%d/comments?per_page=100", base, number), &ghReviewComments); err != nil {
+		return nil, err
+	}
+
+	var ghReviews []githubReview
+	if err := f.getJSON(ctx, repoURL, fmt.Sprintf("%s/pulls/%d/reviews?per_page=100", base, number), &ghReviews); err != nil {
+		return nil, err
+	}
+
+	prURL := ghPR.HTMLURL
+	if prURL == "" {
+		prURL = ghPR.URL
+	}
+	details := &forge.PullRequestDetails{
+		PullRequest: forge.PullRequest{
+			Number:    ghPR.Number,
+			Title:     ghPR.Title,
+			Body:      ghPR.Body,
+			Head:      ghPR.Head.Ref,
+			HeadSHA:   ghPR.Head.SHA,
+			Base:      ghPR.Base.Ref,
+			URL:       prURL,
+			State:     ghPR.State,
+			UpdatedAt: ghPR.UpdatedAt,
+		},
+		Mergeable:      ghPR.Mergeable,
+		MergeableState: ghPR.MergeableState,
+	}
+
+	for _, c := range ghComments {
+		details.Comments = append(details.Comments, forge.PullRequestComment{
+			ID:        c.ID,
+			Author:    c.User.Login,
+			Body:      c.Body,
+			CreatedAt: c.CreatedAt,
+			UpdatedAt: c.UpdatedAt,
+		})
+	}
+	for _, c := range ghReviewComments {
+		line := c.Line
+		if line == 0 {
+			line = c.OriginalLine
+		}
+		details.ReviewComments = append(details.ReviewComments, forge.PullRequestReviewComment{
+			ID:          c.ID,
+			InReplyToID: c.InReplyToID,
+			Author:      c.User.Login,
+			Path:        c.Path,
+			Line:        line,
+			DiffHunk:    c.DiffHunk,
+			Body:        c.Body,
+			CreatedAt:   c.CreatedAt,
+			UpdatedAt:   c.UpdatedAt,
+		})
+	}
+	for _, r := range ghReviews {
+		details.Reviews = append(details.Reviews, forge.PullRequestReview{
+			ID:          r.ID,
+			Author:      r.User.Login,
+			State:       r.State,
+			Body:        r.Body,
+			SubmittedAt: r.SubmittedAt,
+		})
+	}
+
+	if ghPR.Head.SHA != "" {
+		var ghChecks githubCheckRunsResponse
+		checksURL := fmt.Sprintf("%s/commits/%s/check-runs?per_page=100", base, url.PathEscape(ghPR.Head.SHA))
+		if err := f.getJSON(ctx, repoURL, checksURL, &ghChecks); err != nil {
+			var statusErr *httpStatusError
+			if errors.As(err, &statusErr) && (statusErr.statusCode == http.StatusForbidden || statusErr.statusCode == http.StatusNotFound) {
+				scoped.Log(ctx).V(1).Info("skipping pull request check runs",
+					"repo", repoURL, "number", number, "status", statusErr.statusCode)
+			} else {
+				return nil, err
+			}
+		} else {
+			for _, cr := range ghChecks.CheckRuns {
+				detailsURL := cr.DetailsURL
+				if detailsURL == "" {
+					detailsURL = cr.HTMLURL
+				}
+				details.Checks = append(details.Checks, forge.CheckRun{
+					Name:       cr.Name,
+					Status:     cr.Status,
+					Conclusion: cr.Conclusion,
+					DetailsURL: detailsURL,
+				})
+			}
+		}
+	}
+
+	return details, nil
+}
+
+type githubUser struct {
+	Login string `json:"login"`
+}
+
+type githubPullRequestDetail struct {
+	githubPullRequest
+	Mergeable      *bool  `json:"mergeable"`
+	MergeableState string `json:"mergeable_state"`
+}
+
+type githubIssueComment struct {
+	ID        int64      `json:"id"`
+	User      githubUser `json:"user"`
+	Body      string     `json:"body"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
+}
+
+type githubReviewComment struct {
+	ID           int64      `json:"id"`
+	InReplyToID  int64      `json:"in_reply_to_id"`
+	User         githubUser `json:"user"`
+	Path         string     `json:"path"`
+	Line         int        `json:"line"`
+	OriginalLine int        `json:"original_line"`
+	DiffHunk     string     `json:"diff_hunk"`
+	Body         string     `json:"body"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+}
+
+type githubReview struct {
+	ID          int64      `json:"id"`
+	User        githubUser `json:"user"`
+	State       string     `json:"state"`
+	Body        string     `json:"body"`
+	SubmittedAt time.Time  `json:"submitted_at"`
+}
+
+type githubCheckRunsResponse struct {
+	CheckRuns []struct {
+		Name       string `json:"name"`
+		Status     string `json:"status"`
+		Conclusion string `json:"conclusion"`
+		DetailsURL string `json:"details_url"`
+		HTMLURL    string `json:"html_url"`
+	} `json:"check_runs"`
+}
