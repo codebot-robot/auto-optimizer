@@ -17,10 +17,26 @@ package forge
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 )
 
 var _ ChangeRequestCreator = (*FakeForge)(nil)
+var _ PullRequestReader = (*FakeForge)(nil)
+
+type fakePRKey struct {
+	repoURL string
+	number  int
+}
+
+type fakePRDetails struct {
+	mergeable      *bool
+	mergeableState string
+	comments       []PullRequestComment
+	reviewComments []PullRequestReviewComment
+	reviews        []PullRequestReview
+	checks         []CheckRun
+}
 
 // OpenPullRequest opens a pull request on the fake forge repository.
 // If an error was set via SetOpenPullRequestError, that error is returned once.
@@ -124,4 +140,98 @@ func (f *FakeForge) SetListPullRequestsError(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.listPullRequestsError = err
+}
+
+// GetPullRequest returns pull request metadata along with any configured comments, reviews, and check runs.
+func (f *FakeForge) GetPullRequest(ctx context.Context, repoURL string, number int) (*PullRequestDetails, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.getPullRequestError != nil {
+		err := f.getPullRequestError
+		f.getPullRequestError = nil
+		return nil, err
+	}
+
+	for _, pr := range f.pullRequests[repoURL] {
+		if pr.Number != number {
+			continue
+		}
+		details := &PullRequestDetails{PullRequest: pr}
+		if d := f.prDetails[fakePRKey{repoURL: repoURL, number: number}]; d != nil {
+			if d.mergeable != nil {
+				v := *d.mergeable
+				details.Mergeable = &v
+			}
+			details.MergeableState = d.mergeableState
+			details.Comments = slices.Clone(d.comments)
+			details.ReviewComments = slices.Clone(d.reviewComments)
+			details.Reviews = slices.Clone(d.reviews)
+			details.Checks = slices.Clone(d.checks)
+		}
+		return details, nil
+	}
+	return nil, fmt.Errorf("pull request %d not found in %s", number, repoURL)
+}
+
+func (f *FakeForge) ensurePRDetails(repoURL string, number int) *fakePRDetails {
+	if f.prDetails == nil {
+		f.prDetails = make(map[fakePRKey]*fakePRDetails)
+	}
+	key := fakePRKey{repoURL: repoURL, number: number}
+	d := f.prDetails[key]
+	if d == nil {
+		d = &fakePRDetails{}
+		f.prDetails[key] = d
+	}
+	return d
+}
+
+// SetPullRequestComments sets the top-level comments returned by GetPullRequest.
+func (f *FakeForge) SetPullRequestComments(repoURL string, number int, comments []PullRequestComment) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensurePRDetails(repoURL, number).comments = slices.Clone(comments)
+}
+
+// SetPullRequestReviewComments sets the inline review comments returned by GetPullRequest.
+func (f *FakeForge) SetPullRequestReviewComments(repoURL string, number int, comments []PullRequestReviewComment) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensurePRDetails(repoURL, number).reviewComments = slices.Clone(comments)
+}
+
+// SetPullRequestReviews sets the reviews returned by GetPullRequest.
+func (f *FakeForge) SetPullRequestReviews(repoURL string, number int, reviews []PullRequestReview) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensurePRDetails(repoURL, number).reviews = slices.Clone(reviews)
+}
+
+// SetPullRequestChecks sets the check runs returned by GetPullRequest.
+func (f *FakeForge) SetPullRequestChecks(repoURL string, number int, checks []CheckRun) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensurePRDetails(repoURL, number).checks = slices.Clone(checks)
+}
+
+// SetPullRequestMergeable sets the mergeable flag and state returned by GetPullRequest.
+func (f *FakeForge) SetPullRequestMergeable(repoURL string, number int, mergeable *bool, state string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	d := f.ensurePRDetails(repoURL, number)
+	if mergeable != nil {
+		v := *mergeable
+		d.mergeable = &v
+	} else {
+		d.mergeable = nil
+	}
+	d.mergeableState = state
+}
+
+// SetGetPullRequestError sets an error to be returned once by the next GetPullRequest call.
+func (f *FakeForge) SetGetPullRequestError(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getPullRequestError = err
 }

@@ -165,3 +165,41 @@ func TestFakeForge_SetPullRequestsAndListError(t *testing.T) {
 		t.Errorf("expected 3 PRs, got %d", len(list2))
 	}
 }
+
+func TestFakeForge_GetPullRequest(t *testing.T) {
+	ctx := t.Context()
+	f := NewFake()
+	repoURL := "https://github.com/gke-labs/test-repo"
+
+	openPR(t, f, repoURL, "ao/goal-1/run-1", "main")
+	mergeable := true
+	f.SetPullRequestMergeable(repoURL, 1, &mergeable, "clean")
+	f.SetPullRequestComments(repoURL, 1, []PullRequestComment{{ID: 10, Author: "alice", Body: "hi"}})
+	f.SetPullRequestReviewComments(repoURL, 1, []PullRequestReviewComment{{ID: 20, Path: "a.go", Line: 5, Body: "nit"}})
+	f.SetPullRequestReviews(repoURL, 1, []PullRequestReview{{ID: 30, Author: "bob", State: "APPROVED"}})
+	f.SetPullRequestChecks(repoURL, 1, []CheckRun{{Name: "test", Status: "completed", Conclusion: "success"}})
+
+	got, err := f.GetPullRequest(ctx, repoURL, 1)
+	if err != nil {
+		t.Fatalf("GetPullRequest: %v", err)
+	}
+	if got.Number != 1 || got.Mergeable == nil || !*got.Mergeable || got.MergeableState != "clean" {
+		t.Errorf("unexpected PR details: %+v", got)
+	}
+	if len(got.Comments) != 1 || len(got.ReviewComments) != 1 || len(got.Reviews) != 1 || len(got.Checks) != 1 {
+		t.Errorf("expected 1 entry in each detail slice, got %+v", got)
+	}
+
+	if _, err := f.GetPullRequest(ctx, repoURL, 999); err == nil {
+		t.Error("expected error for unknown PR number")
+	}
+
+	injected := errors.New("boom")
+	f.SetGetPullRequestError(injected)
+	if _, err := f.GetPullRequest(ctx, repoURL, 1); !errors.Is(err, injected) {
+		t.Errorf("expected injected error, got %v", err)
+	}
+	if _, err := f.GetPullRequest(ctx, repoURL, 1); err != nil {
+		t.Errorf("expected subsequent GetPullRequest to succeed, got %v", err)
+	}
+}

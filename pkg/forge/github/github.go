@@ -46,7 +46,7 @@ type cachedResponse struct {
 	body []byte
 }
 
-// Forge implements forge.Forge, forge.ChangeRequestCreator, and forge.PushCredentialer for GitHub.
+// Forge implements forge.Forge, forge.ChangeRequestCreator, forge.PullRequestReader, and forge.PushCredentialer for GitHub.
 type Forge struct {
 	token          string
 	app            *appAuth
@@ -329,7 +329,12 @@ func (f *Forge) doRead(ctx context.Context, req *http.Request) ([]byte, error) {
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("github API GET %s returned %d: %s", req.URL.Path, resp.StatusCode, string(body))
+		return nil, &httpStatusError{
+			method:     http.MethodGet,
+			path:       req.URL.Path,
+			statusCode: resp.StatusCode,
+			body:       string(body),
+		}
 	}
 
 	etag := resp.Header.Get("ETag")
@@ -343,6 +348,17 @@ func (f *Forge) doRead(ctx context.Context, req *http.Request) ([]byte, error) {
 	}
 
 	return body, nil
+}
+
+type httpStatusError struct {
+	method     string
+	path       string
+	statusCode int
+	body       string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("github API %s %s returned %d: %s", e.method, e.path, e.statusCode, e.body)
 }
 
 // ListPullRequests lists pull requests for the repository URL, filtering by head branch prefix if provided.
