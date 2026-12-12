@@ -172,16 +172,34 @@ Tools split across the sandbox boundary:
 
 - **Sandbox tools** inspect files, edit code, and run shell commands inside the
   worker container.
-- **Control-plane tools** coordinate run-level actions such as verifying or
-  measuring candidates, requesting a pull request, ending a session, and
+- **Control-plane tools** coordinate run-level actions such as managing pull
+  requests, pausing a session with `wait`, ending a session with `finish`, and
   managing child sessions.
+
+Run-scoped sessions manage pull requests through four control-plane tools:
+
+- **`open_pull_request`** runs inline in the control plane. It verifies the
+  candidate, exports committed changes from the sandbox while rejecting edits
+  under `.goals/`, pushes the run branch, opens or reuses the pull request, and
+  returns the pull request number and URL without ending the session.
+- **`get_pull_request`** reads pull request metadata, top-level comments,
+  inline review comments, reviews, and CI check runs.
+- **`update_pull_request`** verifies follow-up commits, exports them from the
+  sandbox, pushes them with a lease onto an open `auto-optimizer/` pull request
+  branch, and optionally updates the pull request title or body.
+- **`create_pull_request_comment`** posts a top-level comment or replies to an
+  inline review thread via `reply_to` on an `auto-optimizer/` pull request.
+
+All GitHub API calls and git pushes for these tools stay in the control plane
+through the forge, so sandboxes hold no GitHub credentials.
 
 A top-level session can delegate work to child sessions up to a bounded tree
 depth. Child sessions share the parent's sandbox, workspace, deadline, and turn
 budget. They coordinate through workspace files and control-plane messages, and
-they can pause without spending model turns while waiting for messages or child
-completion. On a control-plane restart, the top-level session resumes while
-in-flight child sessions remain stopped.
+they can pause without spending model turns while waiting for messages, child
+completion, pull request updates, or scheduled wakeups. On a control-plane
+restart, the top-level session resumes while in-flight child sessions remain
+stopped.
 
 The control plane also exposes a gRPC session API for CLI and programmatic
 clients. It runs one active turn per session at a time, creates sandboxes lazily
@@ -227,11 +245,23 @@ watches, and bounded worker concurrency.
 
 A run progresses through `Pending`, `Preparing`, `Working`, `Selecting`, and
 `OpeningPR` before reaching a terminal outcome of `Succeeded`, `NoImprovement`,
-`VerifyFailed`, or `Failed`. During selection, the control plane verifies the
-candidate, rejects empty diffs or edits under `.goals/`, pushes the
-deterministic branch `auto-optimizer/<goal>/<run-id>` with a lease, and deletes
-the sandbox. Because this branch name is deterministic, retrying pull request
-creation reuses any existing open pull request instead of creating duplicates.
+`VerifyFailed`, or `Failed`. During `Working`, a session calls
+`open_pull_request` inline to verify the candidate, reject empty diffs or edits
+under `.goals/`, export commits from the sandbox, push the deterministic branch
+`auto-optimizer/<goal>/<run-id>` with a lease, and open or reuse the pull
+request while keeping the session alive. Because this branch name is
+deterministic, retrying pull request creation reuses any existing open pull
+request instead of creating duplicates.
+
+After opening a pull request, the session can call `wait` on that pull request,
+read review feedback and check runs with `get_pull_request`, commit fixes in the
+sandbox, push updates with `update_pull_request`, and reply with
+`create_pull_request_comment`. The control plane executes all GitHub API calls
+and git pushes through the forge, keeping credentials out of sandboxes. Once the
+pull request merges or closes or the session finishes, the reconciler records
+`Succeeded` when the run published a pull request and deletes the sandbox.
+`Selecting` and `OpeningPR` handle runs whose sessions exit before inline pull
+request publication completes.
 
 `HeroRun` custom resources in `kube-apiserver` hold the authoritative workflow
 state for every run. Representing runs as Kubernetes resources gives

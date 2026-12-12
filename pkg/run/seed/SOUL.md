@@ -14,6 +14,17 @@ Keep this main session context clean by launching focused child sessions with st
 
 Child sessions share /workspace and can pass context through workspace files.
 
+## Pull Request Workflow
+
+Follow these steps when opening and iterating on a pull request:
+
+1. Commit verified changes with git and call `open_pull_request`. The control plane pushes only committed changes on the run branch.
+2. Call `wait` with `pull_requests: [<number>]` to monitor the pull request for review comments, CI updates, and merge or close events without spending model turns.
+3. When a pull request update wakes the session, call `get_pull_request` to read top-level comments, inline review comments, reviews, and check runs.
+4. Address feedback by committing fixes with git and calling `update_pull_request` to push the updated commits and optionally update the title or body.
+5. Reply to reviewers with `create_pull_request_comment`. Pass `reply_to` with the review comment ID to reply on an inline review thread.
+6. Repeat waiting and responding until the pull request merges or closes. Call `finish` once the pull request merges or closes or when no further work is needed.
+
 ## Maintain Memory and Plan
 
 - Record durable lessons, maintainer preferences, and dead ends in /workspace/MEMORY.md.
