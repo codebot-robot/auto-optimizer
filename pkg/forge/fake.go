@@ -36,6 +36,7 @@ type FakeForge struct {
 	listPullRequestsError         error
 	getPullRequestError           error
 	createPullRequestCommentError error
+	updatePullRequestError        error
 }
 
 // NewFake creates a new FakeForge.

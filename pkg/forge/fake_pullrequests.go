@@ -26,6 +26,7 @@ import (
 var _ ChangeRequestCreator = (*FakeForge)(nil)
 var _ PullRequestReader = (*FakeForge)(nil)
 var _ PullRequestCommenter = (*FakeForge)(nil)
+var _ PullRequestUpdater = (*FakeForge)(nil)
 
 type fakePRKey struct {
 	repoURL string
@@ -312,4 +313,47 @@ func (f *FakeForge) SetCreatePullRequestCommentError(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.createPullRequestCommentError = err
+}
+
+// UpdatePullRequest updates the title and body of the matching pull request and refreshes UpdatedAt.
+// Nil fields remain unchanged.
+func (f *FakeForge) UpdatePullRequest(ctx context.Context, repoURL string, number int, title, body *string) (*PullRequest, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.updatePullRequestError != nil {
+		err := f.updatePullRequestError
+		f.updatePullRequestError = nil
+		return nil, err
+	}
+	if number <= 0 {
+		return nil, fmt.Errorf("invalid pull request number %d", number)
+	}
+	if title == nil && body == nil {
+		return nil, errors.New("at least one of title or body must be set")
+	}
+
+	prs := f.pullRequests[repoURL]
+	for i := range prs {
+		if prs[i].Number != number {
+			continue
+		}
+		if title != nil {
+			prs[i].Title = *title
+		}
+		if body != nil {
+			prs[i].Body = *body
+		}
+		prs[i].UpdatedAt = time.Now().UTC()
+		cpy := prs[i]
+		return &cpy, nil
+	}
+	return nil, fmt.Errorf("pull request %d not found in %s", number, repoURL)
+}
+
+// SetUpdatePullRequestError sets an error to be returned once by the next UpdatePullRequest call.
+func (f *FakeForge) SetUpdatePullRequestError(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updatePullRequestError = err
 }

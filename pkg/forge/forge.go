@@ -97,6 +97,13 @@ type PullRequestCommenter interface {
 	CreatePullRequestComment(ctx context.Context, repoURL string, number int, body string, replyTo int64) (*PullRequestComment, error)
 }
 
+// PullRequestUpdater updates the title and body of an existing pull request.
+type PullRequestUpdater interface {
+	// UpdatePullRequest updates the title and body of the pull request identified by number.
+	// Nil fields remain unchanged on the forge.
+	UpdatePullRequest(ctx context.Context, repoURL string, number int, title, body *string) (*PullRequest, error)
+}
+
 // PushCredentialer provides credentials needed for control-plane git push operations.
 type PushCredentialer interface {
 	// PushCredentials returns username and password for pushing to repoURL.
