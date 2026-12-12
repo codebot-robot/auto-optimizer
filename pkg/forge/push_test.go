@@ -138,6 +138,86 @@ func TestPushPackfile(t *testing.T) {
 	}
 }
 
+func TestPushPackfile_ForceWithLease(t *testing.T) {
+	remoteURL, bare, work, base := newRemoteWithBase(t)
+	branch := "auto-optimizer/test-goal/run-1"
+	refName := plumbing.ReferenceName("refs/heads/" + branch)
+
+	tip1, pack1 := commitAndPack(t, work, "first")
+	if err := PushPackfile(t.Context(), PushPackfileOptions{
+		RemoteURL: remoteURL, Branch: branch, Tip: tip1, Base: base, Packfile: pack1,
+	}); err != nil {
+		t.Fatalf("initial push: %v", err)
+	}
+
+	wt, err := work.Worktree()
+	if err != nil {
+		t.Fatalf("Worktree: %v", err)
+	}
+	if err := wt.Reset(&git.ResetOptions{Commit: base, Mode: git.HardReset}); err != nil {
+		t.Fatalf("Reset to base: %v", err)
+	}
+	rebasedTip, rebasedPack := commitAndPack(t, work, "rebased")
+	rebasedBytes, err := io.ReadAll(rebasedPack)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+
+	// Non-fast-forward update without ForceWithLease fails with ErrBranchMoved.
+	err = PushPackfile(t.Context(), PushPackfileOptions{
+		RemoteURL: remoteURL, Branch: branch, Tip: rebasedTip, Base: base, Packfile: bytes.NewReader(rebasedBytes),
+	})
+	if !errors.Is(err, ErrBranchMoved) {
+		t.Fatalf("expected ErrBranchMoved without ForceWithLease, got: %v", err)
+	}
+	if ref, err := bare.Reference(refName, true); err != nil || ref.Hash() != tip1 {
+		t.Fatalf("expected remote tip to remain %s, got %v (err: %v)", tip1, ref, err)
+	}
+
+	// Non-fast-forward update with ForceWithLease succeeds when remote tip matches.
+	if err := PushPackfile(t.Context(), PushPackfileOptions{
+		RemoteURL: remoteURL, Branch: branch, Tip: rebasedTip, Base: base, Packfile: bytes.NewReader(rebasedBytes), ForceWithLease: true,
+	}); err != nil {
+		t.Fatalf("force-with-lease push: %v", err)
+	}
+	if ref, err := bare.Reference(refName, true); err != nil || ref.Hash() != rebasedTip {
+		t.Fatalf("expected remote tip %s, got %v (err: %v)", rebasedTip, ref, err)
+	}
+
+	// Concurrent push invalidates the lease even with ForceWithLease.
+	if err := wt.Reset(&git.ResetOptions{Commit: base, Mode: git.HardReset}); err != nil {
+		t.Fatalf("Reset to base: %v", err)
+	}
+	rebasedTip2, rebasedPack2 := commitAndPack(t, work, "rebased-2")
+	concurrentTip, concurrentPack := commitAndPack(t, work, "concurrent")
+	r := &hookReader{
+		Reader: rebasedPack2,
+		fn: func() {
+			_ = packfile.UpdateObjectStorage(bare.Storer, concurrentPack)
+			_ = bare.Storer.SetReference(plumbing.NewHashReference(refName, concurrentTip))
+		},
+	}
+	err = PushPackfile(t.Context(), PushPackfileOptions{
+		RemoteURL: remoteURL, Branch: branch, Tip: rebasedTip2, Base: base, Packfile: r, ForceWithLease: true,
+	})
+	if !errors.Is(err, ErrBranchMoved) {
+		t.Fatalf("expected ErrBranchMoved on stale lease, got: %v", err)
+	}
+	if ref, err := bare.Reference(refName, true); err != nil || ref.Hash() != concurrentTip {
+		t.Fatalf("expected remote tip to remain %s, got %v (err: %v)", concurrentTip, ref, err)
+	}
+
+	// ForceWithLease still verifies Base is an ancestor of Tip when Base is non-zero.
+	unrelatedWork, _ := git.PlainInit(filepath.Join(t.TempDir(), "unrelated"), false)
+	unrelatedTip, unrelatedPack := commitAndPack(t, unrelatedWork, "unrelated")
+	err = PushPackfile(t.Context(), PushPackfileOptions{
+		RemoteURL: remoteURL, Branch: branch, Tip: unrelatedTip, Base: base, Packfile: unrelatedPack, ForceWithLease: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "does not reach base commit") {
+		t.Fatalf("expected base ancestry error with ForceWithLease, got: %v", err)
+	}
+}
+
 func TestPushPackfile_Validation(t *testing.T) {
 	remoteURL, _, work, base := newRemoteWithBase(t)
 	_, pack := commitAndPack(t, work, "valid")
