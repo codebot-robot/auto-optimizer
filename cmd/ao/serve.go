@@ -441,7 +441,7 @@ func runServe(ctx context.Context, opts serveOptions) error {
 			log.Error(err, "PR poller loop error")
 		}
 	}()
-	if err := setupSessionController(mgr, sessionStore, stateStore, harnessFactory, orchestrator, prPoller, opts); err != nil {
+	if err := setupSessionController(mgr, sessionStore, stateStore, harnessFactory, orchestrator, forgeFor, prPoller, opts); err != nil {
 		return err
 	}
 
@@ -569,6 +569,7 @@ func setupSessionController(
 	stateStore state.Store,
 	harnessFactory func(string) (*session.Harness, error),
 	orchestrator *run.Orchestrator,
+	forgeFor func(repoURL string) (forge.Forge, error),
 	prPoller *forge.PRPoller,
 	opts serveOptions,
 ) error {
@@ -578,6 +579,7 @@ func setupSessionController(
 		StateStore:      stateStore,
 		HarnessFactory:  harnessFactory,
 		SandboxOwnerFor: orchestrator.SandboxOwnerForSession,
+		ForgeFor:        forgeFor,
 		PRPoller:        prPoller,
 		DefaultToolset:  opts.toolset,
 		DefaultMaxTurns: opts.orchestrator.MaxTurns,
