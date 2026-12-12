@@ -3132,3 +3132,91 @@ func TestReconcile_IgnoresUnregisteredRepo(t *testing.T) {
 		t.Errorf("status phase = %q, want %q (untouched)", got.Status.Phase, herorunv1alpha1.SessionPhasePending)
 	}
 }
+
+func TestReconcile_GetPullRequest(t *testing.T) {
+	const repoURL = "https://github.com/gke-labs/test-repo"
+
+	run := func(t *testing.T, name string, spec herorunv1alpha1.SessionSpec, forgeFor func(string) (forge.Forge, error), handlers ...func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error)) {
+		t.Helper()
+		sess := pendingSession(name, spec)
+		env := newTestEnv(t, &scriptedLLM{handlers: handlers}, []client.Object{sess}, func(o *Options) { o.ForgeFor = forgeFor })
+		if _, err := env.reconciler.Reconcile(t.Context(), reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: sess.Name},
+		}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if got := env.getSession(t, sess.Name); got.Status.Phase != herorunv1alpha1.SessionPhaseSucceeded {
+			t.Fatalf("phase = %q (err=%q), want Succeeded", got.Status.Phase, got.Status.Error)
+		}
+	}
+	captureTool := func(callID string, out *string) func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+		return func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+			for _, m := range req.Messages {
+				if m.Role == "tool" && m.ToolCallID == callID && m.Content != nil {
+					*out = *m.Content
+				}
+			}
+			return textReply("Done.")(ctx, req)
+		}
+	}
+
+	t.Run("run-scoped session reads details from FakeForge", func(t *testing.T) {
+		fakeForge := forge.NewFake()
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{Number: 42, Title: "Reduce allocations", State: "open"}})
+		fakeForge.SetPullRequestComments(repoURL, 42, []forge.PullRequestComment{{ID: 10, Author: "alice", Body: "Looks promising"}})
+		fakeForge.SetPullRequestReviewComments(repoURL, 42, []forge.PullRequestReviewComment{{ID: 20, Author: "bob", Path: "main.go", Line: 12, Body: "Avoid copy"}})
+		fakeForge.SetPullRequestReviews(repoURL, 42, []forge.PullRequestReview{{ID: 30, Author: "bob", State: "CHANGES_REQUESTED"}})
+		fakeForge.SetPullRequestChecks(repoURL, 42, []forge.CheckRun{{Name: "test", Status: "completed", Conclusion: "failure"}})
+
+		var toolResult string
+		run(t, "getprok", herorunv1alpha1.SessionSpec{RunID: "run-getpr", Repository: repoURL, InitialPrompt: "Inspect PR #42."},
+			func(string) (forge.Forge, error) { return fakeForge, nil },
+			toolCallReply("call-pr-1", "get_pull_request", map[string]any{"number": 42}),
+			captureTool("call-pr-1", &toolResult),
+		)
+		var got forge.PullRequestDetails
+		if err := json.Unmarshal([]byte(toolResult), &got); err != nil {
+			t.Fatalf("unmarshal result %q: %v", toolResult, err)
+		}
+		if got.Number != 42 || len(got.Comments) != 1 || len(got.ReviewComments) != 1 ||
+			got.ReviewComments[0].ID != 20 || len(got.Reviews) != 1 || len(got.Checks) != 1 {
+			t.Errorf("unexpected details: %+v", got)
+		}
+	})
+
+	t.Run("unsupported forge returns clear tool error", func(t *testing.T) {
+		var toolResult string
+		run(t, "getprunsupported", herorunv1alpha1.SessionSpec{RunID: "run-getpr-err", Repository: repoURL, InitialPrompt: "Inspect PR #42."},
+			func(string) (forge.Forge, error) { return forge.NewGitRemote(), nil },
+			toolCallReply("call-pr-err", "get_pull_request", map[string]any{"number": 42}),
+			captureTool("call-pr-err", &toolResult),
+		)
+		if !strings.Contains(toolResult, "does not support reading pull requests") {
+			t.Errorf("tool result = %q, want unsupported reader error", toolResult)
+		}
+	})
+
+	t.Run("omitted for standalone sessions or nil ForgeFor", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			runID    string
+			forgeFor func(string) (forge.Forge, error)
+		}{
+			{"standalone", "", func(string) (forge.Forge, error) { return forge.NewFake(), nil }},
+			{"nilforge", "run-noforge", nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var sawTool bool
+				run(t, "getpr"+tc.name, herorunv1alpha1.SessionSpec{RunID: tc.runID, Repository: repoURL, InitialPrompt: "Hi."}, tc.forgeFor,
+					func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+						sawTool = slices.ContainsFunc(req.Tools, func(tl llm.Tool) bool { return tl.Function.Name == "get_pull_request" })
+						return textReply("Done.")(ctx, req)
+					},
+				)
+				if sawTool {
+					t.Error("get_pull_request should not be registered")
+				}
+			})
+		}
+	})
+}

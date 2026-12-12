@@ -74,6 +74,7 @@ type Options struct {
 	StateStore      state.Store
 	HarnessFactory  func(toolset string) (*session.Harness, error)
 	SandboxOwnerFor func(ctx context.Context, obj *herorunv1alpha1.Session) (*session.SandboxOwner, error)
+	ForgeFor        func(repoURL string) (forge.Forge, error)
 	PRPoller        *forge.PRPoller
 	PRPollInterval  time.Duration
 	DefaultToolset  string
@@ -376,6 +377,11 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 				return r.waitForEvent(toolCtx, obj, sess, req)
 			}),
 		)
+		if r.opts.ForgeFor != nil {
+			extra = append(extra, ao.NewGetPullRequestTool(func(toolCtx context.Context, number int) (*forge.PullRequestDetails, error) {
+				return r.getPullRequest(toolCtx, obj, number)
+			}))
+		}
 		harness = harness.WithMessageSource(func(msgCtx context.Context, s *session.Session) error {
 			return r.deliverPendingMessages(msgCtx, obj, s)
 		})
@@ -664,6 +670,27 @@ func (r *Reconciler) listRunSessions(ctx context.Context, obj *herorunv1alpha1.S
 		result[i] = ao.SessionInfo{Name: s.Name, Parent: s.Spec.Parent, State: st}
 	}
 	return result, nil
+}
+
+func (r *Reconciler) getPullRequest(ctx context.Context, obj *herorunv1alpha1.Session, number int) (*forge.PullRequestDetails, error) {
+	if obj.Spec.RunID == "" {
+		return nil, errors.New("cannot call get_pull_request: session belongs to no run")
+	}
+	if obj.Spec.Repository == "" {
+		return nil, errors.New("cannot call get_pull_request: session has no repository")
+	}
+	if r.opts.ForgeFor == nil {
+		return nil, errors.New("cannot call get_pull_request: no forge configured")
+	}
+	f, err := r.opts.ForgeFor(obj.Spec.Repository)
+	if err != nil {
+		return nil, fmt.Errorf("resolving forge for %s: %w", obj.Spec.Repository, err)
+	}
+	reader, ok := f.(forge.PullRequestReader)
+	if !ok {
+		return nil, fmt.Errorf("forge for %s does not support reading pull requests", obj.Spec.Repository)
+	}
+	return reader.GetPullRequest(ctx, obj.Spec.Repository, number)
 }
 
 func buildWaitFor(now time.Time, obj *herorunv1alpha1.Session, req ao.WaitRequest) (*herorunv1alpha1.SessionWaitFor, bool, error) {
