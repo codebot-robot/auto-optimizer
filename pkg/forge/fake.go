@@ -24,16 +24,18 @@ import (
 
 // FakeForge is an in-memory implementation of Forge for testing.
 type FakeForge struct {
-	mu                    sync.RWMutex
-	refs                  map[string]map[string]string            // repoURL -> ref -> commit
-	trees                 map[string]map[string]map[string][]byte // repoURL -> commit -> path -> content
-	defaultBranches       map[string]string                       // repoURL -> default branch
-	requestedBlobs        []string
-	pullRequests          map[string][]PullRequest
-	prDetails             map[fakePRKey]*fakePRDetails
-	openPullRequestError  error
-	listPullRequestsError error
-	getPullRequestError   error
+	mu                            sync.RWMutex
+	refs                          map[string]map[string]string            // repoURL -> ref -> commit
+	trees                         map[string]map[string]map[string][]byte // repoURL -> commit -> path -> content
+	defaultBranches               map[string]string                       // repoURL -> default branch
+	requestedBlobs                []string
+	pullRequests                  map[string][]PullRequest
+	prDetails                     map[fakePRKey]*fakePRDetails
+	nextCommentID                 int64
+	openPullRequestError          error
+	listPullRequestsError         error
+	getPullRequestError           error
+	createPullRequestCommentError error
 }
 
 // NewFake creates a new FakeForge.
