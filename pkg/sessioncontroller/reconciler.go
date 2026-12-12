@@ -65,6 +65,7 @@ const (
 	llmRetryInitialDelay  = 15 * time.Second
 	llmRetryMaxDelay      = 5 * time.Minute
 	llmRetryWindow        = 2 * time.Hour
+	managedPRHeadPrefix   = "auto-optimizer/"
 )
 
 // Options configures a Session Reconciler.
@@ -378,9 +379,14 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 			}),
 		)
 		if r.opts.ForgeFor != nil {
-			extra = append(extra, ao.NewGetPullRequestTool(func(toolCtx context.Context, number int) (*forge.PullRequestDetails, error) {
-				return r.getPullRequest(toolCtx, obj, number)
-			}))
+			extra = append(extra,
+				ao.NewGetPullRequestTool(func(toolCtx context.Context, number int) (*forge.PullRequestDetails, error) {
+					return r.getPullRequest(toolCtx, obj, number)
+				}),
+				ao.NewCreatePullRequestCommentTool(func(toolCtx context.Context, number int, body string, replyTo int64) (*forge.PullRequestComment, error) {
+					return r.createPullRequestComment(toolCtx, obj, number, body, replyTo)
+				}),
+			)
 		}
 		harness = harness.WithMessageSource(func(msgCtx context.Context, s *session.Session) error {
 			return r.deliverPendingMessages(msgCtx, obj, s)
@@ -672,25 +678,59 @@ func (r *Reconciler) listRunSessions(ctx context.Context, obj *herorunv1alpha1.S
 	return result, nil
 }
 
-func (r *Reconciler) getPullRequest(ctx context.Context, obj *herorunv1alpha1.Session, number int) (*forge.PullRequestDetails, error) {
+func (r *Reconciler) forgeForSession(obj *herorunv1alpha1.Session, toolName string) (forge.Forge, error) {
 	if obj.Spec.RunID == "" {
-		return nil, errors.New("cannot call get_pull_request: session belongs to no run")
+		return nil, fmt.Errorf("cannot call %s: session belongs to no run", toolName)
 	}
 	if obj.Spec.Repository == "" {
-		return nil, errors.New("cannot call get_pull_request: session has no repository")
+		return nil, fmt.Errorf("cannot call %s: session has no repository", toolName)
 	}
 	if r.opts.ForgeFor == nil {
-		return nil, errors.New("cannot call get_pull_request: no forge configured")
+		return nil, fmt.Errorf("cannot call %s: no forge configured", toolName)
 	}
 	f, err := r.opts.ForgeFor(obj.Spec.Repository)
 	if err != nil {
 		return nil, fmt.Errorf("resolving forge for %s: %w", obj.Spec.Repository, err)
+	}
+	return f, nil
+}
+
+func (r *Reconciler) getPullRequest(ctx context.Context, obj *herorunv1alpha1.Session, number int) (*forge.PullRequestDetails, error) {
+	f, err := r.forgeForSession(obj, "get_pull_request")
+	if err != nil {
+		return nil, err
 	}
 	reader, ok := f.(forge.PullRequestReader)
 	if !ok {
 		return nil, fmt.Errorf("forge for %s does not support reading pull requests", obj.Spec.Repository)
 	}
 	return reader.GetPullRequest(ctx, obj.Spec.Repository, number)
+}
+
+func (r *Reconciler) createPullRequestComment(ctx context.Context, obj *herorunv1alpha1.Session, number int, body string, replyTo int64) (*forge.PullRequestComment, error) {
+	f, err := r.forgeForSession(obj, "create_pull_request_comment")
+	if err != nil {
+		return nil, err
+	}
+	commenter, ok := f.(forge.PullRequestCommenter)
+	if !ok {
+		return nil, fmt.Errorf("forge for %s does not support commenting on pull requests", obj.Spec.Repository)
+	}
+	reader, ok := f.(forge.PullRequestReader)
+	if !ok {
+		return nil, fmt.Errorf("forge for %s does not support reading pull requests", obj.Spec.Repository)
+	}
+	details, err := reader.GetPullRequest(ctx, obj.Spec.Repository, number)
+	if err != nil {
+		return nil, err
+	}
+	if details == nil {
+		return nil, fmt.Errorf("pull request #%d returned no details", number)
+	}
+	if !strings.HasPrefix(details.Head, managedPRHeadPrefix) {
+		return nil, fmt.Errorf("refusing to comment on pull request #%d: head branch %q does not start with %q", number, details.Head, managedPRHeadPrefix)
+	}
+	return commenter.CreatePullRequestComment(ctx, obj.Spec.Repository, number, body, replyTo)
 }
 
 func buildWaitFor(now time.Time, obj *herorunv1alpha1.Session, req ao.WaitRequest) (*herorunv1alpha1.SessionWaitFor, bool, error) {

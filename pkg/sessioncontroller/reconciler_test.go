@@ -3220,3 +3220,127 @@ func TestReconcile_GetPullRequest(t *testing.T) {
 		}
 	})
 }
+
+func TestReconcile_CreatePullRequestComment(t *testing.T) {
+	const repoURL = "https://github.com/gke-labs/test-repo"
+
+	run := func(t *testing.T, name string, spec herorunv1alpha1.SessionSpec, forgeFor func(string) (forge.Forge, error), handlers ...func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error)) {
+		t.Helper()
+		sess := pendingSession(name, spec)
+		env := newTestEnv(t, &scriptedLLM{handlers: handlers}, []client.Object{sess}, func(o *Options) { o.ForgeFor = forgeFor })
+		if _, err := env.reconciler.Reconcile(t.Context(), reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: sess.Name},
+		}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if got := env.getSession(t, sess.Name); got.Status.Phase != herorunv1alpha1.SessionPhaseSucceeded {
+			t.Fatalf("phase = %q (err=%q), want Succeeded", got.Status.Phase, got.Status.Error)
+		}
+	}
+	captureTool := func(callID string, out *string) func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+		return func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+			for _, m := range req.Messages {
+				if m.Role == "tool" && m.ToolCallID == callID && m.Content != nil {
+					*out = *m.Content
+				}
+			}
+			return textReply("Done.")(ctx, req)
+		}
+	}
+
+	t.Run("posts top-level and inline reply comments on auto-optimizer PR", func(t *testing.T) {
+		fakeForge := forge.NewFake()
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{
+			{Number: 42, Title: "Speed up parser", Head: "auto-optimizer/bench/run-1", State: "open"},
+		})
+		fakeForge.SetPullRequestReviewComments(repoURL, 42, []forge.PullRequestReviewComment{
+			{ID: 501, Author: "reviewer", Path: "parser.go", Line: 18, Body: "Check nil slice"},
+		})
+
+		var topResult, replyResult string
+		run(t, "commentok", herorunv1alpha1.SessionSpec{RunID: "run-comment", Repository: repoURL, InitialPrompt: "Reply on PR #42."},
+			func(string) (forge.Forge, error) { return fakeForge, nil },
+			toolCallReply("call-top", "create_pull_request_comment", map[string]any{"number": 42, "body": "Addressed feedback."}),
+			func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+				for _, m := range req.Messages {
+					if m.Role == "tool" && m.ToolCallID == "call-top" && m.Content != nil {
+						topResult = *m.Content
+					}
+				}
+				return toolCallReply("call-reply", "create_pull_request_comment", map[string]any{"number": 42, "body": "Added nil check.", "reply_to": 501})(ctx, req)
+			},
+			captureTool("call-reply", &replyResult),
+		)
+
+		var topSummary, replySummary struct {
+			ID      int64  `json:"id"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal([]byte(topResult), &topSummary); err != nil || topSummary.ID <= 0 {
+			t.Fatalf("top-level result = %q (err=%v), want JSON with positive id", topResult, err)
+		}
+		if err := json.Unmarshal([]byte(replyResult), &replySummary); err != nil || replySummary.ID <= 0 {
+			t.Fatalf("inline reply result = %q (err=%v), want JSON with positive id", replyResult, err)
+		}
+
+		details, err := fakeForge.GetPullRequest(t.Context(), repoURL, 42)
+		if err != nil {
+			t.Fatalf("GetPullRequest: %v", err)
+		}
+		if len(details.Comments) != 1 || details.Comments[0].ID != topSummary.ID || details.Comments[0].Body != "Addressed feedback." {
+			t.Errorf("Comments = %+v, want single top-level comment", details.Comments)
+		}
+		if len(details.ReviewComments) != 2 || details.ReviewComments[1].ID != replySummary.ID ||
+			details.ReviewComments[1].InReplyToID != 501 || details.ReviewComments[1].Body != "Added nil check." {
+			t.Errorf("ReviewComments = %+v, want reply to 501", details.ReviewComments)
+		}
+	})
+
+	t.Run("refuses non-auto-optimizer pull request", func(t *testing.T) {
+		fakeForge := forge.NewFake()
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{
+			{Number: 99, Title: "Human PR", Head: "feature/human-change", State: "open"},
+		})
+
+		var toolResult string
+		run(t, "commentrefuse", herorunv1alpha1.SessionSpec{RunID: "run-refuse", Repository: repoURL, InitialPrompt: "Comment on PR #99."},
+			func(string) (forge.Forge, error) { return fakeForge, nil },
+			toolCallReply("call-refuse", "create_pull_request_comment", map[string]any{"number": 99, "body": "Should fail."}),
+			captureTool("call-refuse", &toolResult),
+		)
+		if !strings.Contains(toolResult, "refusing to comment") || !strings.Contains(toolResult, "auto-optimizer/") {
+			t.Errorf("tool result = %q, want refusal referencing auto-optimizer/", toolResult)
+		}
+		details, err := fakeForge.GetPullRequest(t.Context(), repoURL, 99)
+		if err != nil {
+			t.Fatalf("GetPullRequest: %v", err)
+		}
+		if len(details.Comments) != 0 || len(details.ReviewComments) != 0 {
+			t.Errorf("expected no comments posted on refused PR, got comments=%+v reviewComments=%+v", details.Comments, details.ReviewComments)
+		}
+	})
+
+	t.Run("omitted for standalone sessions or nil ForgeFor", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			runID    string
+			forgeFor func(string) (forge.Forge, error)
+		}{
+			{"standalone", "", func(string) (forge.Forge, error) { return forge.NewFake(), nil }},
+			{"nilforge", "run-noforge", nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var sawTool bool
+				run(t, "comment"+tc.name, herorunv1alpha1.SessionSpec{RunID: tc.runID, Repository: repoURL, InitialPrompt: "Hi."}, tc.forgeFor,
+					func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+						sawTool = slices.ContainsFunc(req.Tools, func(tl llm.Tool) bool { return tl.Function.Name == "create_pull_request_comment" })
+						return textReply("Done.")(ctx, req)
+					},
+				)
+				if sawTool {
+					t.Error("create_pull_request_comment should not be registered")
+				}
+			})
+		}
+	})
+}
