@@ -203,3 +203,54 @@ func TestFakeForge_GetPullRequest(t *testing.T) {
 		t.Errorf("expected subsequent GetPullRequest to succeed, got %v", err)
 	}
 }
+
+func TestFakeForge_CreatePullRequestComment(t *testing.T) {
+	ctx := t.Context()
+	f := NewFake()
+	repoURL := "https://github.com/gke-labs/test-repo"
+
+	openPR(t, f, repoURL, "ao/goal-1/run-1", "main")
+	f.SetPullRequestReviewComments(repoURL, 1, []PullRequestReviewComment{{ID: 20, Path: "a.go", Line: 5, Body: "nit"}})
+
+	top, err := f.CreatePullRequestComment(ctx, repoURL, 1, "Addressed feedback.", 0)
+	if err != nil {
+		t.Fatalf("CreatePullRequestComment top-level: %v", err)
+	}
+	reply, err := f.CreatePullRequestComment(ctx, repoURL, 1, "Fixed in latest commit.", 20)
+	if err != nil {
+		t.Fatalf("CreatePullRequestComment reply: %v", err)
+	}
+	if top.ID <= 20 || reply.ID <= top.ID {
+		t.Errorf("expected unique increasing IDs > 20, got top=%d reply=%d", top.ID, reply.ID)
+	}
+
+	got, err := f.GetPullRequest(ctx, repoURL, 1)
+	if err != nil {
+		t.Fatalf("GetPullRequest: %v", err)
+	}
+	if len(got.Comments) != 1 || got.Comments[0].ID != top.ID || got.Comments[0].Body != "Addressed feedback." {
+		t.Errorf("unexpected top-level comments: %+v", got.Comments)
+	}
+	if len(got.ReviewComments) != 2 || got.ReviewComments[1].ID != reply.ID || got.ReviewComments[1].InReplyToID != 20 || got.ReviewComments[1].Body != "Fixed in latest commit." {
+		t.Errorf("unexpected review comments: %+v", got.ReviewComments)
+	}
+
+	if _, err := f.CreatePullRequestComment(ctx, repoURL, 0, "hi", 0); err == nil {
+		t.Error("expected error for non-positive PR number")
+	}
+	if _, err := f.CreatePullRequestComment(ctx, repoURL, 1, "   ", 0); err == nil {
+		t.Error("expected error for empty body")
+	}
+	if _, err := f.CreatePullRequestComment(ctx, repoURL, 1, "hi", -1); err == nil {
+		t.Error("expected error for negative replyTo")
+	}
+	if _, err := f.CreatePullRequestComment(ctx, repoURL, 999, "hi", 0); err == nil {
+		t.Error("expected error for unknown PR")
+	}
+
+	injected := errors.New("comment failed")
+	f.SetCreatePullRequestCommentError(injected)
+	if _, err := f.CreatePullRequestComment(ctx, repoURL, 1, "retry", 0); !errors.Is(err, injected) {
+		t.Errorf("expected injected error, got %v", err)
+	}
+}

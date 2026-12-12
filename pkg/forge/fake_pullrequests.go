@@ -16,13 +16,16 @@ package forge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 var _ ChangeRequestCreator = (*FakeForge)(nil)
 var _ PullRequestReader = (*FakeForge)(nil)
+var _ PullRequestCommenter = (*FakeForge)(nil)
 
 type fakePRKey struct {
 	repoURL string
@@ -234,4 +237,79 @@ func (f *FakeForge) SetGetPullRequestError(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.getPullRequestError = err
+}
+
+// CreatePullRequestComment appends a top-level comment when replyTo is 0,
+// or an inline review reply when replyTo is positive, so subsequent
+// GetPullRequest calls observe it.
+func (f *FakeForge) CreatePullRequestComment(ctx context.Context, repoURL string, number int, body string, replyTo int64) (*PullRequestComment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.createPullRequestCommentError != nil {
+		err := f.createPullRequestCommentError
+		f.createPullRequestCommentError = nil
+		return nil, err
+	}
+	if number <= 0 {
+		return nil, fmt.Errorf("invalid pull request number %d", number)
+	}
+	if strings.TrimSpace(body) == "" {
+		return nil, errors.New("comment body must not be empty")
+	}
+	if replyTo < 0 {
+		return nil, fmt.Errorf("invalid reply-to comment ID %d", replyTo)
+	}
+
+	found := false
+	for _, pr := range f.pullRequests[repoURL] {
+		if pr.Number == number {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("pull request %d not found in %s", number, repoURL)
+	}
+
+	d := f.ensurePRDetails(repoURL, number)
+	id := f.nextCommentID + 1
+	for _, c := range d.comments {
+		if c.ID >= id {
+			id = c.ID + 1
+		}
+	}
+	for _, c := range d.reviewComments {
+		if c.ID >= id {
+			id = c.ID + 1
+		}
+	}
+	f.nextCommentID = id
+
+	now := time.Now().UTC()
+	comment := PullRequestComment{
+		ID:        id,
+		Body:      body,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if replyTo > 0 {
+		d.reviewComments = append(d.reviewComments, PullRequestReviewComment{
+			ID:          id,
+			InReplyToID: replyTo,
+			Body:        body,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		})
+	} else {
+		d.comments = append(d.comments, comment)
+	}
+	return &comment, nil
+}
+
+// SetCreatePullRequestCommentError sets an error to be returned once by the next CreatePullRequestComment call.
+func (f *FakeForge) SetCreatePullRequestCommentError(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createPullRequestCommentError = err
 }

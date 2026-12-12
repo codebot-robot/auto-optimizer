@@ -90,6 +90,13 @@ type PullRequestReader interface {
 	GetPullRequest(ctx context.Context, repoURL string, number int) (*PullRequestDetails, error)
 }
 
+// PullRequestCommenter posts top-level pull request comments and inline review replies.
+type PullRequestCommenter interface {
+	// CreatePullRequestComment posts a top-level comment when replyTo is 0,
+	// or replies to the inline review comment identified by replyTo when positive.
+	CreatePullRequestComment(ctx context.Context, repoURL string, number int, body string, replyTo int64) (*PullRequestComment, error)
+}
+
 // PushCredentialer provides credentials needed for control-plane git push operations.
 type PushCredentialer interface {
 	// PushCredentials returns username and password for pushing to repoURL.
