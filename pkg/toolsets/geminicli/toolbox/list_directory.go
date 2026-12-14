@@ -21,11 +21,14 @@ import (
 	"strings"
 )
 
-// ListDirectoryParams are the arguments of the list_directory tool.
+// ListDirectoryParams holds the JSON arguments for the [ListDirectoryToolName]
+// tool.
 type ListDirectoryParams struct {
-	// DirPath is the directory to list.
+	// DirPath names the directory to list. An empty value lists the workspace
+	// root.
 	DirPath string `json:"dir_path"`
-	// Ignore holds glob patterns for entries to omit from the listing.
+	// Ignore lists case-insensitive glob patterns for entry names to omit from
+	// the listing.
 	Ignore []string `json:"ignore,omitempty"`
 }
 

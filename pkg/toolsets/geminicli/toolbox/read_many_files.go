@@ -25,17 +25,19 @@ import (
 	"strings"
 )
 
-// ReadManyFilesParams are the arguments of the read_many_files tool.
+// ReadManyFilesParams holds the JSON arguments for the [ReadManyFilesToolName]
+// tool.
 type ReadManyFilesParams struct {
-	// Include holds glob patterns or paths to read.
+	// Include lists the required case-insensitive glob patterns or paths to
+	// read. Directory paths expand to match all files beneath them.
 	Include []string `json:"include"`
-	// Exclude holds glob patterns to skip (added to the default excludes).
+	// Exclude lists case-insensitive glob patterns to omit from the result.
 	Exclude []string `json:"exclude,omitempty"`
-	// Recursive is accepted for schema compatibility; recursion is controlled
-	// by '**' in the glob patterns.
+	// Recursive exists for gemini-cli schema compatibility. The "**" wildcard in
+	// glob patterns controls recursive traversal instead.
 	Recursive *bool `json:"recursive,omitempty"`
-	// UseDefaultExcludes toggles the built-in exclude list (default true).
-	// Note that we always skip alwaysSkippedDirs
+	// UseDefaultExcludes toggles the built-in exclude patterns and defaults to
+	// true when nil. Traversal always skips .git and node_modules directories.
 	UseDefaultExcludes *bool `json:"useDefaultExcludes,omitempty"`
 }
 

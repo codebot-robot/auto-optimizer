@@ -24,13 +24,15 @@ import (
 	"time"
 )
 
-// GlobParams are the arguments of the glob tool.
+// GlobParams holds the JSON arguments for the [GlobToolName] tool.
 type GlobParams struct {
-	// Pattern is the glob pattern to match, e.g. "src/**/*.go".
+	// Pattern specifies the required glob pattern to match, such as "src/**/*.go".
 	Pattern string `json:"pattern"`
-	// DirPath is the directory to search in (defaults to the workspace root).
+	// DirPath names the directory to search. An empty value searches the
+	// workspace root.
 	DirPath string `json:"dir_path,omitempty"`
-	// CaseSensitive makes matching case-sensitive (default false).
+	// CaseSensitive enables case-sensitive glob matching. Matching ignores case
+	// by default.
 	CaseSensitive bool `json:"case_sensitive,omitempty"`
 }
 

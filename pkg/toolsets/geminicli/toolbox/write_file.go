@@ -21,11 +21,12 @@ import (
 	"path/filepath"
 )
 
-// WriteFileParams are the arguments of the write_file tool.
+// WriteFileParams holds the JSON arguments for the [WriteFileToolName] tool.
 type WriteFileParams struct {
-	// FilePath is the file to write.
+	// FilePath names the required file to create or overwrite. The tool creates
+	// missing parent directories automatically.
 	FilePath string `json:"file_path"`
-	// Content is the full content to write.
+	// Content holds the complete file content to write.
 	Content string `json:"content"`
 }
 

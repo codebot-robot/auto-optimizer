@@ -28,34 +28,42 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/tools"
 )
 
-// GrepParams are the arguments of the grep_search tool.
+// GrepParams holds the JSON arguments for the [GrepToolName] tool.
 type GrepParams struct {
-	// Pattern is the regular expression to search for.
+	// Pattern specifies the required regular expression to search for.
 	Pattern string `json:"pattern"`
-	// DirPath is the directory (or single file) to search (defaults to the
-	// workspace root). Directories are searched recursively.
+	// DirPath names the directory or single file to search. An empty value
+	// searches the workspace root recursively.
 	DirPath string `json:"dir_path,omitempty"`
-	// IncludePattern is a glob restricting which files are searched.
-	// Ignored if DirPath is a single file.
+	// IncludePattern restricts directory searches with a case-sensitive glob
+	// matched against each file's relative path or basename. The search ignores
+	// IncludePattern when DirPath points to a single file.
 	IncludePattern string `json:"include_pattern,omitempty"`
-	// ExcludePattern is a regex; matching lines are omitted from the results.
-	// Ignored if DirPath is a single file.
+	// ExcludePattern specifies a regular expression that omits matching lines
+	// from the results.
 	ExcludePattern string `json:"exclude_pattern,omitempty"`
-	// NamesOnly returns only the matching file paths.
+	// NamesOnly limits output to the paths of files with matches.
 	NamesOnly bool `json:"names_only,omitempty"`
-	// CaseSensitive makes the search case-sensitive (default false).
+	// CaseSensitive enables case-sensitive matching for Pattern. Matching
+	// ignores case by default.
 	CaseSensitive bool `json:"case_sensitive,omitempty"`
-	// FixedStrings treats Pattern as a literal string.
+	// FixedStrings treats Pattern as a literal string instead of a regular
+	// expression.
 	FixedStrings bool `json:"fixed_strings,omitempty"`
-	// Context requests this many lines of context around each match (-C).
+	// Context sets the number of surrounding lines to show before and after each
+	// match, up to 1024.
 	Context int `json:"context,omitempty"`
-	// After requests this many lines after each match (-A).
+	// After sets the number of lines to show after each match, up to 1024. The
+	// search uses the larger of After and Context.
 	After int `json:"after,omitempty"`
-	// Before requests this many lines before each match (-B).
+	// Before sets the number of lines to show before each match, up to 1024. The
+	// search uses the larger of Before and Context.
 	Before int `json:"before,omitempty"`
-	// MaxMatchesPerFile bounds matches per file.
+	// MaxMatchesPerFile caps matches per file when positive. Non-positive values
+	// leave per-file matches unbounded.
 	MaxMatchesPerFile int `json:"max_matches_per_file,omitempty"`
-	// TotalMaxMatches bounds total matches (default 100).
+	// TotalMaxMatches caps total matches across all files, up to 1024.
+	// Non-positive values default to 100.
 	TotalMaxMatches int `json:"total_max_matches,omitempty"`
 }
 
