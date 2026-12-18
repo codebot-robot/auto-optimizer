@@ -336,11 +336,13 @@ scheduler and session manager enforce hard caps rather than trusting prompts.
 
 ## Web UI
 
-The web UI uses server-rendered HTML templates with no JavaScript framework and
-refreshes live views with standard HTML meta refresh tags. Server rendering keeps
-the binary self-contained and avoids a frontend build pipeline. The UI reads run
-state from `HeroRun` resources through the Kubernetes client and reads
-transcripts and event logs from the state volume.
+The web UI uses server-rendered HTML templates with no JavaScript framework.
+Server rendering keeps the binary self-contained and avoids a frontend build
+pipeline. Live run and session pages refresh in place by polling the current
+page URL with lightweight vanilla JavaScript and patching the `<main>` element
+without reloading the document. The UI reads run state from `HeroRun` resources
+through the Kubernetes client and reads transcripts and event logs from the
+state volume.
 
 ## Upstream dependencies
 
