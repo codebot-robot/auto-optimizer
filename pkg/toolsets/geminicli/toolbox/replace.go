@@ -21,19 +21,21 @@ import (
 	"strings"
 )
 
-// ReplaceParams are the arguments of the replace (edit) tool.
+// ReplaceParams holds the JSON arguments for the [ReplaceToolName] tool.
 type ReplaceParams struct {
-	// FilePath is the file to modify.
+	// FilePath names the required file to modify or create.
 	FilePath string `json:"file_path"`
-	// Instruction describes the intent of the change. It is not used by the
-	// implementation, but requiring it (as gemini-cli does) improves edit
-	// quality.
+	// Instruction describes the intent of the change. The tool ignores this
+	// field at runtime. The schema requests it to improve model edit quality.
 	Instruction string `json:"instruction,omitempty"`
-	// OldString is the exact literal text to replace. Empty creates a new file.
+	// OldString holds the exact literal text to replace. An empty value creates
+	// a new file and fails if the target already exists.
 	OldString string `json:"old_string"`
-	// NewString is the exact literal replacement text.
+	// NewString holds the exact literal replacement text or the initial content
+	// for a new file.
 	NewString string `json:"new_string"`
-	// AllowMultiple permits replacing every occurrence of OldString.
+	// AllowMultiple replaces every occurrence of OldString when true. When
+	// false, the edit fails if OldString appears more than once.
 	AllowMultiple bool `json:"allow_multiple,omitempty"`
 }
 

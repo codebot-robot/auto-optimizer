@@ -21,13 +21,15 @@ import (
 	"strings"
 )
 
-// ReadFileParams are the arguments of the read_file tool.
+// ReadFileParams holds the JSON arguments for the [ReadFileToolName] tool.
 type ReadFileParams struct {
-	// FilePath is the file to read.
+	// FilePath names the required text file to read.
 	FilePath string `json:"file_path"`
-	// StartLine is the optional 1-based first line to read.
+	// StartLine sets the 1-based first line to read. Non-positive values start
+	// at line 1.
 	StartLine int `json:"start_line,omitempty"`
-	// EndLine is the optional 1-based last line to read (inclusive).
+	// EndLine sets the inclusive 1-based last line to read. Each read returns at
+	// most 2000 lines.
 	EndLine int `json:"end_line,omitempty"`
 }
 

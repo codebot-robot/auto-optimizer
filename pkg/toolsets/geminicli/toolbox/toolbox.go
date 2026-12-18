@@ -13,13 +13,14 @@
 // limitations under the License.
 
 // Package toolbox implements the filesystem tools of the geminicli toolset in
-// Go. It is compiled into the geminicli-toolbox binary, which runs *inside* the
-// sandbox: the host-side tools send the LLM's tool arguments as JSON on stdin
-// and receive the model-facing result on stdout.
+// Go. The cmd/geminicli-toolbox binary wraps this package and runs inside the
+// sandbox. Host-side tools pass JSON arguments on stdin and read the
+// model-facing result from stdout.
 //
-// The tool names, parameters, and result formats follow gemini-cli
-// (https://github.com/google-gemini/gemini-cli, Apache-2.0, Copyright Google
-// LLC), reimplemented in Go so the sandbox image does not need Node.js.
+// This package mirrors the tool names, parameters, and result formats from
+// https://github.com/google-gemini/gemini-cli under the Apache 2.0 license.
+// Reimplementing these tools in Go removes the need for a Node.js runtime in
+// the sandbox image.
 package toolbox
 
 import (
@@ -30,8 +31,8 @@ import (
 	"path/filepath"
 )
 
-// Tool names understood by Run. These match gemini-cli's tool names so that
-// prompts and model behavior transfer directly.
+// Tool name constants identify the filesystem tools that [Run] accepts. They
+// match gemini-cli tool names so prompts and model behavior transfer directly.
 const (
 	ListDirectoryToolName = "list_directory"
 	ReadFileToolName      = "read_file"
@@ -42,10 +43,11 @@ const (
 	ReadManyFilesToolName = "read_many_files"
 )
 
-// Run executes the named tool with the given JSON parameters. Relative paths
-// in the parameters are resolved against root. The returned string is the
-// model-facing tool result; a returned error is also model-facing (it
-// describes why the tool call failed, e.g. "file not found").
+// Run executes toolName with JSON arguments from paramsJSON and resolves
+// relative paths against root. It treats an empty paramsJSON slice as an empty
+// JSON object. Run returns the model-facing output string on success or a
+// model-facing error when toolName is unknown, paramsJSON is invalid, or the
+// tool fails.
 func Run(ctx context.Context, root string, toolName string, paramsJSON []byte) (string, error) {
 	switch toolName {
 	case ListDirectoryToolName:

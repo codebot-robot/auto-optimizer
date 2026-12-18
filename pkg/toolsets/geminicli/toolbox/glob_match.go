@@ -20,19 +20,21 @@ import (
 	"strings"
 )
 
-// GlobMatcher matches a single glob pattern, and pre-computes the expanded
-// glob patterns to avoid re-expanding on every match.
+// GlobMatcher matches slash-separated paths against one compiled glob pattern.
+// It precomputes brace-expanded patterns so repeated calls to
+// [GlobMatcher.Matches] do not re-expand braces.
 type GlobMatcher struct {
 	pattern       string
 	caseSensitive bool
 	sections      []string
 }
 
-// NewGlobMatcher creates a new GlobMatcher.
-// In addition to the path.Match syntax within a segment
-// ('*', '?', '[...]'), it supports '**' (matches zero or more path segments)
-// and brace alternation ('{a,b}'), which gemini-cli's tool descriptions
-// advertise (e.g. "src/**/*.{ts,tsx}").
+// NewGlobMatcher compiles pattern into a [GlobMatcher]. It supports [path.Match]
+// syntax within each path segment, "**" across zero or more segments, and brace
+// alternation such as "src/**/*.{ts,tsx}". When caseSensitive is false, matching
+// folds both pattern and candidate paths to lowercase. NewGlobMatcher validates
+// every expanded segment with [path.Match] and returns an error on invalid
+// syntax.
 func NewGlobMatcher(pattern string, caseSensitive bool) (*GlobMatcher, error) {
 	m := &GlobMatcher{
 		pattern:       pattern,
@@ -57,8 +59,8 @@ func NewGlobMatcher(pattern string, caseSensitive bool) (*GlobMatcher, error) {
 	return m, nil
 }
 
-// Matches checks whether the slash-separated relative path p matches the
-// glob pattern.
+// Matches reports whether the slash-separated path p matches the compiled glob
+// pattern.
 func (m *GlobMatcher) Matches(p string) bool {
 	if !m.caseSensitive {
 		p = strings.ToLower(p)
@@ -73,7 +75,8 @@ func (m *GlobMatcher) Matches(p string) bool {
 	return false
 }
 
-// MatchAnyGlob reports whether p matches any of the given matchers.
+// MatchAnyGlob reports whether the slash-separated path p matches at least one
+// matcher in matchers. It returns false when matchers is empty.
 func MatchAnyGlob(matchers []*GlobMatcher, p string) bool {
 	for _, m := range matchers {
 		if m.Matches(p) {
