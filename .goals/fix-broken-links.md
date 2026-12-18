@@ -2,16 +2,18 @@
 budget:
   maxDuration: 15m
 ---
-# Fix broken links in Markdown documentation
+# Fix broken links in documentation
 
-Check Markdown files across the repository, including `README.md`, `AGENTS.md`,
-and files under `docs/`, for broken relative file links and broken `#anchor`
-fragments. Ignore test fixtures under `testdata/` and do not make external
-network requests to check `http://` or `https://` URLs.
+Documentation files across the repository, including `README.md`, `AGENTS.md`,
+`llms.txt`, and Markdown files under `docs/`, use valid relative file links and
+valid `#anchor` fragments.
 
-Fix a broken link only when the intended target is clear from existing files
-and headings. Never fabricate new files, sections, or content to satisfy a
-broken link.
+Each fix updates a broken link only when existing files and headings make the
+intended target clear. Fixes preserve surrounding prose and never fabricate new
+files, sections, or content to satisfy a broken link. Link checks stay local to
+the repository and make no external network requests to `http://` or `https://`
+URLs.
 
-If you fix links, commit your changes and call `open_pull_request`. If no
-broken links exist, call `finish` with a brief summary.
+Each pull request stays small and focused on broken documentation links. Pull
+requests leave `.goals/`, test fixtures under `testdata/`, and non-documentation
+source files untouched.
