@@ -795,7 +795,7 @@ func (r *Reconciler) updatePullRequest(ctx context.Context, obj *herorunv1alpha1
 		}
 	}
 
-	tip, err := r.exportAndPushUpdate(ctx, obj, sb, f, details.Head, details.Base, hr.Spec.BaseCommit, req.Number)
+	tip, err := r.exportAndPushUpdate(ctx, obj, sb, f, details.Head, details.Base, hr, req.Number)
 	if err != nil {
 		return nil, err
 	}
@@ -850,8 +850,8 @@ func (r *Reconciler) runGoalVerify(ctx context.Context, sb tools.Sandbox, verify
 	return nil
 }
 
-func (r *Reconciler) exportAndPushUpdate(ctx context.Context, obj *herorunv1alpha1.Session, sb tools.Sandbox, f forge.Forge, branch, prBase, runBase string, prNumber int) (string, error) {
-	baseCommit := resolveUpdateBaseCommit(ctx, sb, f, obj.Spec.Repository, prBase, runBase)
+func (r *Reconciler) exportAndPushUpdate(ctx context.Context, obj *herorunv1alpha1.Session, sb tools.Sandbox, f forge.Forge, branch, prBase string, hr *herorunv1alpha1.HeroRun, prNumber int) (string, error) {
+	baseCommit := resolveUpdateBaseCommit(ctx, sb, f, obj.Spec.Repository, prBase, hr.Spec.BaseCommit)
 	destDir, err := os.MkdirTemp("", "ao-export-*")
 	if err != nil {
 		return "", fmt.Errorf("creating temp dir for export: %w", err)
@@ -862,11 +862,14 @@ func (r *Reconciler) exportAndPushUpdate(ctx context.Context, obj *herorunv1alph
 		}
 	}()
 
+	allowGoalEdits := hr.Spec.GoalDefinition != nil && hr.Spec.GoalDefinition.AllowGoalEdits
 	exportRes, err := session.ExportCommits(ctx, sb, session.ExportOptions{
 		RepoDir:        "/workspace/repo",
 		Base:           baseCommit,
 		DestDir:        destDir,
 		ExpectedAuthor: r.opts.GitAuthor,
+		AllowGoalEdits: allowGoalEdits,
+		GoalName:       hr.Spec.Goal,
 	})
 	if err != nil {
 		return "", err

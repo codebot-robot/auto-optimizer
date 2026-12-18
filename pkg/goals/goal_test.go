@@ -493,3 +493,35 @@ func TestParse_Eternal(t *testing.T) {
 		})
 	}
 }
+
+func TestParse_AllowGoalEdits(t *testing.T) {
+	tests := []struct {
+		name    string
+		data    string
+		want    bool
+		wantErr bool
+	}{
+		{name: "true", data: "---\nallowGoalEdits: true\n---\n# Meta goal\n", want: true},
+		{name: "false", data: "---\nallowGoalEdits: false\n---\n# Normal goal\n", want: false},
+		{name: "omitted defaults to false", data: "---\nverify: go test ./...\n---\n# Default goal\n", want: false},
+		{name: "non-boolean rejected", data: "---\nallowGoalEdits: \"yes\"\n---\n# Invalid goal\n", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g, err := goals.Parse("meta-goal", []byte(tc.data))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Parse failed: %v", err)
+			}
+			if g.AllowGoalEdits != tc.want {
+				t.Errorf("AllowGoalEdits = %v, want %v", g.AllowGoalEdits, tc.want)
+			}
+		})
+	}
+}

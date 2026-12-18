@@ -729,11 +729,19 @@ func (w *runWorkflow) exportCommits(ctx context.Context, sb *session.Sandbox, ph
 		}
 	}
 
+	allowGoalEdits := w.run.Goal != nil && w.run.Goal.AllowGoalEdits
+	goalName := w.run.GoalName
+	if goalName == "" && w.run.Goal != nil {
+		goalName = w.run.Goal.Name
+	}
+
 	exportRes, err := sb.ExportCommits(ctx, session.ExportOptions{
 		RepoDir:        "/workspace/repo",
 		Base:           w.run.BaseCommit,
 		DestDir:        destDir,
 		ExpectedAuthor: w.orch.gitAuthor,
+		AllowGoalEdits: allowGoalEdits,
+		GoalName:       goalName,
 	})
 	if err != nil {
 		cleanup()

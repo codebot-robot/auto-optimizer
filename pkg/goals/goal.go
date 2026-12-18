@@ -42,15 +42,16 @@ const (
 
 // Goal represents a parsed and validated goal definition.
 type Goal struct {
-	Name     string   `json:"name"`
-	Body     string   `json:"body"`
-	Hash     string   `json:"hash"`
-	Metric   *Metric  `json:"metric,omitempty"`
-	Verify   string   `json:"verify,omitempty"`
-	Budget   *Budget  `json:"budget,omitempty"`
-	Schedule string   `json:"schedule,omitempty"`
-	Agents   []string `json:"agents,omitempty"`
-	Eternal  bool     `json:"eternal,omitempty"`
+	Name           string   `json:"name"`
+	Body           string   `json:"body"`
+	Hash           string   `json:"hash"`
+	Metric         *Metric  `json:"metric,omitempty"`
+	Verify         string   `json:"verify,omitempty"`
+	Budget         *Budget  `json:"budget,omitempty"`
+	Schedule       string   `json:"schedule,omitempty"`
+	Agents         []string `json:"agents,omitempty"`
+	Eternal        bool     `json:"eternal,omitempty"`
+	AllowGoalEdits bool     `json:"allowGoalEdits,omitempty"`
 }
 
 // Kind returns KindMetric if the goal has a Metric section, or KindJudged otherwise.
@@ -78,12 +79,13 @@ type Budget struct {
 }
 
 type rawGoal struct {
-	Metric   *rawMetric `json:"metric"`
-	Verify   string     `json:"verify"`
-	Budget   *rawBudget `json:"budget"`
-	Schedule string     `json:"schedule"`
-	Agents   []string   `json:"agents"`
-	Eternal  bool       `json:"eternal"`
+	Metric         *rawMetric `json:"metric"`
+	Verify         string     `json:"verify"`
+	Budget         *rawBudget `json:"budget"`
+	Schedule       string     `json:"schedule"`
+	Agents         []string   `json:"agents"`
+	Eternal        bool       `json:"eternal"`
+	AllowGoalEdits bool       `json:"allowGoalEdits"`
 }
 
 type rawMetric struct {
@@ -145,6 +147,7 @@ func Parse(name string, data []byte) (*Goal, error) {
 	g.Verify = raw.Verify
 	g.Agents = raw.Agents
 	g.Eternal = raw.Eternal
+	g.AllowGoalEdits = raw.AllowGoalEdits
 
 	if raw.Budget != nil {
 		b := &Budget{

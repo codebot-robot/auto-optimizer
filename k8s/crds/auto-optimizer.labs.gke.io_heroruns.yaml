@@ -91,6 +91,11 @@ spec:
                     items:
                       type: string
                     type: array
+                  allowGoalEdits:
+                    description: AllowGoalEdits permits the run to create or modify
+                      other .goals/*.md files while still forbidding edits to its
+                      own goal file.
+                    type: boolean
                   body:
                     description: Body holds the Markdown description of the goal.
                     type: string

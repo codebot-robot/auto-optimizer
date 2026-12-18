@@ -48,9 +48,10 @@ func sampleGoal() *goals.Goal {
 			MaxDuration: "2h",
 			MaxCostUSD:  5.0,
 		},
-		Schedule: "on-change",
-		Agents:   []string{"coder", "reviewer"},
-		Eternal:  true,
+		Schedule:       "on-change",
+		Agents:         []string{"coder", "reviewer"},
+		Eternal:        true,
+		AllowGoalEdits: true,
 	}
 }
 

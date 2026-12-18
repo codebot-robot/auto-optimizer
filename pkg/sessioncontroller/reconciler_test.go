@@ -3447,9 +3447,10 @@ func TestReconcile_UpdatePullRequest(t *testing.T) {
 		gitAuthor = "Auto Optimizer <ao@example.com>"
 	)
 
-	runCase := func(
+	runCaseWithGoalDef := func(
 		t *testing.T,
-		name, repoURL, runID, baseSHA, verifyCmd string,
+		name, repoURL, runID, baseSHA string,
+		goalDef *herorunv1alpha1.GoalDefinition,
 		workDir string,
 		allowPR bool,
 		forgeFor func(string) (forge.Forge, error),
@@ -3471,14 +3472,12 @@ func TestReconcile_UpdatePullRequest(t *testing.T) {
 					Namespace: "ao-sandboxes",
 				},
 				Spec: herorunv1alpha1.HeroRunSpec{
-					RunID:      runID,
-					Repository: repoURL,
-					Goal:       "goal",
-					BaseCommit: baseSHA,
+					RunID:          runID,
+					Repository:     repoURL,
+					Goal:           "goal",
+					BaseCommit:     baseSHA,
+					GoalDefinition: goalDef,
 				},
-			}
-			if verifyCmd != "" {
-				hr.Spec.GoalDefinition = &herorunv1alpha1.GoalDefinition{Verify: verifyCmd}
 			}
 			objs = append(objs, hr)
 		}
@@ -3510,6 +3509,21 @@ func TestReconcile_UpdatePullRequest(t *testing.T) {
 			t.Fatalf("phase = %q (err=%q), want Succeeded", got.Status.Phase, got.Status.Error)
 		}
 		return env
+	}
+	runCase := func(
+		t *testing.T,
+		name, repoURL, runID, baseSHA, verifyCmd string,
+		workDir string,
+		allowPR bool,
+		forgeFor func(string) (forge.Forge, error),
+		stateStore state.Store,
+		handlers ...func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error),
+	) *testEnv {
+		var goalDef *herorunv1alpha1.GoalDefinition
+		if verifyCmd != "" {
+			goalDef = &herorunv1alpha1.GoalDefinition{Verify: verifyCmd}
+		}
+		return runCaseWithGoalDef(t, name, repoURL, runID, baseSHA, goalDef, workDir, allowPR, forgeFor, stateStore, handlers...)
 	}
 
 	captureTool := func(callID string, out *string) func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
@@ -3803,6 +3817,55 @@ func TestReconcile_UpdatePullRequest(t *testing.T) {
 		}
 		if gotTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch); gotTip != oldTip {
 			t.Errorf("remote branch moved despite .goals/ modification: got %s, want %s", gotTip, oldTip)
+		}
+	})
+
+	t.Run("allowGoalEdits permits other .goals/*.md and refuses self goal edit", func(t *testing.T) {
+		repoURL, bareDir, workDir, baseSHA := initTestPRRepo(t, branch)
+		if err := os.MkdirAll(filepath.Join(workDir, ".goals"), 0o755); err != nil {
+			t.Fatalf("MkdirAll .goals: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, ".goals", "other.md"), []byte("# New goal\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile other.md: %v", err)
+		}
+		runGit(t, workDir, "add", ".")
+		runGit(t, workDir, "commit", "-m", "add other goal")
+		wantTip := runGit(t, workDir, "rev-parse", "HEAD")
+
+		fakeForge := forge.NewFake()
+		fakeForge.SetRefs(repoURL, map[string]string{"refs/heads/main": baseSHA})
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{Number: 46, Head: branch, Base: "main", State: "open"}})
+		metaGoal := &herorunv1alpha1.GoalDefinition{AllowGoalEdits: true}
+
+		var toolResult string
+		runCaseWithGoalDef(t, "updateothergoal", repoURL, "run-meta-ok", baseSHA, metaGoal, workDir, true,
+			func(string) (forge.Forge, error) { return fakeForge, nil }, nil,
+			toolCallReply("call-meta", "update_pull_request", map[string]any{"number": 46}),
+			captureTool("call-meta", &toolResult),
+		)
+		if strings.Contains(toolResult, "error") {
+			t.Fatalf("unexpected error updating other goal: %s", toolResult)
+		}
+		if gotTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch); gotTip != wantTip {
+			t.Fatalf("remote branch = %s, want %s", gotTip, wantTip)
+		}
+
+		// Modifying the running goal's own file (.goals/goal.md) must still be refused.
+		if err := os.WriteFile(filepath.Join(workDir, ".goals", "goal.md"), []byte("self edit\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile goal.md: %v", err)
+		}
+		runGit(t, workDir, "add", ".")
+		runGit(t, workDir, "commit", "-m", "edit own goal")
+		runCaseWithGoalDef(t, "updateselfgoal", repoURL, "run-meta-self", baseSHA, metaGoal, workDir, true,
+			func(string) (forge.Forge, error) { return fakeForge, nil }, nil,
+			toolCallReply("call-self", "update_pull_request", map[string]any{"number": 46}),
+			captureTool("call-self", &toolResult),
+		)
+		if !strings.Contains(toolResult, ".goals/") {
+			t.Errorf("tool result = %q, want .goals/ refusal", toolResult)
+		}
+		if gotTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch); gotTip != wantTip {
+			t.Errorf("remote branch moved despite self goal edit: got %s, want %s", gotTip, wantTip)
 		}
 	})
 

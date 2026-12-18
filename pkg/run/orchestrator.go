@@ -1259,7 +1259,16 @@ func buildSystemPrompt(basePrompt string, repo *state.Repo, run *state.Run, goal
 
 	sb.WriteString("# Rules\n\n")
 	sb.WriteString("- Read /workspace/AGENTS.md at the start of every session for operating instructions, memory, and current plans.\n")
-	sb.WriteString("- Never edit .goals/ or the metric script.\n")
+	if run != nil && run.Goal != nil && run.Goal.AllowGoalEdits {
+		goalName := cmp.Or(run.GoalName, run.Goal.Name)
+		if goalName != "" {
+			sb.WriteString(fmt.Sprintf("- You may create or improve other `.goals/*.md` files. Never edit your own goal file `.goals/%s.md` or the metric script.\n", goalName))
+		} else {
+			sb.WriteString("- You may create or improve other `.goals/*.md` files. Never edit your own goal file or the metric script.\n")
+		}
+	} else {
+		sb.WriteString("- Never edit .goals/ or the metric script.\n")
+	}
 	sb.WriteString("- Never change git user.name or user.email. The harness pre-configures git identity.\n")
 	sb.WriteString("- Keep changes focused.\n")
 	sb.WriteString("- Call the finish tool with a summary written for maintainers when you have nothing more to do.\n")
