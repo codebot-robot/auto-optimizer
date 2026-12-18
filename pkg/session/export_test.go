@@ -187,6 +187,47 @@ func TestExportCommits(t *testing.T) {
 			wantErr: ErrGoalsChanged,
 		},
 		{
+			name: "allowGoalEdits allows editing other top-level .goals/*.md files",
+			opts: ExportOptions{Base: base, AllowGoalEdits: true, GoalName: "meta"},
+			commands: map[string]cmdResult{
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":     {},
+				"git -C /workspace/repo diff --no-renames --name-only -z " + base + " HEAD": {stdout: ".goals/other.md\x00.goals/new-goal.md\x00"},
+				"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                   {stdout: tip + "\n"},
+				"git -C /workspace/repo rev-list --objects " + base + "..HEAD":              {stdout: "obj1\n"},
+				"git -C /workspace/repo pack-objects --stdout --no-thin -q":                 {},
+			},
+			startStdout: []byte("PACK-STREAM"),
+			wantTip:     tip,
+			wantPack:    []byte("PACK-STREAM"),
+		},
+		{
+			name: "allowGoalEdits refuses editing running goal's own file",
+			opts: ExportOptions{Base: base, AllowGoalEdits: true, GoalName: "meta"},
+			commands: map[string]cmdResult{
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":     {},
+				"git -C /workspace/repo diff --no-renames --name-only -z " + base + " HEAD": {stdout: ".goals/other.md\x00.goals/meta.md\x00"},
+			},
+			wantErr: ErrGoalsChanged,
+		},
+		{
+			name: "allowGoalEdits refuses nested or non-markdown files under .goals/",
+			opts: ExportOptions{Base: base, AllowGoalEdits: true, GoalName: "meta"},
+			commands: map[string]cmdResult{
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":     {},
+				"git -C /workspace/repo diff --no-renames --name-only -z " + base + " HEAD": {stdout: ".goals/sub/other.md\x00"},
+			},
+			wantErr: ErrGoalsChanged,
+		},
+		{
+			name: "allowGoalEdits without GoalName fails closed",
+			opts: ExportOptions{Base: base, AllowGoalEdits: true},
+			commands: map[string]cmdResult{
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":     {},
+				"git -C /workspace/repo diff --no-renames --name-only -z " + base + " HEAD": {stdout: ".goals/other.md\x00"},
+			},
+			wantErr: ErrGoalsChanged,
+		},
+		{
 			name: "expected author matches",
 			opts: ExportOptions{Base: base, ExpectedAuthor: "Bot <bot@example.com>"},
 			commands: map[string]cmdResult{

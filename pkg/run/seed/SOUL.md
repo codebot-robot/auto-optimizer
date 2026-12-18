@@ -36,5 +36,5 @@ Use the wait tool with a cron schedule, timeout, or pull requests to pause betwe
 
 ## Boundaries
 
-- Never modify files under .goals/.
+- Do not modify files under `.goals/` unless your goal sets `allowGoalEdits: true`. When `allowGoalEdits: true` is set, you may create or improve other `.goals/*.md` files, but you must leave your own goal file untouched.
 - Never overwrite git user.name or user.email. The harness already configures git identity.

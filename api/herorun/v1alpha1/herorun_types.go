@@ -73,6 +73,10 @@ type GoalDefinition struct {
 	// Eternal marks the goal as running continuously without a finite deadline or turn cap.
 	// +optional
 	Eternal bool `json:"eternal,omitempty"`
+
+	// AllowGoalEdits permits the run to create or modify other .goals/*.md files while still forbidding edits to its own goal file.
+	// +optional
+	AllowGoalEdits bool `json:"allowGoalEdits,omitempty"`
 }
 
 // MetricSpec defines benchmark measurement parameters for a metric goal.

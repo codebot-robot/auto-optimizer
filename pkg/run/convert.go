@@ -122,13 +122,14 @@ func HeroRunToRun(hr *herorunv1alpha1.HeroRun) (*state.Run, error) {
 
 	if hr.Spec.GoalDefinition != nil {
 		run.Goal = &goals.Goal{
-			Name:     hr.Spec.Goal,
-			Body:     hr.Spec.GoalDefinition.Body,
-			Hash:     hr.Spec.GoalDefinition.Hash,
-			Verify:   hr.Spec.GoalDefinition.Verify,
-			Schedule: hr.Spec.GoalDefinition.Schedule,
-			Agents:   slices.Clone(hr.Spec.GoalDefinition.Agents),
-			Eternal:  hr.Spec.GoalDefinition.Eternal,
+			Name:           hr.Spec.Goal,
+			Body:           hr.Spec.GoalDefinition.Body,
+			Hash:           hr.Spec.GoalDefinition.Hash,
+			Verify:         hr.Spec.GoalDefinition.Verify,
+			Schedule:       hr.Spec.GoalDefinition.Schedule,
+			Agents:         slices.Clone(hr.Spec.GoalDefinition.Agents),
+			Eternal:        hr.Spec.GoalDefinition.Eternal,
+			AllowGoalEdits: hr.Spec.GoalDefinition.AllowGoalEdits,
 		}
 		if hr.Spec.GoalDefinition.Metric != nil {
 			m := hr.Spec.GoalDefinition.Metric
@@ -207,12 +208,13 @@ func HeroRunFromRun(run *state.Run) *herorunv1alpha1.HeroRun {
 			hr.Spec.Goal = run.Goal.Name
 		}
 		hr.Spec.GoalDefinition = &herorunv1alpha1.GoalDefinition{
-			Body:     run.Goal.Body,
-			Hash:     run.Goal.Hash,
-			Verify:   run.Goal.Verify,
-			Schedule: run.Goal.Schedule,
-			Agents:   slices.Clone(run.Goal.Agents),
-			Eternal:  run.Goal.Eternal,
+			Body:           run.Goal.Body,
+			Hash:           run.Goal.Hash,
+			Verify:         run.Goal.Verify,
+			Schedule:       run.Goal.Schedule,
+			Agents:         slices.Clone(run.Goal.Agents),
+			Eternal:        run.Goal.Eternal,
+			AllowGoalEdits: run.Goal.AllowGoalEdits,
 		}
 		if run.Goal.Metric != nil {
 			m := run.Goal.Metric

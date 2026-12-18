@@ -3610,11 +3610,28 @@ func TestBuildSystemPrompt(t *testing.T) {
 		"finish",
 		"# Rules",
 		"/workspace/AGENTS.md",
+		"Never edit .goals/ or the metric script.",
 		"Never change git user.name or user.email",
 	}
 	for _, expected := range expectedSubstrings {
 		if !strings.Contains(prompt, expected) {
 			t.Errorf("buildSystemPrompt missing %q, got:\n%s", expected, prompt)
+		}
+	}
+
+	metaRun := &state.Run{
+		ID:         "20261104T120000Z-0002",
+		GoalName:   "meta-goals",
+		BaseCommit: "abcdef123456",
+		Goal:       &goals.Goal{Name: "meta-goals", AllowGoalEdits: true},
+	}
+	metaPrompt := buildSystemPrompt("Base prompt", repo, metaRun, "Propose better goals")
+	if strings.Contains(metaPrompt, "Never edit .goals/") {
+		t.Errorf("allowGoalEdits prompt should not say 'Never edit .goals/', got:\n%s", metaPrompt)
+	}
+	for _, expected := range []string{"other `.goals/*.md` files", "`.goals/meta-goals.md`"} {
+		if !strings.Contains(metaPrompt, expected) {
+			t.Errorf("allowGoalEdits prompt missing %q, got:\n%s", expected, metaPrompt)
 		}
 	}
 }

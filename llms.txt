@@ -12,7 +12,8 @@ Use only lowercase letters `a-z`, digits `0-9`, `-`, `_`, and `.` in `<name>`.
 Do not start a name with `-` or `.`, end it with `.` or `.lock`, or include `..`.
 
 The control plane freezes the goal definition at the base commit when a run starts.
-The harness rejects any candidate that modifies files under `.goals/`.
+By default, the harness rejects any candidate that modifies files under `.goals/`.
+Goals with `allowGoalEdits: true` on the base commit may create or improve other `.goals/*.md` files, while edits to their own `.goals/<name>.md` file remain forbidden.
 
 ## Write the what, not the how
 
@@ -32,6 +33,7 @@ The parser in [pkg/goals/goal.go](pkg/goals/goal.go) uses strict decoding and re
 Goals without a `metric` section are judged goals that maintainers evaluate on pull requests.
 
 - `eternal`: Set `true` for ongoing maintenance and code quality goals. An eternal run continues across periodic session rotations and keeps persistent memory in `/workspace/MEMORY.md` and `/workspace/PLAN.md`. Omit `schedule` and `budget` when `eternal: true`.
+- `allowGoalEdits`: Set `true` to allow a meta-goal to create or improve other `.goals/*.md` files through pull requests. Defaults to `false`. Even when enabled, the harness rejects edits to the running goal's own `.goals/<name>.md` file.
 - `schedule`: Set when the scheduler starts a finite run. Valid values are `on-change`, `daily`, `weekly`, and `manual`, with `on-change` as the default. Omit this field when `eternal: true`.
 - `verify`: Define a shell command that the harness runs from the repository root and requires to exit `0` before opening a pull request. Keep the command fast and ensure the sandbox image provides every required tool.
 - `budget.maxDuration`: Cap the wall-clock time of a finite run with a Go duration string such as `30m` or `2h`.

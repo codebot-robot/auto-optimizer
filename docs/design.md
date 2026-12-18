@@ -131,8 +131,11 @@ or JSON. Any non-zero exit fails measurement. The run retains full command
 output in logs so scripts can print diagnostic details freely.
 
 The orchestrator freezes the goal definition at the base commit before a session
-starts. If a candidate edits `.goals/` or the metric script, the harness rejects
-the candidate so an agent cannot weaken its own target.
+starts. By default, if a candidate edits `.goals/` or the metric script, the
+harness rejects the candidate so an agent cannot weaken its own target. A
+meta-goal can opt in with `allowGoalEdits: true` in its base-commit front matter
+to create or improve other `.goals/*.md` files, while edits to its own
+`.goals/<name>.md` file remain forbidden.
 
 ## Forge and repository watching
 
@@ -179,9 +182,10 @@ Tools split across the sandbox boundary:
 Run-scoped sessions manage pull requests through four control-plane tools:
 
 - **`open_pull_request`** runs inline in the control plane. It verifies the
-  candidate, exports committed changes from the sandbox while rejecting edits
-  under `.goals/`, pushes the run branch, opens or reuses the pull request, and
-  returns the pull request number and URL without ending the session.
+  candidate, exports committed changes from the sandbox while rejecting
+  disallowed edits under `.goals/`, pushes the run branch, opens or reuses the
+  pull request, and returns the pull request number and URL without ending the
+  session.
 - **`get_pull_request`** reads pull request metadata, top-level comments,
   inline review comments, reviews, and CI check runs.
 - **`update_pull_request`** verifies follow-up commits, exports them from the
@@ -246,11 +250,11 @@ watches, and bounded worker concurrency.
 A run progresses through `Pending`, `Preparing`, `Working`, `Selecting`, and
 `OpeningPR` before reaching a terminal outcome of `Succeeded`, `NoImprovement`,
 `VerifyFailed`, or `Failed`. During `Working`, a session calls
-`open_pull_request` inline to verify the candidate, reject empty diffs or edits
-under `.goals/`, export commits from the sandbox, push the deterministic branch
-`auto-optimizer/<goal>/<run-id>` with a lease, and open or reuse the pull
-request while keeping the session alive. Because this branch name is
-deterministic, retrying pull request creation reuses any existing open pull
+`open_pull_request` inline to verify the candidate, reject empty diffs or
+disallowed edits under `.goals/`, export commits from the sandbox, push the
+deterministic branch `auto-optimizer/<goal>/<run-id>` with a lease, and open or
+reuse the pull request while keeping the session alive. Because this branch name
+is deterministic, retrying pull request creation reuses any existing open pull
 request instead of creating duplicates.
 
 After opening a pull request, the session can call `wait` on that pull request,

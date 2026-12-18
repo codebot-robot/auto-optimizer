@@ -108,7 +108,16 @@ func (g *Git) Clean(ctx context.Context) (bool, error) {
 
 // ChangedPaths returns file paths changed between from and to revisions.
 func (g *Git) ChangedPaths(ctx context.Context, from, to string) ([]string, error) {
-	res, err := g.Run(ctx, "diff", "--name-only", "-z", from, to)
+	return g.changedPaths(ctx, from, to, false)
+}
+
+func (g *Git) changedPaths(ctx context.Context, from, to string, noRenames bool) ([]string, error) {
+	args := []string{"diff"}
+	if noRenames {
+		args = append(args, "--no-renames")
+	}
+	args = append(args, "--name-only", "-z", from, to)
+	res, err := g.Run(ctx, args...)
 	if err != nil {
 		return nil, err
 	}

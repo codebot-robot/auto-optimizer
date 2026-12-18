@@ -36,6 +36,8 @@ type ExportOptions struct {
 	Base           string // base commit SHA
 	DestDir        string // local directory for the packfile
 	ExpectedAuthor string // optional expected git author ("Name <email>")
+	AllowGoalEdits bool   // allow creating or modifying other .goals/*.md files
+	GoalName       string // running goal name; .goals/<GoalName>.md is always forbidden
 }
 
 // ExportResult holds the result of exporting commits from the sandbox.
@@ -48,7 +50,7 @@ var (
 	// ErrNoChanges is returned when the sandbox's git diff against base is empty.
 	ErrNoChanges = errors.New("no changes against base commit")
 
-	// ErrGoalsChanged is returned when the sandbox modified files under .goals/.
+	// ErrGoalsChanged is returned when the sandbox made a disallowed change under .goals/.
 	ErrGoalsChanged = errors.New("changes under .goals/ are not allowed")
 
 	// ErrUncommittedChanges is returned when the sandbox repository has uncommitted changes.
@@ -56,9 +58,9 @@ var (
 )
 
 // ExportCommits verifies that there are no uncommitted changes, checks that
-// changes against Base exist and do not touch .goals/, verifies commit authors
-// when ExpectedAuthor is set, and streams a git packfile containing all objects
-// between Base and HEAD to a local file in DestDir.
+// changes against Base exist and obey the .goals/ edit policy, verifies commit
+// authors when ExpectedAuthor is set, and streams a git packfile containing
+// all objects between Base and HEAD to a local file in DestDir.
 func (s *Sandbox) ExportCommits(ctx context.Context, opts ExportOptions) (*ExportResult, error) {
 	if s == nil {
 		return nil, errors.New("sandbox is required")
@@ -67,9 +69,9 @@ func (s *Sandbox) ExportCommits(ctx context.Context, opts ExportOptions) (*Expor
 }
 
 // ExportCommits verifies that there are no uncommitted changes, checks that
-// changes against Base exist and do not touch .goals/, verifies commit authors
-// when ExpectedAuthor is set, and streams a git packfile containing all objects
-// between Base and HEAD to a local file in DestDir.
+// changes against Base exist and obey the .goals/ edit policy, verifies commit
+// authors when ExpectedAuthor is set, and streams a git packfile containing
+// all objects between Base and HEAD to a local file in DestDir.
 func ExportCommits(ctx context.Context, sb tools.Sandbox, opts ExportOptions) (*ExportResult, error) {
 	log := scoped.Log(ctx)
 	if sb == nil {
@@ -97,8 +99,10 @@ func ExportCommits(ctx context.Context, sb tools.Sandbox, opts ExportOptions) (*
 		return nil, ErrUncommittedChanges
 	}
 
-	// 2. Check diff against base commit.
-	changedPaths, err := git.ChangedPaths(ctx, opts.Base, "HEAD")
+	// 2. Check diff against base commit. Disable rename detection when
+	// AllowGoalEdits is enabled so renaming the running goal's own file
+	// still reports its original path.
+	changedPaths, err := git.changedPaths(ctx, opts.Base, "HEAD", opts.AllowGoalEdits)
 	if err != nil {
 		return nil, fmt.Errorf("git diff --name-only: %w", err)
 	}
@@ -107,9 +111,8 @@ func ExportCommits(ctx context.Context, sb tools.Sandbox, opts ExportOptions) (*
 	}
 
 	for _, p := range changedPaths {
-		clean := path.Clean(strings.TrimPrefix(p, "./"))
-		if clean == ".goals" || strings.HasPrefix(clean, ".goals/") {
-			return nil, ErrGoalsChanged
+		if err := validateGoalPath(p, opts.AllowGoalEdits, opts.GoalName); err != nil {
+			return nil, err
 		}
 	}
 
@@ -179,4 +182,25 @@ func ExportCommits(ctx context.Context, sb tools.Sandbox, opts ExportOptions) (*
 		Tip:          tip,
 		PackfilePath: packFilename,
 	}, nil
+}
+
+func validateGoalPath(p string, allowGoalEdits bool, selfGoalName string) error {
+	clean := path.Clean(strings.TrimPrefix(p, "./"))
+	if clean != ".goals" && !strings.HasPrefix(clean, ".goals/") {
+		return nil
+	}
+	if !allowGoalEdits || selfGoalName == "" {
+		return ErrGoalsChanged
+	}
+	if clean == ".goals" {
+		return fmt.Errorf("%w: %s is not a top-level .goals/*.md file", ErrGoalsChanged, clean)
+	}
+	rel := strings.TrimPrefix(clean, ".goals/")
+	if strings.Contains(rel, "/") || !strings.HasSuffix(rel, ".md") || rel == ".md" {
+		return fmt.Errorf("%w: %s is not a top-level .goals/*.md file", ErrGoalsChanged, clean)
+	}
+	if strings.EqualFold(rel, selfGoalName+".md") {
+		return fmt.Errorf("%w: cannot modify running goal %s", ErrGoalsChanged, clean)
+	}
+	return nil
 }
