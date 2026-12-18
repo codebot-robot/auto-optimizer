@@ -630,6 +630,29 @@ func TestWebMethods_CreateListAndGet(t *testing.T) {
 	}
 }
 
+// waitForTurnComplete polls GetSessionDetail until the background turn for name
+// finishes. Tests call it after StartTurn so background writes to the store
+// complete before TempDir cleanup removes the directory.
+func waitForTurnComplete(t *testing.T, srv *Server, name string) *SessionDetail {
+	t.Helper()
+
+	ctx := t.Context()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		detail, err := srv.GetSessionDetail(ctx, name)
+		if err != nil {
+			t.Fatalf("GetSessionDetail(%q): %v", name, err)
+		}
+		if !detail.Summary.InFlight {
+			return detail
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for turn on session %q to finish", name)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestWebMethods_StartTurnAndBusy(t *testing.T) {
 	ctx := t.Context()
 	sb := &blockingSandbox{
@@ -645,6 +668,14 @@ func TestWebMethods_StartTurnAndBusy(t *testing.T) {
 	if err := srv.StartTurn(ctx, "turnsess", "run: uname -a"); err != nil {
 		t.Fatalf("StartTurn: %v", err)
 	}
+	var unblockOnce sync.Once
+	unblock := func() {
+		unblockOnce.Do(func() { close(sb.blockCh) })
+	}
+	defer func() {
+		unblock()
+		waitForTurnComplete(t, srv, "turnsess")
+	}()
 
 	// Wait until sandbox starts execution
 	select {
@@ -669,25 +700,9 @@ func TestWebMethods_StartTurnAndBusy(t *testing.T) {
 	}
 
 	// Unblock turn execution
-	close(sb.blockCh)
+	unblock()
 
-	// Poll until turn finishes
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		d, err := srv.GetSessionDetail(ctx, "turnsess")
-		if err == nil && !d.Summary.InFlight {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	detail, err = srv.GetSessionDetail(ctx, "turnsess")
-	if err != nil {
-		t.Fatalf("GetSessionDetail: %v", err)
-	}
-	if detail.Summary.InFlight {
-		t.Fatal("turn still in flight after unblocking")
-	}
+	detail = waitForTurnComplete(t, srv, "turnsess")
 	if len(detail.Messages) == 0 {
 		t.Error("expected messages in detail after turn finished")
 	}
@@ -1178,8 +1193,9 @@ func TestRunSessionsTreeAndSideBySideRuns(t *testing.T) {
 
 	// Standalone session without run allows StartTurn.
 	if err := srv.StartTurn(ctx, noRunParent, "message to standalone session"); err != nil {
-		t.Errorf("StartTurn on noRunParent: got %v, want nil", err)
+		t.Fatalf("StartTurn on noRunParent: got %v, want nil", err)
 	}
+	waitForTurnComplete(t, srv, noRunParent)
 }
 
 type mockSendMessageServer struct {
