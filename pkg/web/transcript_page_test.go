@@ -198,7 +198,7 @@ func TestRenderTranscriptPage_TerminalAndWaitingStates(t *testing.T) {
 			if !tc.terminal && !hasForm {
 				t.Errorf("expected Send Message form to remain visible for non-terminal session")
 			}
-			hasRefresh := strings.Contains(body, `http-equiv="refresh"`)
+			hasRefresh := strings.Contains(body, `data-refresh-interval="2000"`)
 			if tc.terminal && hasRefresh {
 				t.Errorf("unexpected auto-refresh for terminal session")
 			}

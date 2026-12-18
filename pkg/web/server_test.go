@@ -220,8 +220,8 @@ func TestAcceptance_SendMessageAndPoll(t *testing.T) {
 		t.Fatalf("post redirect status = %d, want 200", postResp.StatusCode)
 	}
 
-	// 3. Poll the transcript page until the refresh tag disappears
-	const refreshTag = `<meta http-equiv="refresh"`
+	// 3. Poll the transcript page until the refresh attribute disappears
+	const refreshAttr = `data-refresh-interval="2000"`
 	deadline := time.Now().Add(5 * time.Second)
 	var finalBody string
 
@@ -237,14 +237,14 @@ func TestAcceptance_SendMessageAndPoll(t *testing.T) {
 		}
 		finalBody = string(bodyBytes)
 
-		if !strings.Contains(finalBody, refreshTag) {
+		if !strings.Contains(finalBody, refreshAttr) {
 			break
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
 
-	if strings.Contains(finalBody, refreshTag) {
-		t.Fatal("turn timed out: refresh tag still present on transcript page")
+	if strings.Contains(finalBody, refreshAttr) {
+		t.Fatal("turn timed out: refresh attribute still present on transcript page")
 	}
 
 	// 4. Assert the Eliza reply is rendered in the page
@@ -282,7 +282,7 @@ func TestSendMessage_ToolCallExecution(t *testing.T) {
 	_ = postResp.Body.Close()
 
 	// Poll until turn finishes
-	const refreshTag = `<meta http-equiv="refresh"`
+	const refreshAttr = `data-refresh-interval="2000"`
 	deadline := time.Now().Add(5 * time.Second)
 	var finalBody string
 
@@ -297,14 +297,14 @@ func TestSendMessage_ToolCallExecution(t *testing.T) {
 			t.Fatalf("read: %v", err)
 		}
 		finalBody = string(bodyBytes)
-		if !strings.Contains(finalBody, refreshTag) {
+		if !strings.Contains(finalBody, refreshAttr) {
 			break
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
 
-	if strings.Contains(finalBody, refreshTag) {
-		t.Fatal("turn timed out: refresh tag still present")
+	if strings.Contains(finalBody, refreshAttr) {
+		t.Fatal("turn timed out: refresh attribute still present")
 	}
 
 	if !strings.Contains(finalBody, "run_command") {
@@ -382,7 +382,7 @@ func TestSendMessage_BusySessionReturns409(t *testing.T) {
 	// Unblock and wait for in-flight turn to finish before returning
 	close(sb.blockCh)
 
-	const refreshTag = `<meta http-equiv="refresh"`
+	const refreshAttr = `data-refresh-interval="2000"`
 	deadline := time.Now().Add(5 * time.Second)
 	var finalBody string
 	for time.Now().Before(deadline) {
@@ -396,14 +396,14 @@ func TestSendMessage_BusySessionReturns409(t *testing.T) {
 			t.Fatalf("read: %v", err)
 		}
 		finalBody = string(bodyBytes)
-		if !strings.Contains(finalBody, refreshTag) {
+		if !strings.Contains(finalBody, refreshAttr) {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	if strings.Contains(finalBody, refreshTag) {
-		t.Fatal("turn timed out: refresh tag still present on transcript page")
+	if strings.Contains(finalBody, refreshAttr) {
+		t.Fatal("turn timed out: refresh attribute still present on transcript page")
 	}
 }
 
@@ -1124,7 +1124,7 @@ func TestServer_ReposAndRuns(t *testing.T) {
 		"https://github.com/gke-labs/auto-optimizer/pull/99",
 		"/sessions/" + sessionID,
 		"Reduce p99 latency by 20%.",
-		"<meta http-equiv=\"refresh\" content=\"2\">",
+		`<main class="main-content" data-refresh-interval="2000">`,
 	} {
 		if !strings.Contains(bodyStr, want) {
 			t.Errorf("GET /runs/... missing expected substring %q", want)
