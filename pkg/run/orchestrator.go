@@ -285,7 +285,14 @@ type Orchestrator struct {
 	runIndexMu sync.RWMutex
 	runIndex   map[string]runIndexEntry
 
-	notifyCh chan event.TypedGenericEvent[reconcile.Request]
+	notifyCh       chan event.TypedGenericEvent[reconcile.Request]
+	notifyStopCh   chan struct{}
+	notifyMu       sync.Mutex
+	notifyPending  map[types.NamespacedName]struct{}
+	notifyQueue    []reconcile.Request
+	notifyDraining bool
+	notifyStopped  bool
+	notifyWG       sync.WaitGroup
 
 	runStatesMu sync.Mutex
 	runStates   map[string]*runState
@@ -376,6 +383,8 @@ func NewOrchestrator(opts OrchestratorOptions) (*Orchestrator, error) {
 		workspaceSize:         opts.WorkspaceSize,
 		runIndex:              make(map[string]runIndexEntry),
 		notifyCh:              make(chan event.TypedGenericEvent[reconcile.Request], 1024),
+		notifyStopCh:          make(chan struct{}),
+		notifyPending:         make(map[types.NamespacedName]struct{}),
 		runStates:             make(map[string]*runState),
 	}
 	return orch, nil
@@ -402,11 +411,17 @@ func (o *Orchestrator) RunPageURL(repo *state.Repo, run *state.Run) string {
 }
 
 // Notify enqueues a run for reconciliation.
-// If o is nil, Notify is a no-op.
+// If o is nil or the orchestrator has stopped, Notify is a no-op.
 func (o *Orchestrator) Notify(repo state.RepoKey, runID string) {
 	if o == nil {
 		return
 	}
+	select {
+	case <-o.notifyStopCh:
+		return
+	default:
+	}
+
 	name := sandboxNameForRun(runID)
 	o.recordRunIndex(name, repo, runID)
 
@@ -422,11 +437,68 @@ func (o *Orchestrator) Notify(repo state.RepoKey, runID string) {
 	}
 	select {
 	case o.notifyCh <- event.TypedGenericEvent[reconcile.Request]{Object: req}:
+		return
 	default:
-		go func() {
-			o.notifyCh <- event.TypedGenericEvent[reconcile.Request]{Object: req}
-		}()
 	}
+
+	o.notifyMu.Lock()
+	if o.notifyStopped {
+		o.notifyMu.Unlock()
+		return
+	}
+	if _, queued := o.notifyPending[req.NamespacedName]; !queued {
+		o.notifyPending[req.NamespacedName] = struct{}{}
+		o.notifyQueue = append(o.notifyQueue, req)
+	}
+	if !o.notifyDraining {
+		o.notifyDraining = true
+		o.notifyWG.Add(1)
+		go o.drainPendingNotifications()
+	}
+	o.notifyMu.Unlock()
+}
+
+func (o *Orchestrator) drainPendingNotifications() {
+	defer o.notifyWG.Done()
+	for {
+		o.notifyMu.Lock()
+		if o.notifyStopped || len(o.notifyQueue) == 0 {
+			o.notifyDraining = false
+			o.notifyMu.Unlock()
+			return
+		}
+		req := o.notifyQueue[0]
+		o.notifyQueue[0] = reconcile.Request{}
+		o.notifyQueue = o.notifyQueue[1:]
+		if len(o.notifyQueue) == 0 {
+			o.notifyQueue = nil
+		}
+		delete(o.notifyPending, req.NamespacedName)
+		o.notifyMu.Unlock()
+
+		select {
+		case o.notifyCh <- event.TypedGenericEvent[reconcile.Request]{Object: req}:
+		case <-o.notifyStopCh:
+			o.notifyMu.Lock()
+			o.notifyDraining = false
+			o.notifyMu.Unlock()
+			return
+		}
+	}
+}
+
+func (o *Orchestrator) stopNotifications() {
+	o.notifyMu.Lock()
+	if !o.notifyStopped {
+		o.notifyStopped = true
+		if o.notifyStopCh != nil {
+			close(o.notifyStopCh)
+		}
+		clear(o.notifyPending)
+		o.notifyQueue = nil
+	}
+	o.notifyMu.Unlock()
+	o.notifyWG.Wait()
 }
 
 // SetupWithManager registers the orchestrator with the controller-runtime manager.
@@ -454,11 +526,13 @@ func (o *Orchestrator) SetupWithManager(mgr manager.Manager) error {
 }
 
 // Start implements manager.Runnable. On manager startup it calls Resume,
-// which enqueues all non-terminal runs. It then blocks until ctx is cancelled.
+// which enqueues all non-terminal runs. It then blocks until ctx is cancelled
+// and waits for any background notification drain to exit.
 func (o *Orchestrator) Start(ctx context.Context) error {
 	o.managerCtxMu.Lock()
 	o.managerCtx = ctx
 	o.managerCtxMu.Unlock()
+	defer o.stopNotifications()
 	if err := o.Resume(ctx); err != nil {
 		scoped.Log(ctx).Error(err, "failed to resume interrupted runs on startup")
 	}
