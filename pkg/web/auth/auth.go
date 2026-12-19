@@ -33,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -291,6 +292,10 @@ func ClearSessionCookie(w http.ResponseWriter) {
 // issued by [NewGitHubHandler].
 const SessionDuration = 24 * time.Hour
 
+const maxOAuthResponseBytes = 1 << 20
+
+var errOAuthResponseTooLarge = errors.New("OAuth response body exceeded size limit")
+
 // These constants name the short-lived cookies that track a GitHub OAuth login.
 const (
 	// OAuthStateCookieName names the cookie that stores the random OAuth state
@@ -511,6 +516,7 @@ func (h *gitHubHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
+		scoped.Log(r.Context()).Error(err, "generating OAuth state token")
 		http.Error(w, "Failed to generate state", http.StatusInternalServerError)
 		return
 	}
@@ -529,7 +535,23 @@ func (h *gitHubHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
+func decodeOAuthJSON(r io.Reader, dst any) error {
+	body, err := io.ReadAll(io.LimitReader(r, maxOAuthResponseBytes+1))
+	if err != nil {
+		return fmt.Errorf("reading response body: %w", err)
+	}
+	if int64(len(body)) > maxOAuthResponseBytes {
+		return fmt.Errorf("%w (%d bytes)", errOAuthResponseTooLarge, maxOAuthResponseBytes)
+	}
+	if err := json.Unmarshal(body, dst); err != nil {
+		return fmt.Errorf("decoding JSON response: %w", err)
+	}
+	return nil
+}
+
 func (h *gitHubHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
+	log := scoped.Log(r.Context())
+
 	stateCookie, err := r.Cookie(OAuthStateCookieName)
 	if err != nil || stateCookie.Value == "" {
 		http.Error(w, "Missing state cookie", http.StatusBadRequest)
@@ -566,6 +588,7 @@ func (h *gitHubHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	tokenReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, tokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
+		log.Error(err, "creating GitHub OAuth token request")
 		http.Error(w, "Failed to create token request", http.StatusInternalServerError)
 		return
 	}
@@ -574,16 +597,18 @@ func (h *gitHubHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 
 	tokenResp, err := h.client.Do(tokenReq)
 	if err != nil {
+		log.Error(err, "exchanging GitHub OAuth code")
 		http.Error(w, "Token exchange failed", http.StatusBadGateway)
 		return
 	}
 	defer func() {
 		if closeErr := tokenResp.Body.Close(); closeErr != nil {
-			scoped.Log(r.Context()).V(2).Info("failed to close response body", "error", closeErr)
+			log.V(2).Info("failed to close response body", "error", closeErr)
 		}
 	}()
 
 	if tokenResp.StatusCode != http.StatusOK {
+		log.Error(fmt.Errorf("unexpected status %d", tokenResp.StatusCode), "exchanging GitHub OAuth code", "statusCode", tokenResp.StatusCode)
 		http.Error(w, "Token exchange failed", http.StatusBadGateway)
 		return
 	}
@@ -592,7 +617,13 @@ func (h *gitHubHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 		AccessToken string `json:"access_token"`
 		Error       string `json:"error"`
 	}
-	if err := json.NewDecoder(tokenResp.Body).Decode(&tokenData); err != nil || tokenData.AccessToken == "" {
+	if err := decodeOAuthJSON(tokenResp.Body, &tokenData); err != nil {
+		log.Error(err, "decoding GitHub OAuth token response")
+		http.Error(w, "Invalid token response", http.StatusBadGateway)
+		return
+	}
+	if tokenData.AccessToken == "" {
+		log.Error(errors.New("empty access token"), "decoding GitHub OAuth token response", "oauthError", tokenData.Error)
 		http.Error(w, "Invalid token response", http.StatusBadGateway)
 		return
 	}
@@ -600,6 +631,7 @@ func (h *gitHubHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	userEndpoint := strings.TrimRight(h.opts.APIURL, "/") + "/user"
 	userReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, userEndpoint, nil)
 	if err != nil {
+		log.Error(err, "creating GitHub user request")
 		http.Error(w, "Failed to create user request", http.StatusInternalServerError)
 		return
 	}
@@ -608,16 +640,18 @@ func (h *gitHubHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 
 	userResp, err := h.client.Do(userReq)
 	if err != nil {
+		log.Error(err, "fetching GitHub user")
 		http.Error(w, "Failed to fetch user", http.StatusBadGateway)
 		return
 	}
 	defer func() {
 		if closeErr := userResp.Body.Close(); closeErr != nil {
-			scoped.Log(r.Context()).V(2).Info("failed to close response body", "error", closeErr)
+			log.V(2).Info("failed to close response body", "error", closeErr)
 		}
 	}()
 
 	if userResp.StatusCode != http.StatusOK {
+		log.Error(fmt.Errorf("unexpected status %d", userResp.StatusCode), "fetching GitHub user", "statusCode", userResp.StatusCode)
 		http.Error(w, "Failed to fetch user", http.StatusBadGateway)
 		return
 	}
@@ -625,7 +659,13 @@ func (h *gitHubHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	var userData struct {
 		Login string `json:"login"`
 	}
-	if err := json.NewDecoder(userResp.Body).Decode(&userData); err != nil || userData.Login == "" {
+	if err := decodeOAuthJSON(userResp.Body, &userData); err != nil {
+		log.Error(err, "decoding GitHub user response")
+		http.Error(w, "Invalid user response", http.StatusBadGateway)
+		return
+	}
+	if userData.Login == "" {
+		log.Error(errors.New("empty login"), "decoding GitHub user response")
 		http.Error(w, "Invalid user response", http.StatusBadGateway)
 		return
 	}
@@ -638,10 +678,12 @@ func (h *gitHubHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !allowed {
+		log.Info("denied unauthorized GitHub user", "login", userData.Login)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusForbidden)
 		body := fmt.Sprintf("<!doctype html><html><head><title>403 Forbidden</title></head><body><h1>403 Forbidden</h1><p>User %q is not authorized.</p></body></html>\n", html.EscapeString(userData.Login))
 		if _, err := w.Write([]byte(body)); err != nil {
+			log.V(2).Info("writing forbidden response body", "error", err)
 			return
 		}
 		return
@@ -653,6 +695,7 @@ func (h *gitHubHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	encoded, err := sess.Encode(h.key)
 	if err != nil {
+		log.Error(err, "encoding session cookie")
 		http.Error(w, "Failed to encode session", http.StatusInternalServerError)
 		return
 	}
