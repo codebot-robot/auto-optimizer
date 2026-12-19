@@ -199,7 +199,8 @@ kubectl -n ao-system port-forward svc/ao 8080:8080
 
 Open `http://localhost:8080/` in your browser.
 Sign in with an authorized GitHub account.
-The web UI requires GitHub OAuth authentication for users listed in `AO_GITHUB_ALLOWED_USERS`, while local kind clusters run with `--insecure-no-auth`.
+The web UI requires GitHub OAuth authentication and limits sign-in to users listed in `AO_GITHUB_ALLOWED_USERS`.
+Local kind clusters run with `--insecure-no-auth`.
 The run page displays run details, the session tree, the phase timeline of state events, and the frozen goal definition.
 Follow any session link from the run page to inspect its transcript and tool executions.
 
