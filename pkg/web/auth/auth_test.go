@@ -15,6 +15,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -25,8 +26,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/go-logr/logr/funcr"
+
+	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 )
 
 func TestSessionRoundTrip(t *testing.T) {
@@ -587,6 +593,148 @@ func TestGitHubOAuth(t *testing.T) {
 
 		if recCorrectSlash.Code != http.StatusSeeOther {
 			t.Fatalf("logout with trailing slash code = %d, want 303", recCorrectSlash.Code)
+		}
+	})
+}
+
+func TestGitHubOAuthCallbackReliability(t *testing.T) {
+	const (
+		clientSecret = "super-secret-client-credential"
+		accessToken  = "super-secret-access-token"
+	)
+	pad := func(s string, n int) string { return s + strings.Repeat(" ", n-len(s)) }
+	tokenOK := `{"access_token":"` + accessToken + `"}`
+	userOK := `{"login":"OctoCat"}`
+
+	cases := []struct {
+		name              string
+		tokCode, usrCode  int
+		tokBody, usrBody  string
+		wantCode          int
+		wantLog           string
+		wantSessionCookie bool
+	}{
+		{"token at limit", http.StatusOK, http.StatusOK, pad(tokenOK, maxOAuthResponseBytes), userOK, http.StatusSeeOther, "", true},
+		{"token over limit", http.StatusOK, 0, pad(tokenOK, maxOAuthResponseBytes+1), "", http.StatusBadGateway, errOAuthResponseTooLarge.Error(), false},
+		{"user at limit", http.StatusOK, http.StatusOK, tokenOK, pad(userOK, maxOAuthResponseBytes), http.StatusSeeOther, "", true},
+		{"user over limit", http.StatusOK, http.StatusOK, tokenOK, pad(userOK, maxOAuthResponseBytes+1), http.StatusBadGateway, errOAuthResponseTooLarge.Error(), false},
+		{"token 500", http.StatusInternalServerError, 0, "err", "", http.StatusBadGateway, "500", false},
+		{"token oauth error", http.StatusOK, 0, `{"error":"bad_verification_code"}`, "", http.StatusBadGateway, "bad_verification_code", false},
+		{"user 503", http.StatusOK, http.StatusServiceUnavailable, tokenOK, "err", http.StatusBadGateway, "503", false},
+		{"user empty login", http.StatusOK, http.StatusOK, tokenOK, `{"login":""}`, http.StatusBadGateway, "empty login", false},
+	}
+
+	key := []byte("session-signing-key-32-bytes-long!")
+	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
+	newHandler := func(t *testing.T, baseURL string) http.Handler {
+		t.Helper()
+		h, err := NewGitHubHandler(GitHubOptions{
+			ClientID: "client-123", ClientSecret: clientSecret, PublicURL: "https://ao.example.com",
+			AllowedUsers: []string{"octocat"}, BaseURL: baseURL, APIURL: baseURL,
+		}, key, func() time.Time { return now }, http.NotFoundHandler())
+		if err != nil {
+			t.Fatalf("NewGitHubHandler: %v", err)
+		}
+		return h
+	}
+	captureLogs := func(t *testing.T) (func() string, context.Context) {
+		var mu sync.Mutex
+		var buf strings.Builder
+		logger := funcr.New(func(prefix, args string) {
+			mu.Lock()
+			defer mu.Unlock()
+			buf.WriteString(prefix + " " + args + "\n")
+		}, funcr.Options{Verbosity: 4})
+		return func() string {
+			mu.Lock()
+			defer mu.Unlock()
+			return buf.String()
+		}, scoped.WithLog(t.Context(), logger)
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/login/oauth/access_token":
+					w.WriteHeader(tc.tokCode)
+					_, _ = w.Write([]byte(tc.tokBody))
+				case "/user":
+					w.WriteHeader(tc.usrCode)
+					_, _ = w.Write([]byte(tc.usrBody))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			readLogs, ctx := captureLogs(t)
+			req := httptest.NewRequest(http.MethodGet, "/auth/github/callback?code=auth-code&state=s1", nil).WithContext(ctx)
+			req.AddCookie(&http.Cookie{Name: OAuthStateCookieName, Value: "s1"})
+			rec := httptest.NewRecorder()
+			newHandler(t, srv.URL).ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, tc.wantCode, rec.Body.String())
+			}
+			var gotCookie bool
+			for _, c := range rec.Result().Cookies() {
+				if c.Name == CookieName && c.Value != "" {
+					gotCookie = true
+				}
+			}
+			if gotCookie != tc.wantSessionCookie {
+				t.Errorf("session cookie = %v, want %v", gotCookie, tc.wantSessionCookie)
+			}
+			logged := readLogs()
+			if tc.wantLog != "" && !strings.Contains(logged, tc.wantLog) {
+				t.Errorf("logs missing %q:\n%s", tc.wantLog, logged)
+			}
+			for _, secret := range []string{clientSecret, accessToken} {
+				if strings.Contains(logged, secret) {
+					t.Errorf("logs leaked secret %q:\n%s", secret, logged)
+				}
+			}
+		})
+	}
+
+	t.Run("cancelled request aborts stalled token exchange", func(t *testing.T) {
+		started, release := make(chan struct{}), make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			close(started)
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		defer srv.Close()
+		defer close(release)
+
+		readLogs, baseCtx := captureLogs(t)
+		ctx, cancel := context.WithCancel(baseCtx)
+		defer cancel()
+		req := httptest.NewRequest(http.MethodGet, "/auth/github/callback?code=auth-code&state=s1", nil).WithContext(ctx)
+		req.AddCookie(&http.Cookie{Name: OAuthStateCookieName, Value: "s1"})
+		rec := httptest.NewRecorder()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			newHandler(t, srv.URL).ServeHTTP(rec, req)
+		}()
+		<-started
+		cancel()
+		<-done
+
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", rec.Code)
+		}
+		logged := readLogs()
+		if !strings.Contains(logged, context.Canceled.Error()) {
+			t.Errorf("logs missing cancellation diagnostic:\n%s", logged)
+		}
+		if strings.Contains(logged, clientSecret) {
+			t.Errorf("logs leaked client secret:\n%s", logged)
 		}
 	})
 }
