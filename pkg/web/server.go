@@ -29,6 +29,8 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/gke-labs/auto-optimizer/pkg/goals"
@@ -121,6 +123,11 @@ func NewServer(service SessionService, stateStore state.Store, starter RunStarte
 	}, nil
 }
 
+func (s *Server) writeInternalError(ctx context.Context, w http.ResponseWriter, err error, msg string, keysAndValues ...any) {
+	scoped.Log(ctx).Error(err, msg, keysAndValues...)
+	http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/healthz" && r.Method == http.MethodGet {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -134,7 +141,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/static/") && r.Method == http.MethodGet {
 		sub, err := fs.Sub(staticFS, "static")
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			s.writeInternalError(r.Context(), w, err, "opening static assets")
 			return
 		}
 		http.StripPrefix("/static/", http.FileServer(http.FS(sub))).ServeHTTP(w, r)
@@ -162,7 +169,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Validate CSRF on POST requests
 	if r.Method == http.MethodPost {
 		if err := s.validateCSRF(r); err != nil {
-			s.writeFormError(w, err)
+			s.writeFormError(r.Context(), w, err)
 			return
 		}
 	}
@@ -240,8 +247,7 @@ func (s *Server) ensureCSRFCookie(w http.ResponseWriter, r *http.Request) string
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	summaries, err := s.service.ListSessionSummaries(r.Context())
 	if err != nil {
-		scoped.Log(r.Context()).Error(err, "listing session summaries")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "listing session summaries")
 		return
 	}
 
@@ -277,8 +283,7 @@ func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
 
 	repos, err := s.stateStore.ListRepos(r.Context())
 	if err != nil {
-		scoped.Log(r.Context()).Error(err, "listing repositories")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "listing repositories")
 		return
 	}
 
@@ -286,8 +291,7 @@ func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
 	for _, repo := range repos {
 		goals, err := s.stateStore.ListGoals(r.Context(), repo.Key())
 		if err != nil {
-			scoped.Log(r.Context()).Error(err, "listing goals for repo", "repo", repo.Key())
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			s.writeInternalError(r.Context(), w, err, "listing goals for repo", "repo", repo.Key())
 			return
 		}
 		entries = append(entries, RepoEntry{
@@ -319,8 +323,7 @@ func (s *Server) lookupRepo(w http.ResponseWriter, r *http.Request, host, owner,
 			s.render404(w, r, fmt.Sprintf("Repository %q not found", key))
 			return nil, false
 		}
-		scoped.Log(r.Context()).Error(err, "getting repository", "repo", key)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "getting repository", "repo", key)
 		return nil, false
 	}
 	return repo, true
@@ -385,8 +388,7 @@ func (s *Server) handleGetRepo(w http.ResponseWriter, r *http.Request, host, own
 
 	data, err := s.loadRepoPageData(r.Context(), repo)
 	if err != nil {
-		scoped.Log(r.Context()).Error(err, "loading repo page data", "repo", repo.Key())
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "loading repo page data", "repo", repo.Key())
 		return
 	}
 
@@ -412,8 +414,7 @@ func (s *Server) handleGetGoal(w http.ResponseWriter, r *http.Request, host, own
 			s.render404(w, r, fmt.Sprintf("Goal %q not found", goalName))
 			return
 		}
-		scoped.Log(r.Context()).Error(err, "getting goal", "repo", repo.Key(), "goal", goalName)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "getting goal", "repo", repo.Key(), "goal", goalName)
 		return
 	}
 	if rec.Goal == nil {
@@ -422,8 +423,7 @@ func (s *Server) handleGetGoal(w http.ResponseWriter, r *http.Request, host, own
 
 	runs, err := run.ListRuns(r.Context(), s.kubeClient, s.namespace, repo.Key())
 	if err != nil {
-		scoped.Log(r.Context()).Error(err, "listing runs for goal", "repo", repo.Key(), "goal", goalName)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "listing runs for goal", "repo", repo.Key(), "goal", goalName)
 		return
 	}
 	var goalRuns []*state.Run
@@ -453,7 +453,7 @@ func (s *Server) handleGetGoal(w http.ResponseWriter, r *http.Request, host, own
 func (s *Server) handlePostGoalRun(w http.ResponseWriter, r *http.Request, host, owner, name, goalName string) {
 	var form struct{}
 	if err := s.parseForm(r, &form); err != nil {
-		s.writeFormError(w, err)
+		s.writeFormError(r.Context(), w, err)
 		return
 	}
 
@@ -468,8 +468,7 @@ func (s *Server) handlePostGoalRun(w http.ResponseWriter, r *http.Request, host,
 	}
 
 	if s.starter == nil {
-		scoped.Log(r.Context()).Error(errors.New("starter not configured"), "starting run", "repo", repo.Key(), "goal", goalName)
-		http.Error(w, "Run starter not configured", http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, errors.New("starter not configured"), "starting run", "repo", repo.Key(), "goal", goalName)
 		return
 	}
 
@@ -496,8 +495,7 @@ func (s *Server) handlePostGoalRun(w http.ResponseWriter, r *http.Request, host,
 			}
 			return
 		}
-		scoped.Log(r.Context()).Error(err, "starting run", "repo", repo.Key(), "goal", goalName)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "starting run", "repo", repo.Key(), "goal", goalName)
 		return
 	}
 
@@ -516,22 +514,19 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request, runID stri
 			s.render404(w, r, fmt.Sprintf("Run %q not found", runID))
 			return
 		}
-		scoped.Log(r.Context()).Error(err, "finding run", "run", runID)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "finding run", "run", runID)
 		return
 	}
 
 	events, err := s.stateStore.ReadEvents(r.Context(), runRec.Repo, runRec.ID)
 	if err != nil {
-		scoped.Log(r.Context()).Error(err, "reading events for run", "run", runID)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "reading events for run", "run", runID)
 		return
 	}
 
 	sessions, err := s.listRunSessions(r.Context(), runRec.ID)
 	if err != nil {
-		scoped.Log(r.Context()).Error(err, "listing sessions for run", "run", runID)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "listing sessions for run", "run", runID)
 		return
 	}
 
@@ -567,7 +562,7 @@ func isConflict(err error) bool {
 func (s *Server) handlePostRun(w http.ResponseWriter, r *http.Request, runID string) {
 	var form struct{}
 	if err := s.parseForm(r, &form); err != nil {
-		s.writeFormError(w, err)
+		s.writeFormError(r.Context(), w, err)
 		return
 	}
 
@@ -582,21 +577,18 @@ func (s *Server) handlePostRun(w http.ResponseWriter, r *http.Request, runID str
 			s.render404(w, r, fmt.Sprintf("Run %q not found", runID))
 			return
 		}
-		scoped.Log(r.Context()).Error(err, "finding run", "run", runID)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "finding run", "run", runID)
 		return
 	}
 
 	if s.starter == nil {
-		scoped.Log(r.Context()).Error(errors.New("starter not configured"), "starting run", "run", runID)
-		http.Error(w, "Run starter not configured", http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, errors.New("starter not configured"), "starting run", "run", runID)
 		return
 	}
 
 	repo, err := s.stateStore.GetRepo(r.Context(), runRec.Repo)
 	if err != nil {
-		scoped.Log(r.Context()).Error(err, "getting repo for run", "repo", runRec.Repo)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "getting repo for run", "repo", runRec.Repo)
 		return
 	}
 
@@ -630,8 +622,7 @@ func (s *Server) handlePostRun(w http.ResponseWriter, r *http.Request, runID str
 			}
 			return
 		}
-		scoped.Log(r.Context()).Error(err, "starting run", "run", runID, "goal", runRec.GoalName)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "starting run", "run", runID, "goal", runRec.GoalName)
 		return
 	}
 
@@ -645,8 +636,7 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request, name s
 			s.render404(w, r, fmt.Sprintf("Session %q not found", name))
 			return
 		}
-		scoped.Log(r.Context()).Error(err, "getting session detail", "session", name)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "getting session detail", "session", name)
 		return
 	}
 
@@ -671,7 +661,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Toolset string `form:"toolset"`
 	}
 	if err := s.parseForm(r, &form); err != nil {
-		s.writeFormError(w, err)
+		s.writeFormError(r.Context(), w, err)
 		return
 	}
 
@@ -687,7 +677,16 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.service.CreateNewSession(r.Context(), name, toolset); err != nil {
-		http.Error(w, "creating session: "+err.Error(), http.StatusBadRequest)
+		switch status.Code(err) {
+		case codes.InvalidArgument:
+			scoped.Log(r.Context()).V(2).Info("rejected invalid session creation request", "session", name, "toolset", toolset, "error", err)
+			http.Error(w, "Invalid session parameters", http.StatusBadRequest)
+		case codes.AlreadyExists:
+			scoped.Log(r.Context()).Error(err, "creating session", "session", name, "toolset", toolset)
+			http.Error(w, "Unable to create session", http.StatusConflict)
+		default:
+			s.writeInternalError(r.Context(), w, err, "creating session", "session", name, "toolset", toolset)
+		}
 		return
 	}
 
@@ -699,7 +698,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request, name 
 		Text string `form:"text"`
 	}
 	if err := s.parseForm(r, &form); err != nil {
-		s.writeFormError(w, err)
+		s.writeFormError(r.Context(), w, err)
 		return
 	}
 
@@ -711,7 +710,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request, name 
 
 	detail, err := s.service.GetSessionDetail(r.Context(), name)
 	if err != nil && !errors.Is(err, session.ErrNotFound) {
-		http.Error(w, "getting session: "+err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "getting session detail", "session", name)
 		return
 	}
 
@@ -732,12 +731,12 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request, name 
 
 func (s *Server) postToRun(w http.ResponseWriter, r *http.Request, repo, runID, text string) bool {
 	if s.orchestrator == nil {
-		http.Error(w, "orchestrator not available", http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, errors.New("orchestrator not configured"), "posting message to run", "run", runID, "repo", repo)
 		return false
 	}
 	repoKey, err := state.ParseRepoKey(repo)
 	if err != nil {
-		http.Error(w, "parsing repo key: "+err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "parsing repo key", "run", runID, "repo", repo)
 		return false
 	}
 	if err := s.orchestrator.PostMessage(r.Context(), repoKey, runID, text); err != nil {
@@ -745,7 +744,7 @@ func (s *Server) postToRun(w http.ResponseWriter, r *http.Request, repo, runID, 
 			http.Error(w, "Run is no longer working. Start a new run to continue.", http.StatusConflict)
 			return false
 		}
-		http.Error(w, "posting message: "+err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "posting message to run", "run", runID, "repo", repoKey)
 		return false
 	}
 	return true
@@ -759,7 +758,7 @@ func (s *Server) startStandaloneTurn(w http.ResponseWriter, r *http.Request, nam
 			}
 			return false
 		}
-		http.Error(w, "starting turn: "+err.Error(), http.StatusInternalServerError)
+		s.writeInternalError(r.Context(), w, err, "starting turn", "session", name)
 		return false
 	}
 	return true
