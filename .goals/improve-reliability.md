@@ -1,0 +1,32 @@
+---
+eternal: true
+verify: 'test -z "$(gofmt -l .)" && go vet ./... && go test ./...'
+---
+# Improve Go code reliability
+
+Production Go code under `pkg/` and `cmd/` handles failures, cancellation, and
+restarts cleanly. Services enforce resource bounds and prevent leaked
+goroutines, hung requests, and dropped errors.
+
+HTTP clients and servers enforce explicit timeouts and bounded request or
+response reads. Background goroutines and loops honor context cancellation and
+exit cleanly on shutdown. Callers close files, network connections, and
+response bodies reliably on both success and error paths. Error handling
+preserves root-cause chains with `%w` when callers inspect errors. Failure
+paths report diagnostics through `scoped.Log(ctx)` with structured fields.
+Reconcilers, workflow steps, and file-backed state stores remain idempotent and
+recover safely after crashes or partial failures.
+
+Each change fixes a concrete reliability defect or missing safeguard confirmed
+in the codebase. Every fix verifies the failure mode with deterministic tests
+that run without network access or fixed sleeps. Tests follow the rules in
+`AGENTS.md` and avoid thin wrapper checks, static copy assertions, or test-only
+constructor seams. Changes preserve documented behavior, API contracts, and
+security boundaries in `docs/design.md`. Changes avoid speculative
+abstractions, style-only refactors, and local workarounds for upstream bugs in
+`agent-sandbox`, `service-portals`, or `in-cluster-storage`.
+
+Each pull request addresses one reliability issue in a single package or
+component and changes at most about 200 lines including tests. Pull requests
+leave `.goals/`, generated files such as `zz_generated.*.go` and `*.pb.go`, and
+unrelated packages untouched.
