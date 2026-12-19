@@ -126,7 +126,11 @@ func WithTokenSource(ts oauth2.TokenSource) ClientOption {
 }
 
 // WithHTTPClient configures a custom http.Client for the Client.
+// It panics when httpClient is nil.
 func WithHTTPClient(httpClient *http.Client) ClientOption {
+	if httpClient == nil {
+		panic("llm: WithHTTPClient requires a non-nil http.Client")
+	}
 	return func(c *Client) {
 		c.httpClient = httpClient
 	}
@@ -211,6 +215,21 @@ type Choice struct {
 // spend several minutes on a single turn.
 const DefaultHTTPTimeout = 10 * time.Minute
 
+const maxResponseBytes = 10 << 20
+
+var errResponseTooLarge = errors.New("response body exceeded size limit")
+
+func readResponseBody(r io.Reader) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, maxResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > maxResponseBytes {
+		return nil, fmt.Errorf("%w (%d bytes)", errResponseTooLarge, maxResponseBytes)
+	}
+	return body, nil
+}
+
 // NewClient initializes a new OpenAI-compatible LLM client.
 func NewClient(baseURL, apiKey string, opts ...ClientOption) (*Client, error) {
 	c := &Client{
@@ -280,10 +299,10 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req ChatCompletionReq
 		}
 	}()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := readResponseBody(resp.Body)
 	if err != nil {
 		wrapped := fmt.Errorf("llm: failed to read response body: %w", err)
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && !errors.Is(err, errResponseTooLarge) {
 			return nil, &RetryableError{Err: wrapped}
 		}
 		return nil, wrapped
