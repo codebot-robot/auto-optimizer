@@ -91,7 +91,8 @@ func ValidateGoalName(name string) error {
 
 // ParseRepoURL parses a git URL, HTTP URL, host/owner/name shorthand, or local
 // filesystem path into a validated [RepoKey].
-// Local paths map to host "local".
+// Local paths map to host "local". ParseRepoURL rejects HTTP and HTTPS URLs
+// that contain embedded credentials.
 func ParseRepoURL(rawURL string) (RepoKey, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
@@ -123,7 +124,15 @@ func ParseRepoURL(rawURL string) (RepoKey, error) {
 	if strings.Contains(trimmed, "://") {
 		u, err := url.Parse(trimmed)
 		if err != nil {
-			return RepoKey{}, fmt.Errorf("parsing URL %q: %w", trimmed, err)
+			var urlErr *url.Error
+			if errors.As(err, &urlErr) && urlErr.Err != nil {
+				return RepoKey{}, fmt.Errorf("parsing repository URL: %w", urlErr.Err)
+			}
+			return RepoKey{}, errors.New("parsing repository URL: invalid URL")
+		}
+
+		if (u.Scheme == "http" || u.Scheme == "https") && u.User != nil {
+			return RepoKey{}, errors.New("repository URL must not contain embedded credentials")
 		}
 
 		if u.Scheme == "file" {

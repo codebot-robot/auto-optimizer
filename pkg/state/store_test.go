@@ -626,6 +626,67 @@ func TestParseRepoURL(t *testing.T) {
 	}
 }
 
+func TestParseRepoURL_RejectsEmbeddedCredentials(t *testing.T) {
+	tests := []struct {
+		name          string
+		input         string
+		secret        string
+		wantErrSubstr string
+	}{
+		{
+			name:          "https user and password",
+			input:         "https://user:secret@github.com/org/repo",
+			secret:        "secret",
+			wantErrSubstr: "embedded credentials",
+		},
+		{
+			name:          "https token username",
+			input:         "https://ghp_secret@github.com/org/repo",
+			secret:        "ghp_secret",
+			wantErrSubstr: "embedded credentials",
+		},
+		{
+			name:          "http user and password",
+			input:         "http://user:secret@localhost:8080/org/repo",
+			secret:        "secret",
+			wantErrSubstr: "embedded credentials",
+		},
+		{
+			name:          "uppercase https scheme",
+			input:         "HTTPS://user:secret@github.com/org/repo",
+			secret:        "secret",
+			wantErrSubstr: "embedded credentials",
+		},
+		{
+			name:          "malformed escape with credentials",
+			input:         "https://user:secret@github.com/org/%zz",
+			secret:        "secret",
+			wantErrSubstr: "invalid URL escape",
+		},
+		{
+			name:          "malformed port with credentials",
+			input:         "https://user:secret@github.com:badport/org/repo",
+			secret:        "secret",
+			wantErrSubstr: "invalid port",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseRepoURL(tc.input)
+			if err == nil {
+				t.Fatalf("ParseRepoURL(%q) expected error, got nil", tc.input)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Errorf("ParseRepoURL error = %q, want substring %q", err.Error(), tc.wantErrSubstr)
+			}
+			if strings.Contains(err.Error(), tc.secret) {
+				t.Errorf("ParseRepoURL error leaked secret: %v", err)
+			}
+		})
+	}
+}
+
 func TestValidation(t *testing.T) {
 	// RepoKey validation
 	if err := ValidateRepoKey(RepoKey{Host: "", Owner: "o", Name: "n"}); err == nil {
