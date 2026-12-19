@@ -1022,10 +1022,22 @@ func (s *Server) SessionDepth(ctx context.Context, name string) (int, error) {
 	return meta.Depth(), nil
 }
 
-// Shutdown cancels all in-flight standalone turns started by [Server.StartTurn]
+const shutdownTimeout = 5 * time.Second
+
+// Run blocks until ctx ends, then cancels all in-flight standalone turns
+// started by [Server.StartTurn] and waits up to 5 seconds for them to exit.
+// Subsequent calls to StartTurn return [ErrServerClosed].
+func (s *Server) Run(ctx context.Context) error {
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	return s.shutdown(shutdownCtx)
+}
+
+// shutdown cancels all in-flight standalone turns started by [Server.StartTurn]
 // and waits until they exit or ctx ends. Subsequent calls to StartTurn return
-// [ErrServerClosed]. Shutdown is safe to call multiple times.
-func (s *Server) Shutdown(ctx context.Context) error {
+// [ErrServerClosed]. shutdown is safe to call multiple times.
+func (s *Server) shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.closed = true
 	cancels := make([]context.CancelFunc, 0, len(s.turnCancels))

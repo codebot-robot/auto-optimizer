@@ -19,7 +19,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"sync"
+	"time"
 
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 )
@@ -34,6 +37,46 @@ type Func func(ctx context.Context) error
 
 // Run invokes fn with ctx.
 func (fn Func) Run(ctx context.Context) error { return fn(ctx) }
+
+const httpShutdownTimeout = 5 * time.Second
+
+// HTTPServer adapts srv serving on ln to [Service]. When ctx ends, Run shuts
+// down srv gracefully with a 5-second timeout. If graceful shutdown fails, Run
+// calls [http.Server.Close] to close stalled connections and returns the error.
+// HTTPServer panics if srv or ln is nil.
+func HTTPServer(srv *http.Server, ln net.Listener) Service {
+	return httpServer(srv, ln, httpShutdownTimeout)
+}
+
+func httpServer(srv *http.Server, ln net.Listener, shutdownTimeout time.Duration) Service {
+	if srv == nil {
+		panic("service: http server must not be nil")
+	}
+	if ln == nil {
+		panic("service: listener must not be nil")
+	}
+	return Func(func(ctx context.Context) error {
+		var shutdownErr error
+		stopDone := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(stopDone)
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+			defer cancel()
+			if err := srv.Shutdown(shutdownCtx); err != nil {
+				shutdownErr = errors.Join(err, srv.Close())
+			}
+		})
+
+		err := srv.Serve(ln)
+		if !stop() {
+			<-stopDone
+		}
+		if errors.Is(err, http.ErrServerClosed) && ctx.Err() != nil {
+			return shutdownErr
+		}
+		return errors.Join(err, shutdownErr)
+	})
+}
 
 type entry struct {
 	name string
