@@ -75,16 +75,29 @@ func (s *recordingSandbox) ExecCommand(_ context.Context, opts tools.ExecCommand
 }
 
 type blockingSandbox struct {
-	startedCh chan struct{}
-	blockCh   chan struct{}
+	startedCh  chan struct{}
+	canceledCh chan struct{}
+	blockCh    chan struct{}
 }
 
-func (s *blockingSandbox) ExecCommand(_ context.Context, _ tools.ExecCommandOptions) (*tools.ExecCommandResult, error) {
+func (s *blockingSandbox) ExecCommand(ctx context.Context, _ tools.ExecCommandOptions) (*tools.ExecCommandResult, error) {
 	select {
 	case s.startedCh <- struct{}{}:
 	default:
 	}
-	<-s.blockCh
+	if s.canceledCh != nil {
+		select {
+		case <-ctx.Done():
+			select {
+			case s.canceledCh <- struct{}{}:
+			default:
+			}
+			return nil, ctx.Err()
+		case <-s.blockCh:
+		}
+	} else {
+		<-s.blockCh
+	}
 	return &tools.ExecCommandResult{
 		Stdout:   "Linux unblocked\n",
 		ExitCode: 0,
@@ -1645,4 +1658,100 @@ func TestServer_SessionStatusFromCRD(t *testing.T) {
 	if !detail.Summary.IsTerminal() || detail.Summary.Outcome != herorunv1alpha1.SessionOutcomeFinished {
 		t.Errorf("GetSessionDetail(sessfin) = %+v, want terminal Finished", detail.Summary)
 	}
+}
+
+func TestStartTurn_Shutdown(t *testing.T) {
+	startBlockedTurn := func(t *testing.T, turnCtx context.Context, name string, cancelable bool) (*Server, *blockingSandbox, func()) {
+		t.Helper()
+		sb := &blockingSandbox{
+			startedCh: make(chan struct{}, 1),
+			blockCh:   make(chan struct{}),
+		}
+		if cancelable {
+			sb.canceledCh = make(chan struct{}, 1)
+		}
+		srv, _ := newTestServer(t, sb)
+		var unblockOnce sync.Once
+		unblock := func() { unblockOnce.Do(func() { close(sb.blockCh) }) }
+		t.Cleanup(func() {
+			unblock()
+			_ = srv.Shutdown(context.WithoutCancel(t.Context()))
+		})
+
+		if err := srv.CreateNewSession(t.Context(), name, "basic"); err != nil {
+			t.Fatalf("CreateNewSession: %v", err)
+		}
+		if err := srv.StartTurn(turnCtx, name, "run: uname -a"); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		select {
+		case <-sb.startedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for turn to start")
+		}
+		return srv, sb, unblock
+	}
+
+	t.Run("cancels in-flight turn and rejects subsequent turns", func(t *testing.T) {
+		ctx := t.Context()
+		srv, sb, _ := startBlockedTurn(t, ctx, "shutdownturn", true)
+
+		if err := srv.Shutdown(ctx); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+		select {
+		case <-sb.canceledCh:
+		default:
+			t.Fatal("expected Shutdown to cancel in-flight turn context")
+		}
+		if detail, err := srv.GetSessionDetail(ctx, "shutdownturn"); err != nil || detail.Summary.InFlight {
+			t.Fatalf("GetSessionDetail after Shutdown = (%+v, %v), want InFlight=false", detail, err)
+		}
+		if err := srv.StartTurn(ctx, "shutdownturn", "after shutdown"); !errors.Is(err, ErrServerClosed) {
+			t.Errorf("StartTurn after Shutdown err = %v, want ErrServerClosed", err)
+		}
+		if err := srv.Shutdown(ctx); err != nil {
+			t.Errorf("second Shutdown err = %v, want nil", err)
+		}
+	})
+
+	t.Run("caller context cancellation does not cancel background turn", func(t *testing.T) {
+		reqCtx, cancelReq := context.WithCancel(t.Context())
+		srv, sb, unblock := startBlockedTurn(t, reqCtx, "detachedturn", true)
+
+		cancelReq()
+		unblock()
+
+		detail := waitForTurnComplete(t, srv, "detachedturn")
+		select {
+		case <-sb.canceledCh:
+			t.Fatal("background turn was canceled when caller context ended")
+		default:
+		}
+		if len(detail.Messages) == 0 || detail.Messages[len(detail.Messages)-1].Role != "assistant" {
+			t.Errorf("expected completed assistant message, got %+v", detail.Messages)
+		}
+	})
+
+	t.Run("respects shutdown context when turn ignores cancellation", func(t *testing.T) {
+		ctx := t.Context()
+		srv, _, unblock := startBlockedTurn(t, ctx, "stuckturn", false)
+
+		shutdownCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := srv.Shutdown(shutdownCtx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Shutdown(canceledCtx) err = %v, want context.Canceled", err)
+		}
+		if err := srv.StartTurn(ctx, "stuckturn", "after shutdown"); !errors.Is(err, ErrServerClosed) {
+			t.Errorf("StartTurn after Shutdown err = %v, want ErrServerClosed", err)
+		}
+
+		unblock()
+		if err := srv.Shutdown(ctx); err != nil {
+			t.Fatalf("Shutdown after unblocking err = %v, want nil", err)
+		}
+		if detail, err := srv.GetSessionDetail(ctx, "stuckturn"); err != nil || detail.Summary.InFlight {
+			t.Fatalf("GetSessionDetail after Shutdown = (%+v, %v), want InFlight=false", detail, err)
+		}
+	})
 }

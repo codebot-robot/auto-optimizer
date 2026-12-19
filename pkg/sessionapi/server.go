@@ -41,6 +41,9 @@ import (
 // ErrBusy is returned when a turn is already in flight for the session.
 var ErrBusy = errors.New("session is busy")
 
+// ErrServerClosed is returned by StartTurn after the server begins shutting down.
+var ErrServerClosed = errors.New("session server is closed")
+
 // ErrSessionBelongsToRun indicates that a turn cannot be started on the session
 // server because the session belongs to a run and its turns are managed by the orchestrator.
 var ErrSessionBelongsToRun = errors.New("cannot start turn: session belongs to a run")
@@ -112,7 +115,11 @@ type Server struct {
 	kubeClient     client.Client
 	namespace      string
 
+	turnWG sync.WaitGroup
+
 	mu             sync.Mutex
+	closed         bool
+	turnCancels    map[string]context.CancelFunc
 	busySessions   map[string]bool
 	activeSessions map[string]*session.Session
 }
@@ -153,6 +160,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		harnessFactory: factory,
 		kubeClient:     opts.KubeClient,
 		namespace:      opts.Namespace,
+		turnCancels:    make(map[string]context.CancelFunc),
 		busySessions:   make(map[string]bool),
 		activeSessions: make(map[string]*session.Session),
 	}, nil
@@ -1014,8 +1022,40 @@ func (s *Server) SessionDepth(ctx context.Context, name string) (int, error) {
 	return meta.Depth(), nil
 }
 
+// Shutdown cancels all in-flight standalone turns started by [Server.StartTurn]
+// and waits until they exit or ctx ends. Subsequent calls to StartTurn return
+// [ErrServerClosed]. Shutdown is safe to call multiple times.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	s.closed = true
+	cancels := make([]context.CancelFunc, 0, len(s.turnCancels))
+	for _, cancel := range s.turnCancels {
+		cancels = append(cancels, cancel)
+	}
+	clear(s.turnCancels)
+	s.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		s.turnWG.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // StartTurn starts one agent turn asynchronously in the background.
-// If a turn is already running for the session, ErrBusy is returned.
+// StartTurn returns [ErrBusy] if a turn is already running for the session, and
+// [ErrServerClosed] if the server is shutting down.
 func (s *Server) StartTurn(ctx context.Context, name, text string) error {
 	if err := session.ValidateSessionName(name); err != nil {
 		return fmt.Errorf("invalid session name %q: %w", name, err)
@@ -1029,6 +1069,10 @@ func (s *Server) StartTurn(ctx context.Context, name, text string) error {
 	}
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrServerClosed
+	}
 	if s.busySessions[name] {
 		s.mu.Unlock()
 		return ErrBusy
@@ -1044,26 +1088,46 @@ func (s *Server) StartTurn(ctx context.Context, name, text string) error {
 		return err
 	}
 
+	s.mu.Lock()
+	if s.closed {
+		delete(s.busySessions, name)
+		s.mu.Unlock()
+		return ErrServerClosed
+	}
+	turnCtx, cancelTurn := context.WithCancel(scoped.WithLog(context.Background(), scoped.Log(ctx)))
+	s.turnCancels[name] = cancelTurn
+	s.turnWG.Add(1)
+	s.mu.Unlock()
+
 	go func() {
+		defer s.turnWG.Done()
 		defer func() {
 			s.mu.Lock()
+			delete(s.turnCancels, name)
 			delete(s.busySessions, name)
 			s.mu.Unlock()
+			cancelTurn()
 		}()
 
-		turnCtx := context.Background()
 		log := scoped.Log(turnCtx)
+		logTurnErr := func(err error, msg string) {
+			if errors.Is(err, context.Canceled) && turnCtx.Err() != nil {
+				log.Info("standalone turn canceled on shutdown", "session", name)
+				return
+			}
+			log.Error(err, msg, "session", name)
+		}
 
 		if len(sess.Messages()) == 0 {
 			if err := harness.EnsureSystemPrompt(turnCtx, sess); err != nil {
-				log.Error(err, "ensuring system prompt failed", "session", name)
+				logTurnErr(err, "ensuring system prompt failed")
 				return
 			}
 		}
 
 		events := &autoApprovedTurnEvents{ctx: turnCtx}
 		if err := harness.RunTurn(turnCtx, sess, text, events); err != nil {
-			log.Error(err, "run turn failed", "session", name)
+			logTurnErr(err, "run turn failed")
 		}
 	}()
 
