@@ -593,6 +593,10 @@ details.event-output pre {
   overflow-y: auto;
 }
 
+.goal-definition .meta-badges {
+  margin-bottom: 12px;
+}
+
 .goal-definition pre {
   margin: 0;
   background: var(--canvas);
