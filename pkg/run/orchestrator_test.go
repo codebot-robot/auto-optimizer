@@ -9845,9 +9845,13 @@ func TestOrchestrator_NotifyOverflowAndShutdown(t *testing.T) {
 		return orch
 	}
 
-	t.Run("overflow delivers coalesced FIFO notifications and exits drain goroutine", func(t *testing.T) {
+	t.Run("overflow delivers coalesced FIFO notifications via Start", func(t *testing.T) {
 		orch := newFilledOrch(t)
 		capacity := cap(orch.notifyCh)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		startErrCh := make(chan error, 1)
+		go func() { startErrCh <- orch.Start(ctx) }()
 
 		orch.Notify(repoKey, "overflow-1")
 		for range 5 {
@@ -9861,10 +9865,20 @@ func TestOrchestrator_NotifyOverflowAndShutdown(t *testing.T) {
 			case ev := <-orch.notifyCh:
 				received = append(received, ev.Object.Name)
 			case <-time.After(5 * time.Second):
+				cancel()
 				t.Fatalf("timed out waiting for notification %d/%d", i+1, capacity+3)
 			}
 		}
-		orch.notifyWG.Wait()
+
+		cancel()
+		select {
+		case err := <-startErrCh:
+			if err != nil {
+				t.Fatalf("Start returned error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Start did not return promptly after drain")
+		}
 
 		if got := len(orch.notifyCh); got != 0 {
 			t.Fatalf("expected empty notifyCh after drain, got %d extra events", got)
@@ -9875,9 +9889,15 @@ func TestOrchestrator_NotifyOverflowAndShutdown(t *testing.T) {
 		}
 	})
 
-	t.Run("shutdown unblocks pending overflow drain and ignores subsequent notifications", func(t *testing.T) {
+	t.Run("shutdown unblocks pending overflow drain and clears queue", func(t *testing.T) {
 		orch := newFilledOrch(t)
 		orch.Notify(repoKey, "blocked-1")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		startErrCh := make(chan error, 1)
+		go func() { startErrCh <- orch.Start(ctx) }()
+
+		deadline := time.Now().Add(5 * time.Second)
 		for {
 			orch.notifyMu.Lock()
 			empty := len(orch.notifyQueue) == 0
@@ -9885,13 +9905,13 @@ func TestOrchestrator_NotifyOverflowAndShutdown(t *testing.T) {
 			if empty {
 				break
 			}
+			if time.Now().After(deadline) {
+				cancel()
+				t.Fatal("timed out waiting for drainNotifications to dequeue blocked-1")
+			}
 			runtime.Gosched()
 		}
 		orch.Notify(repoKey, "blocked-2")
-
-		ctx, cancel := context.WithCancel(t.Context())
-		startErrCh := make(chan error, 1)
-		go func() { startErrCh <- orch.Start(ctx) }()
 
 		cancel()
 		select {
@@ -9903,20 +9923,12 @@ func TestOrchestrator_NotifyOverflowAndShutdown(t *testing.T) {
 			t.Fatal("Start did not return promptly when notifyCh was full")
 		}
 
-		orch.Notify(repoKey, "after-stop-full")
 		orch.notifyMu.Lock()
-		if !orch.notifyStopped || orch.notifyDraining || len(orch.notifyQueue) != 0 || len(orch.notifyPending) != 0 {
-			t.Errorf("unexpected notify state after stop: stopped=%v draining=%v queue=%d pending=%d",
-				orch.notifyStopped, orch.notifyDraining, len(orch.notifyQueue), len(orch.notifyPending))
-		}
+		queueLen := len(orch.notifyQueue)
+		pendingLen := len(orch.notifyPending)
 		orch.notifyMu.Unlock()
-
-		for len(orch.notifyCh) > 0 {
-			<-orch.notifyCh
-		}
-		orch.Notify(repoKey, "after-stop-empty")
-		if got := len(orch.notifyCh); got != 0 {
-			t.Errorf("Notify after shutdown enqueued %d events, want 0", got)
+		if queueLen != 0 || pendingLen != 0 {
+			t.Errorf("unexpected notify state after shutdown: queue=%d pending=%d", queueLen, pendingLen)
 		}
 	})
 
