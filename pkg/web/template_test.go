@@ -61,14 +61,20 @@ func assertGolden(t *testing.T, filename string, actual string) {
 
 type fakeSessionService struct {
 	summaries      []sessionapi.SessionSummary
+	listErr        error
 	runSessions    map[string][]sessionapi.SessionSummary
 	runSessionsErr error
 	details        map[string]*sessionapi.SessionDetail
 	detailErr      error
+	createErr      error
+	startTurnErr   error
 	startTurnCalls []struct{ Name, Text string }
 }
 
 func (f *fakeSessionService) ListSessionSummaries(_ context.Context) ([]sessionapi.SessionSummary, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	return f.summaries, nil
 }
 
@@ -90,12 +96,12 @@ func (f *fakeSessionService) GetSessionDetail(_ context.Context, name string) (*
 }
 
 func (f *fakeSessionService) CreateNewSession(_ context.Context, _, _ string) error {
-	return nil
+	return f.createErr
 }
 
 func (f *fakeSessionService) StartTurn(_ context.Context, name, text string) error {
 	f.startTurnCalls = append(f.startTurnCalls, struct{ Name, Text string }{name, text})
-	return nil
+	return f.startTurnErr
 }
 
 func TestGoldenFiles(t *testing.T) {

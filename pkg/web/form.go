@@ -15,6 +15,7 @@
 package web
 
 import (
+	"context"
 	"crypto/hmac"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 	"github.com/gke-labs/auto-optimizer/pkg/web/auth"
 )
 
@@ -35,12 +37,13 @@ var (
 	errMalformedForm = errors.New("invalid form data")
 )
 
-func (s *Server) writeFormError(w http.ResponseWriter, err error) {
+func (s *Server) writeFormError(ctx context.Context, w http.ResponseWriter, err error) {
 	if errors.Is(err, errBadToken) {
 		http.Error(w, csrfForbiddenMessage, http.StatusForbidden)
 		return
 	}
-	http.Error(w, err.Error(), http.StatusBadRequest)
+	scoped.Log(ctx).V(2).Info("rejected malformed form request", "error", err)
+	http.Error(w, errMalformedForm.Error(), http.StatusBadRequest)
 }
 
 func (s *Server) validateCSRF(r *http.Request) error {
