@@ -78,7 +78,7 @@ export GEMINI_API_KEY="your-api-key"
 
 ### 5. Using the `geminicli` Toolset
 
-To use the gemini-cli tool surface (`read_file`, `write_file`, `replace`, `grep_search`, `glob`, `list_directory`, `run_shell_command`):
+To use the gemini-cli tool surface (`read_file`, `read_many_files`, `write_file`, `replace`, `grep_search`, `glob`, `list_directory`, `run_shell_command`):
 
 ```bash
 ./bin/ao session run --session my-session --toolset geminicli
@@ -86,15 +86,15 @@ To use the gemini-cli tool surface (`read_file`, `write_file`, `replace`, `grep_
 
 ## Running the Session API Server (`ao serve`)
 
-`ao serve` starts the gRPC session service, executing turns and managing sandboxes through a server interface rather than an in-process REPL:
+`ao serve` starts the gRPC session service, executing turns and managing sandboxes through a server interface rather than an in-process REPL. For local development without GitHub OAuth configured, pass `--insecure-no-auth`:
 
 ```bash
-./bin/ao serve --listen 127.0.0.1:8081
+./bin/ao serve --insecure-no-auth --listen 127.0.0.1:8081
 ```
 
 The listen address defaults to `127.0.0.1:8081`, configurable via `--listen` or the `AO_LISTEN` environment variable.
 
-> **Security Note**: The server provides no authentication in this milestone and listens on `127.0.0.1:8081` by default. It must not be exposed to untrusted networks.
+> **Security Note**: The gRPC session API provides no authentication and listens on `127.0.0.1:8081` by default. Do not expose it to untrusted networks. The HTTP web UI requires GitHub OAuth authentication unless you pass `--insecure-no-auth` for local development or testing.
 
 ### Admin CLI Subcommands
 
@@ -124,7 +124,7 @@ With `ao serve` running, use the `ao session` client subcommands (all take `--se
 `ao serve` also serves an embedded server-rendered web UI on `--http` (`127.0.0.1:8080` by default, configurable via `--http` or the `AO_HTTP` environment variable):
 
 ```bash
-./bin/ao serve --listen 127.0.0.1:8081 --http 127.0.0.1:8080
+./bin/ao serve --insecure-no-auth --listen 127.0.0.1:8081 --http 127.0.0.1:8080
 ```
 
 Open `http://127.0.0.1:8080/sessions` in a browser to:
@@ -133,16 +133,16 @@ Open `http://127.0.0.1:8080/sessions` in a browser to:
 - View transcripts with tool calls and expandable tool results at `/sessions/{name}`.
 - Send messages directly to sessions from the browser form; pages auto-refresh while turns execute.
 
-Cross-site form submissions are protected via a `SameSite=Strict` cookie.
+The web server validates a hidden `csrf` field on POST forms against the signed session cookie when GitHub sign-in is enabled. When you run with `--insecure-no-auth`, the server validates that field against a `SameSite=Strict` cookie.
 
 ### Real-Model Path with Gemini
 
 To run against a real model using Google Gemini:
 
-1. Start the server with `GEMINI_API_KEY` set (and without an `OPENAI_MODEL` override):
+1. Start the server with `GEMINI_API_KEY` set and without an `OPENAI_MODEL` override:
    ```bash
    export GEMINI_API_KEY="your-api-key"
-   ./bin/ao serve
+   ./bin/ao serve --insecure-no-auth
    ```
 
 2. Send a prompt to the session:
