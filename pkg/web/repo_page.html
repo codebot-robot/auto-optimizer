@@ -15,8 +15,8 @@
     </div>
   </div>
 </div>{{if .ActionError}}
-<div class="card error-banner">
-  <h3>Cannot Start Run</h3>
+<div class="card error-banner" role="alert">
+  <h2>Cannot Start Run</h2>
   <pre class="error-message">{{.ActionError}}</pre>
 </div>{{end}}
 

@@ -62,11 +62,16 @@ func TestRenderTranscriptPage(t *testing.T) {
 	}
 
 	body := rec.Body.String()
-	if !strings.Contains(body, "Session: transcript-session") {
-		t.Errorf("expected body to contain session name %q, got:\n%s", "Session: transcript-session", body)
-	}
-	if !strings.Contains(body, `<div class="message-content">hello world</div>`) {
-		t.Errorf("expected .message-content with no surrounding template whitespace, got:\n%s", body)
+	for _, want := range []string{
+		"Session: transcript-session",
+		`<div class="message-content">hello world</div>`,
+		`<h2>Send Message</h2>`,
+		`<label for="message-text">Message</label>`,
+		`<textarea id="message-text" name="text"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("expected body to contain %q, got:\n%s", want, body)
+		}
 	}
 }
 

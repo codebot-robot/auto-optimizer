@@ -23,14 +23,14 @@
     </form>
   </div>{{end}}
 </div>{{if .ActionError}}
-<div class="card error-banner">
-  <h3>Cannot Start Run</h3>
+<div class="card error-banner" role="alert">
+  <h2>Cannot Start Run</h2>
   <pre class="error-message">{{.ActionError}}</pre>
 </div>{{end}}
 
 {{if .Run.Error}}
-<div class="card error-banner">
-  <h3>Run Failed</h3>
+<div class="card error-banner" role="alert">
+  <h2>Run Failed</h2>
   <pre class="error-message">{{.Run.Error}}</pre>
 </div>
 {{end}}

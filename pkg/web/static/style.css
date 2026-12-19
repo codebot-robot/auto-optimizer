@@ -485,7 +485,7 @@ details.tool-result pre {
   background: var(--bad-soft);
 }
 
-.error-banner h3 {
+.error-banner h2 {
   color: var(--bad);
   margin-top: 0;
   margin-bottom: 8px;
