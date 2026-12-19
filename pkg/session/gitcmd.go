@@ -106,18 +106,25 @@ func (g *Git) Clean(ctx context.Context) (bool, error) {
 	return len(entries) == 0, err
 }
 
-// ChangedPaths returns file paths changed between from and to revisions.
-func (g *Git) ChangedPaths(ctx context.Context, from, to string) ([]string, error) {
-	return g.changedPaths(ctx, from, to, false)
+func validateRevision(name, rev string) error {
+	trimmed := strings.TrimSpace(rev)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		return fmt.Errorf("invalid %s revision %q", name, rev)
+	}
+	return nil
 }
 
-func (g *Git) changedPaths(ctx context.Context, from, to string, noRenames bool) ([]string, error) {
-	args := []string{"diff"}
-	if noRenames {
-		args = append(args, "--no-renames")
+// ChangedPaths returns file paths changed between from and to revisions.
+// It disables rename detection and replace refs so callers see every original
+// and destination path in the actual commit trees.
+func (g *Git) ChangedPaths(ctx context.Context, from, to string) ([]string, error) {
+	if err := validateRevision("from", from); err != nil {
+		return nil, err
 	}
-	args = append(args, "--name-only", "-z", from, to)
-	res, err := g.Run(ctx, args...)
+	if err := validateRevision("to", to); err != nil {
+		return nil, err
+	}
+	res, err := g.Run(ctx, "--no-replace-objects", "diff", "--no-renames", "--name-only", "-z", from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -135,6 +142,9 @@ func (g *Git) changedPaths(ctx context.Context, from, to string, noRenames bool)
 
 // RevParse verifies a commit revision and returns the full commit SHA.
 func (g *Git) RevParse(ctx context.Context, rev string) (string, error) {
+	if err := validateRevision("target", rev); err != nil {
+		return "", err
+	}
 	res, err := g.Run(ctx, "rev-parse", "--verify", rev+"^{commit}")
 	if err != nil {
 		return "", err
@@ -148,17 +158,17 @@ func (g *Git) RevParse(ctx context.Context, rev string) (string, error) {
 
 // VerifyCommitAuthors verifies that every commit in base..HEAD has an author
 // email and committer email matching expectedAuthor. It compares email
-// addresses case-insensitively.
+// addresses case-insensitively and ignores replace refs.
 func (g *Git) VerifyCommitAuthors(ctx context.Context, base, expectedAuthor string) error {
 	addr, err := mail.ParseAddress(expectedAuthor)
 	if err != nil {
 		return fmt.Errorf("invalid expected author %q: %w", expectedAuthor, err)
 	}
-	if strings.TrimSpace(base) == "" || strings.HasPrefix(base, "-") {
-		return fmt.Errorf("invalid base revision %q", base)
+	if err := validateRevision("base", base); err != nil {
+		return err
 	}
 
-	res, err := g.Run(ctx, "log", "--format=%H%x09%ae%x09%ce", base+"..HEAD")
+	res, err := g.Run(ctx, "--no-replace-objects", "log", "--format=%H%x09%ae%x09%ce", base+"..HEAD")
 	if err != nil {
 		return err
 	}

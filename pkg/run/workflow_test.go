@@ -1098,10 +1098,10 @@ func TestRunWorkflow_Selecting_Success(t *testing.T) {
 	const verifyCmd = "go test ./..."
 	procSrv := &scriptedExportServer{
 		commands: map[string]string{
-			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": "",
-			"git -C /workspace/repo diff --name-only -z " + baseSHA + " HEAD":       "feat.txt\x00",
-			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":               tipSHA + "\n",
-			"git -C /workspace/repo rev-list --objects " + baseSHA + "..HEAD":       tipSHA + "\n",
+			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                             "",
+			"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + baseSHA + " HEAD": "feat.txt\x00",
+			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                                           tipSHA + "\n",
+			"git -C /workspace/repo --no-replace-objects rev-list --objects " + baseSHA + "..HEAD":              tipSHA + "\n",
 		},
 		startHandlers: map[string]func(stream processv1.ProcessService_StartServer) error{
 			"sh -c cd '/workspace/repo' && " + verifyCmd: func(stream processv1.ProcessService_StartServer) error {
@@ -1260,9 +1260,9 @@ func TestRunWorkflow_Selecting_RefusalsAndDirtyTree(t *testing.T) {
 
 			procSrv := &scriptedExportServer{
 				commands: map[string]string{
-					"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":      tc.statusOut,
-					"git -C /workspace/repo diff --name-only -z " + baseSHA + " HEAD":            tc.diffOut,
-					"git -C /workspace/repo log --format=%H%x09%ae%x09%ce " + baseSHA + "..HEAD": tc.logOut,
+					"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                             tc.statusOut,
+					"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + baseSHA + " HEAD": tc.diffOut,
+					"git -C /workspace/repo --no-replace-objects log --format=%H%x09%ae%x09%ce " + baseSHA + "..HEAD":   tc.logOut,
 				},
 			}
 			harness, agentsCS, _ := setupTestHarnessWithLLM(t, procSrv, nil)
@@ -1540,10 +1540,10 @@ func TestRunWorkflow_Selecting_EmptySandboxAndPushFailures(t *testing.T) {
 		}
 		procSrv := &scriptedExportServer{
 			commands: map[string]string{
-				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": "",
-				"git -C /workspace/repo diff --name-only -z " + baseSHA + " HEAD":       "feat.txt\x00",
-				"git -C /workspace/repo rev-parse --verify HEAD^{commit}":               tipSHA + "\n",
-				"git -C /workspace/repo rev-list --objects " + baseSHA + "..HEAD":       tipSHA + "\n",
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                             "",
+				"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + baseSHA + " HEAD": "feat.txt\x00",
+				"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                                           tipSHA + "\n",
+				"git -C /workspace/repo --no-replace-objects rev-list --objects " + baseSHA + "..HEAD":              tipSHA + "\n",
 			},
 			pack: packBytes,
 		}
@@ -1589,10 +1589,10 @@ func TestReconcileWorkflow_Selecting_SavesOpeningPRBeforeDeletingSandbox(t *test
 
 	procSrv := &scriptedExportServer{
 		commands: map[string]string{
-			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": "",
-			"git -C /workspace/repo diff --name-only -z " + baseSHA + " HEAD":       "feat.txt\x00",
-			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":               tipSHA + "\n",
-			"git -C /workspace/repo rev-list --objects " + baseSHA + "..HEAD":       tipSHA + "\n",
+			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                             "",
+			"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + baseSHA + " HEAD": "feat.txt\x00",
+			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                                           tipSHA + "\n",
+			"git -C /workspace/repo --no-replace-objects rev-list --objects " + baseSHA + "..HEAD":              tipSHA + "\n",
 		},
 		pack: packBytes,
 	}
@@ -3042,10 +3042,10 @@ func TestOrchestrator_OpenPullRequestForSession(t *testing.T) {
 	var verifyExitCode int32 = 1
 	procSrv := &scriptedExportServer{
 		commands: map[string]string{
-			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": "",
-			"git -C /workspace/repo diff --name-only -z " + baseSHA + " HEAD":       "feat.txt\x00",
-			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":               tipSHA + "\n",
-			"git -C /workspace/repo rev-list --objects " + baseSHA + "..HEAD":       tipSHA + "\n",
+			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                             "",
+			"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + baseSHA + " HEAD": "feat.txt\x00",
+			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                                           tipSHA + "\n",
+			"git -C /workspace/repo --no-replace-objects rev-list --objects " + baseSHA + "..HEAD":              tipSHA + "\n",
 		},
 		startHandlers: map[string]func(stream processv1.ProcessService_StartServer) error{
 			"sh -c cd '/workspace/repo' && " + verifyCmd: func(stream processv1.ProcessService_StartServer) error {

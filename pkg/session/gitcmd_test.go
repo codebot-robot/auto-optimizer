@@ -159,14 +159,20 @@ func TestGit_RevParse(t *testing.T) {
 	if !strings.Contains(err.Error(), "fatal: Needed a single revision") {
 		t.Errorf("RevParse(bad) err = %q, want stderr included", err)
 	}
+
+	for _, badRev := range []string{"", "   ", "--default", " -q"} {
+		if _, err := git.RevParse(t.Context(), badRev); err == nil {
+			t.Errorf("RevParse(%q) returned nil error, want error", badRev)
+		}
+	}
 }
 
 func TestGit_ChangedPaths(t *testing.T) {
 	srv := &scriptedProcessServer{
 		commands: map[string]cmdResult{
-			"git -C /workspace/repo diff --name-only -z base HEAD":   {stdout: "file1.txt\x00path with space.txt\x00"},
-			"git -C /workspace/repo diff --name-only -z same same":   {},
-			"git -C /workspace/repo diff --name-only -z base badrev": {exitCode: 128, stderr: "fatal: bad revision"},
+			"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z base HEAD":   {stdout: "file1.txt\x00path with space.txt\x00"},
+			"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z same same":   {},
+			"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z base badrev": {exitCode: 128, stderr: "fatal: bad revision"},
 		},
 	}
 	sb, cleanup := setupScriptedSandbox(t, srv)
@@ -200,6 +206,18 @@ func TestGit_ChangedPaths(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "fatal: bad revision") {
 		t.Errorf("ChangedPaths(badrev) err = %q, want stderr included", err)
+	}
+
+	// Reject empty and flag-like revisions before executing git.
+	for _, pair := range [][2]string{
+		{"", "HEAD"},
+		{"base", ""},
+		{"--output=/tmp/pwn", "HEAD"},
+		{"base", "--find-renames"},
+	} {
+		if _, err := git.ChangedPaths(t.Context(), pair[0], pair[1]); err == nil {
+			t.Errorf("ChangedPaths(%q, %q) returned nil error, want error", pair[0], pair[1])
+		}
 	}
 }
 
@@ -257,7 +275,7 @@ func TestGit_VerifyCommitAuthors(t *testing.T) {
 		sha1   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		sha2   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 		author = "Bot <bot@example.com>"
-		logCmd = "git -C /workspace/repo log --format=%H%x09%ae%x09%ce " + base + "..HEAD"
+		logCmd = "git -C /workspace/repo --no-replace-objects log --format=%H%x09%ae%x09%ce " + base + "..HEAD"
 	)
 
 	tests := []struct {

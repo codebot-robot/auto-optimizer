@@ -28,7 +28,7 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/tools"
 )
 
-var validBaseSHA = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
+var validCommitSHA = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
 
 // ExportOptions holds options for exporting commits from the sandbox.
 type ExportOptions struct {
@@ -81,7 +81,7 @@ func ExportCommits(ctx context.Context, sb tools.Sandbox, opts ExportOptions) (*
 	if repoDir == "" {
 		repoDir = "/workspace/repo"
 	}
-	if !validBaseSHA.MatchString(opts.Base) {
+	if !validCommitSHA.MatchString(opts.Base) {
 		return nil, fmt.Errorf("invalid base commit SHA: %q", opts.Base)
 	}
 	if opts.DestDir == "" {
@@ -99,10 +99,9 @@ func ExportCommits(ctx context.Context, sb tools.Sandbox, opts ExportOptions) (*
 		return nil, ErrUncommittedChanges
 	}
 
-	// 2. Check diff against base commit. Disable rename detection when
-	// AllowGoalEdits is enabled so renaming the running goal's own file
-	// still reports its original path.
-	changedPaths, err := git.changedPaths(ctx, opts.Base, "HEAD", opts.AllowGoalEdits)
+	// 2. Check diff against base commit with rename detection and replace refs
+	// disabled so renames out of .goals/ and refs/replace/ cannot hide changes.
+	changedPaths, err := git.ChangedPaths(ctx, opts.Base, "HEAD")
 	if err != nil {
 		return nil, fmt.Errorf("git diff --name-only: %w", err)
 	}
@@ -123,14 +122,17 @@ func ExportCommits(ctx context.Context, sb tools.Sandbox, opts ExportOptions) (*
 		}
 	}
 
-	// 4. Read Tip with git rev-parse HEAD.
+	// 4. Read and validate Tip with git rev-parse HEAD before using it in a filename.
 	tip, err := git.RevParse(ctx, "HEAD")
 	if err != nil {
 		return nil, fmt.Errorf("git rev-parse HEAD: %w", err)
 	}
+	if !validCommitSHA.MatchString(tip) {
+		return nil, fmt.Errorf("invalid tip commit SHA: %q", tip)
+	}
 
 	// 5. Produce the packfile streaming stdout to a temporary file in DestDir.
-	if err := os.MkdirAll(opts.DestDir, 0755); err != nil {
+	if err := os.MkdirAll(opts.DestDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create destination directory: %w", err)
 	}
 
@@ -156,7 +158,7 @@ func ExportCommits(ctx context.Context, sb tools.Sandbox, opts ExportOptions) (*
 		}
 	}()
 
-	revListRes, err := git.Run(ctx, "rev-list", "--objects", opts.Base+"..HEAD")
+	revListRes, err := git.Run(ctx, "--no-replace-objects", "rev-list", "--objects", opts.Base+"..HEAD")
 	if err != nil {
 		return nil, fmt.Errorf("git rev-list: %w", err)
 	}
