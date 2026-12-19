@@ -132,8 +132,11 @@ func TestRenderRunPage_FailedRun(t *testing.T) {
 	}
 
 	body := rec.Body.String()
-	if !strings.Contains(body, "Run Failed") {
-		t.Error("expected body to contain 'Run Failed'")
+	if !strings.Contains(body, `<div class="card error-banner" role="alert">`) {
+		t.Error("expected failed run banner to have role=\"alert\"")
+	}
+	if !strings.Contains(body, `<h2>Run Failed</h2>`) {
+		t.Error("expected body to contain '<h2>Run Failed</h2>'")
 	}
 	if !strings.Contains(body, "failed to clone repository: connection refused") {
 		t.Error("expected body to contain error message")
@@ -198,8 +201,11 @@ func TestRenderRunPage_ActionError(t *testing.T) {
 	}
 
 	body := rec.Body.String()
-	if !strings.Contains(body, "Cannot Start Run") {
-		t.Error("expected body to contain 'Cannot Start Run'")
+	if !strings.Contains(body, `<div class="card error-banner" role="alert">`) {
+		t.Error("expected action error banner to have role=\"alert\"")
+	}
+	if !strings.Contains(body, `<h2>Cannot Start Run</h2>`) {
+		t.Error("expected body to contain '<h2>Cannot Start Run</h2>'")
 	}
 	if !strings.Contains(body, "goal already has an active run") {
 		t.Error("expected body to contain action error message")

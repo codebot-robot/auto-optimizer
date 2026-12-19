@@ -80,11 +80,12 @@
 </div>
 
 <div class="card message-form-section">
-  <h3>Send Message</h3>
+  <h2>Send Message</h2>
   <form action="/sessions/tool-session/messages" method="POST" class="message-form">
     <input type="hidden" name="csrf" value="">
     <div class="form-group">
-      <textarea name="text" rows="3" required placeholder="Type a message to the agent..."></textarea>
+      <label for="message-text">Message</label>
+      <textarea id="message-text" name="text" rows="3" required placeholder="Type a message to the agent..."></textarea>
     </div>
     <button type="submit" class="btn primary" >Send</button>
   </form>

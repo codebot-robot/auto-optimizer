@@ -120,7 +120,8 @@ func TestRenderRepoPage(t *testing.T) {
 		"sess-latency-1",
 		"https://github.com/gke-labs/auto-optimizer/pull/1",
 		`action="/repos/github.com/gke-labs/auto-optimizer/goals/latency/run"`,
-		"Cannot Start Run",
+		`<div class="card error-banner" role="alert">`,
+		`<h2>Cannot Start Run</h2>`,
 		"goal already has an active run",
 	} {
 		if !strings.Contains(body, expected) {
