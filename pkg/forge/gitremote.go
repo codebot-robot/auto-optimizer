@@ -22,7 +22,6 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
-	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -34,8 +33,6 @@ import (
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/go-git/go-git/v5/plumbing/transport"
-	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 	"github.com/go-git/go-git/v5/storage/memory"
 )
 
@@ -131,22 +128,15 @@ func (g *GitRemote) PushCredentials(repoURL string) (username, password string) 
 	return g.username, g.password
 }
 
-func (g *GitRemote) auth() transport.AuthMethod {
-	if g.username != "" || g.password != "" {
-		return &githttp.BasicAuth{
-			Username: g.username,
-			Password: g.password,
-		}
-	}
-	return nil
-}
-
-func isHTTPURL(repoURL string) bool {
-	u, err := url.Parse(repoURL)
+func (g *GitRemote) resolveRepo(repoURL string) (GitRepo, error) {
+	repo, err := ParseGitRepo(repoURL)
 	if err != nil {
-		return false
+		return GitRepo{}, err
 	}
-	return u.Scheme == "http" || u.Scheme == "https"
+	if g.username != "" || g.password != "" {
+		repo = repo.WithBasicAuth(g.username, g.password)
+	}
+	return repo, nil
 }
 
 func copyRefs(m map[string]string) map[string]string {
@@ -164,11 +154,15 @@ func copyRefs(m map[string]string) map[string]string {
 // remotes, it queries smart HTTP using net/http (Git protocol v2 with v0 fallback).
 // Non-HTTP schemes fall back to go-git's ListContext.
 func (g *GitRemote) ListRefs(ctx context.Context, repoURL string) (map[string]string, error) {
-	if isHTTPURL(repoURL) {
-		refs, _, err := g.discoverSmartHTTP(ctx, repoURL)
+	repo, err := g.resolveRepo(repoURL)
+	if err != nil {
+		return nil, err
+	}
+	if repo.isHTTP() {
+		refs, _, err := g.discoverSmartHTTP(ctx, repo)
 		return refs, err
 	}
-	return g.listRefsGoGit(ctx, repoURL)
+	return g.listRefsGoGit(ctx, repo)
 }
 
 // DefaultBranch queries the remote repository to determine its default branch from the HEAD symref.
@@ -176,30 +170,34 @@ func (g *GitRemote) ListRefs(ctx context.Context, repoURL string) (map[string]st
 // symref target in the smart HTTP ref advertisement response without a second round trip.
 // Non-HTTP schemes fall back to go-git's ListContext.
 func (g *GitRemote) DefaultBranch(ctx context.Context, repoURL string) (string, error) {
-	if isHTTPURL(repoURL) {
-		_, defaultBranch, err := g.discoverSmartHTTP(ctx, repoURL)
+	repo, err := g.resolveRepo(repoURL)
+	if err != nil {
+		return "", err
+	}
+	if repo.isHTTP() {
+		_, defaultBranch, err := g.discoverSmartHTTP(ctx, repo)
 		if err != nil {
 			return "", err
 		}
 		if defaultBranch == "" {
-			return "", fmt.Errorf("remote %s has no HEAD symref", repoURL)
+			return "", fmt.Errorf("remote %s has no HEAD symref", repo)
 		}
 		return defaultBranch, nil
 	}
-	return g.defaultBranchGoGit(ctx, repoURL)
+	return g.defaultBranchGoGit(ctx, repo)
 }
 
-func (g *GitRemote) listRefsGoGit(ctx context.Context, repoURL string) (map[string]string, error) {
+func (g *GitRemote) listRefsGoGit(ctx context.Context, repo GitRepo) (map[string]string, error) {
 	rem := git.NewRemote(memory.NewStorage(), &config.RemoteConfig{
 		Name: "origin",
-		URLs: []string{repoURL},
+		URLs: []string{repo.URL()},
 	})
 
 	refs, err := rem.ListContext(ctx, &git.ListOptions{
-		Auth: g.auth(),
+		Auth: repo.transportAuth(),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("listing remote refs for %s: %w", repoURL, err)
+		return nil, fmt.Errorf("listing remote refs for %s: %w", repo, err)
 	}
 
 	result := make(map[string]string, len(refs))
@@ -212,17 +210,17 @@ func (g *GitRemote) listRefsGoGit(ctx context.Context, repoURL string) (map[stri
 	return result, nil
 }
 
-func (g *GitRemote) defaultBranchGoGit(ctx context.Context, repoURL string) (string, error) {
+func (g *GitRemote) defaultBranchGoGit(ctx context.Context, repo GitRepo) (string, error) {
 	rem := git.NewRemote(memory.NewStorage(), &config.RemoteConfig{
 		Name: "origin",
-		URLs: []string{repoURL},
+		URLs: []string{repo.URL()},
 	})
 
 	refs, err := rem.ListContext(ctx, &git.ListOptions{
-		Auth: g.auth(),
+		Auth: repo.transportAuth(),
 	})
 	if err != nil {
-		return "", fmt.Errorf("querying default branch for %s: %w", repoURL, err)
+		return "", fmt.Errorf("querying default branch for %s: %w", repo, err)
 	}
 
 	for _, ref := range refs {
@@ -234,7 +232,7 @@ func (g *GitRemote) defaultBranchGoGit(ctx context.Context, repoURL string) (str
 		}
 	}
 
-	return "", fmt.Errorf("remote %s has no HEAD symref", repoURL)
+	return "", fmt.Errorf("remote %s has no HEAD symref", repo)
 }
 
 // FetchTree performs a depth-1 in-memory fetch of the commit and returns its tree as an fs.FS.
@@ -242,20 +240,25 @@ func (g *GitRemote) defaultBranchGoGit(ctx context.Context, repoURL string) (str
 // blobs outside the prefix are skipped without reading their contents. If prefix is empty,
 // all files in the tree are fetched.
 func (g *GitRemote) FetchTree(ctx context.Context, repoURL string, commit string, prefix string) (fs.FS, error) {
+	repo, err := g.resolveRepo(repoURL)
+	if err != nil {
+		return nil, err
+	}
+
 	storer := memory.NewStorage()
 	r, err := git.CloneContext(ctx, storer, nil, &git.CloneOptions{
-		URL:   repoURL,
+		URL:   repo.URL(),
 		Depth: 1,
-		Auth:  g.auth(),
+		Auth:  repo.transportAuth(),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("cloning %s: %w", repoURL, err)
+		return nil, fmt.Errorf("cloning %s: %w", repo, err)
 	}
 
 	commitHash := plumbing.NewHash(commit)
 	cObj, err := r.CommitObject(commitHash)
 	if err != nil {
-		return nil, fmt.Errorf("resolving commit %s in %s: %w", commit, repoURL, err)
+		return nil, fmt.Errorf("resolving commit %s in %s: %w", commit, repo, err)
 	}
 
 	tree, err := cObj.Tree()
@@ -408,7 +411,7 @@ func isV2UnsupportedStatus(statusCode int) bool {
 // requires version negotiation on first contact. Once the server is known to support
 // protocol v2, discovery is skipped after the first success and later polls go straight
 // to the ls-refs POST, saving a round trip.
-func (g *GitRemote) postLsRefs(ctx context.Context, client *http.Client, baseURL, repoURL string, timeout time.Duration, cached httpCacheEntry, hasCached bool) (map[string]string, string, int, error) {
+func (g *GitRemote) postLsRefs(ctx context.Context, client *http.Client, baseURL string, repo GitRepo, timeout time.Duration, cached httpCacheEntry, hasCached bool) (map[string]string, string, int, error) {
 	var postBuf bytes.Buffer
 	if err := writePktLine(&postBuf, "command=ls-refs\n"); err != nil {
 		return nil, "", 0, err
@@ -438,14 +441,14 @@ func (g *GitRemote) postLsRefs(ctx context.Context, client *http.Client, baseURL
 
 	postReq, err := http.NewRequestWithContext(postCtx, http.MethodPost, postURL, &postBuf)
 	if err != nil {
-		return nil, "", 0, fmt.Errorf("creating git smart HTTP POST request for %s: %w", repoURL, err)
+		return nil, "", 0, fmt.Errorf("creating git smart HTTP POST request for %s: %w", repo, err)
 	}
 	postReq.Header.Set("Git-Protocol", "version=2")
 	postReq.Header.Set("Content-Type", "application/x-git-upload-pack-request")
 	postReq.Header.Set("Accept", "application/x-git-upload-pack-result")
 	postReq.Header.Set("User-Agent", gitUserAgent)
-	if g.username != "" || g.password != "" {
-		postReq.SetBasicAuth(g.username, g.password)
+	if username, password, ok := repo.basicAuth(); ok {
+		postReq.SetBasicAuth(username, password)
 	}
 	if hasCached && cached.etag != "" {
 		postReq.Header.Set("If-None-Match", cached.etag)
@@ -453,7 +456,7 @@ func (g *GitRemote) postLsRefs(ctx context.Context, client *http.Client, baseURL
 
 	postResp, err := client.Do(postReq)
 	if err != nil {
-		return nil, "", 0, fmt.Errorf("git smart HTTP POST request failed for %s: %w", repoURL, err)
+		return nil, "", 0, fmt.Errorf("git smart HTTP POST request failed for %s: %w", repo, err)
 	}
 	defer func() {
 		if closeErr := postResp.Body.Close(); closeErr != nil {
@@ -465,16 +468,16 @@ func (g *GitRemote) postLsRefs(ctx context.Context, client *http.Client, baseURL
 		if hasCached {
 			return copyRefs(cached.refs), cached.defaultBranch, postResp.StatusCode, nil
 		}
-		return nil, "", postResp.StatusCode, fmt.Errorf("git smart HTTP POST returned 304 without cached data for %s", repoURL)
+		return nil, "", postResp.StatusCode, fmt.Errorf("git smart HTTP POST returned 304 without cached data for %s", repo)
 	}
 
 	postBody, err := readResponseBody(postResp.Body)
 	if err != nil {
-		return nil, "", 0, fmt.Errorf("reading git smart HTTP POST response for %s: %w", repoURL, err)
+		return nil, "", 0, fmt.Errorf("reading git smart HTTP POST response for %s: %w", repo, err)
 	}
 
 	if postResp.StatusCode < 200 || postResp.StatusCode >= 300 {
-		return nil, "", postResp.StatusCode, fmt.Errorf("git smart HTTP POST request for %s failed with status %d: %s", repoURL, postResp.StatusCode, string(postBody))
+		return nil, "", postResp.StatusCode, fmt.Errorf("git smart HTTP POST request for %s failed with status %d: %s", repo, postResp.StatusCode, string(postBody))
 	}
 
 	etag := cached.etag
@@ -484,7 +487,7 @@ func (g *GitRemote) postLsRefs(ctx context.Context, client *http.Client, baseURL
 
 	respLines, err := parsePktLines(postBody)
 	if err != nil {
-		return nil, "", postResp.StatusCode, fmt.Errorf("parsing git smart HTTP POST pkt-lines for %s: %w", repoURL, err)
+		return nil, "", postResp.StatusCode, fmt.Errorf("parsing git smart HTTP POST pkt-lines for %s: %w", repo, err)
 	}
 
 	refs := make(map[string]string)
@@ -527,7 +530,7 @@ func (g *GitRemote) postLsRefs(ctx context.Context, client *http.Client, baseURL
 	return refs, defaultBranch, postResp.StatusCode, nil
 }
 
-func (g *GitRemote) discoverSmartHTTP(ctx context.Context, repoURL string) (map[string]string, string, error) {
+func (g *GitRemote) discoverSmartHTTP(ctx context.Context, repo GitRepo) (map[string]string, string, error) {
 	client := g.httpClient
 	if client == nil {
 		client = &http.Client{}
@@ -538,7 +541,7 @@ func (g *GitRemote) discoverSmartHTTP(ctx context.Context, repoURL string) (map[
 		timeout = defaultRequestTimeout
 	}
 
-	baseURL := strings.TrimRight(repoURL, "/")
+	baseURL := strings.TrimRight(repo.URL(), "/")
 	infoURL := baseURL + "/info/refs?service=git-upload-pack"
 
 	g.mu.Lock()
@@ -547,7 +550,7 @@ func (g *GitRemote) discoverSmartHTTP(ctx context.Context, repoURL string) (map[
 	g.mu.Unlock()
 
 	if isV2 {
-		refs, defaultBranch, status, err := g.postLsRefs(ctx, client, baseURL, repoURL, timeout, cached, hasCached)
+		refs, defaultBranch, status, err := g.postLsRefs(ctx, client, baseURL, repo, timeout, cached, hasCached)
 		if err == nil {
 			return copyRefs(refs), defaultBranch, nil
 		}
@@ -557,7 +560,7 @@ func (g *GitRemote) discoverSmartHTTP(ctx context.Context, repoURL string) (map[
 
 		// The POST failed with a status suggesting the server no longer speaks v2 (e.g. 400 or 404).
 		// Forget the entry and fall through to redo discovery.
-		scoped.Log(ctx).V(2).Info("git protocol v2 POST failed, forgetting v2 support and redoing discovery", "repo", repoURL, "status", status, "error", err)
+		scoped.Log(ctx).V(2).Info("git protocol v2 POST failed, forgetting v2 support and redoing discovery", "repo", repo, "status", status, "error", err)
 		g.mu.Lock()
 		delete(g.v2Servers, baseURL)
 		delete(g.cache, baseURL)
@@ -571,12 +574,12 @@ func (g *GitRemote) discoverSmartHTTP(ctx context.Context, repoURL string) (map[
 
 	getReq, err := http.NewRequestWithContext(getCtx, http.MethodGet, infoURL, nil)
 	if err != nil {
-		return nil, "", fmt.Errorf("creating git smart HTTP GET request for %s: %w", repoURL, err)
+		return nil, "", fmt.Errorf("creating git smart HTTP GET request for %s: %w", repo, err)
 	}
 	getReq.Header.Set("Git-Protocol", "version=2")
 	getReq.Header.Set("User-Agent", gitUserAgent)
-	if g.username != "" || g.password != "" {
-		getReq.SetBasicAuth(g.username, g.password)
+	if username, password, ok := repo.basicAuth(); ok {
+		getReq.SetBasicAuth(username, password)
 	}
 	if hasCached && cached.etag != "" {
 		getReq.Header.Set("If-None-Match", cached.etag)
@@ -584,7 +587,7 @@ func (g *GitRemote) discoverSmartHTTP(ctx context.Context, repoURL string) (map[
 
 	getResp, err := client.Do(getReq)
 	if err != nil {
-		return nil, "", fmt.Errorf("git smart HTTP GET request failed for %s: %w", repoURL, err)
+		return nil, "", fmt.Errorf("git smart HTTP GET request failed for %s: %w", repo, err)
 	}
 	defer func() {
 		if closeErr := getResp.Body.Close(); closeErr != nil {
@@ -596,16 +599,16 @@ func (g *GitRemote) discoverSmartHTTP(ctx context.Context, repoURL string) (map[
 		if hasCached {
 			return copyRefs(cached.refs), cached.defaultBranch, nil
 		}
-		return nil, "", fmt.Errorf("git smart HTTP GET returned 304 without cached data for %s", repoURL)
+		return nil, "", fmt.Errorf("git smart HTTP GET returned 304 without cached data for %s", repo)
 	}
 
 	getBody, err := readResponseBody(getResp.Body)
 	if err != nil {
-		return nil, "", fmt.Errorf("reading git smart HTTP GET response for %s: %w", repoURL, err)
+		return nil, "", fmt.Errorf("reading git smart HTTP GET response for %s: %w", repo, err)
 	}
 
 	if getResp.StatusCode < 200 || getResp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("git smart HTTP GET request for %s failed with status %d: %s", repoURL, getResp.StatusCode, string(getBody))
+		return nil, "", fmt.Errorf("git smart HTTP GET request for %s failed with status %d: %s", repo, getResp.StatusCode, string(getBody))
 	}
 	etag := getResp.Header.Get("ETag")
 	if etag != "" {
@@ -614,7 +617,7 @@ func (g *GitRemote) discoverSmartHTTP(ctx context.Context, repoURL string) (map[
 
 	lines, err := parsePktLines(getBody)
 	if err != nil {
-		return nil, "", fmt.Errorf("parsing git smart HTTP GET response pkt-lines for %s: %w", repoURL, err)
+		return nil, "", fmt.Errorf("parsing git smart HTTP GET response pkt-lines for %s: %w", repo, err)
 	}
 
 	discoveredV2 := false
@@ -633,7 +636,7 @@ func (g *GitRemote) discoverSmartHTTP(ctx context.Context, repoURL string) (map[
 	}
 
 	if discoveredV2 {
-		refs, defaultBranch, _, err := g.postLsRefs(ctx, client, baseURL, repoURL, timeout, cached, hasCached)
+		refs, defaultBranch, _, err := g.postLsRefs(ctx, client, baseURL, repo, timeout, cached, hasCached)
 		if err != nil {
 			return nil, "", err
 		}
