@@ -161,9 +161,9 @@ Kubernetes API and bulk payloads on the persistent state volume.
   resource references, progress counters, token and cost metrics, benchmark
   results, and pull request or session outcomes.
 - **Files on the state volume.**
-  Hold the `messages.jsonl` conversation transcripts for root and child
-  sessions, unabridged tool execution outputs, the `events.jsonl` append-only
-  event log, and optional human-readable exports.
+  Hold the `<session-id>/sessions/latest.jsonl` conversation transcripts for
+  root and child sessions, unabridged tool execution outputs, the
+  `events.jsonl` append-only event log, and optional human-readable exports.
 
 Two operational constraints require this split.
 
@@ -276,9 +276,9 @@ than controller memory.
 The `Session` controller runs its own bounded worker pool so active model calls
 and sandbox tool executions never block `HeroRun` reconciliation.
 On each reconcile pass for an active `Session`, the controller loads the
-session's `messages.jsonl` transcript from the state volume, drives bounded LLM
-and tool-call work against the sandbox, appends new messages to the transcript,
-and writes updated progress or outcome to `Session` status.
+session's `sessions/latest.jsonl` transcript from the state volume, drives
+bounded LLM and tool-call work against the sandbox, appends new messages to
+the transcript, and writes updated progress or outcome to `Session` status.
 
 If the sandbox disappears during a turn, the run's shared sandbox owner
 creates a replacement sandbox attached to the same persistent workspace volume.
@@ -298,7 +298,7 @@ custom resources with controller owner references pointing to the parent
   controller loop, status reporting, and crash-recovery path as root sessions.
 - **Shared run environment.** Child sessions share the run's sandbox, workspace
   volume, deadline, and budget boundaries while writing to their own
-  `messages.jsonl` transcript files on the state volume.
+  `sessions/latest.jsonl` transcript files on the state volume.
 - **Non-blocking delegation.** The `Session` controller registers an `Owns`
   watch on `Session` as well.
   When a parent session pauses to wait for child sessions, its reconcile pass
@@ -322,8 +322,8 @@ Because the `Session` controller registers an `Owns` watch on `SessionMessage`,
 creating a message wakes the target `Session` automatically without
 file-backed pending queues or out-of-band wakeup channels.
 The controller lists undelivered `SessionMessage` resources for the session,
-appends them to `messages.jsonl` in creation order, and writes `DeliveredAt` in
-status only after the transcript write succeeds.
+appends them to `sessions/latest.jsonl` in creation order, and writes
+`DeliveredAt` in status only after the transcript write succeeds.
 Messages therefore survive write failures and restarts without modifying
 `SessionMessage` spec.
 
@@ -331,12 +331,13 @@ Messages therefore survive write failures and restarts without modifying
 
 If the control plane restarts while a session is mid-turn, the `Session`
 resource remains non-terminal in the Kubernetes API.
-Completed messages remain durable in `messages.jsonl` on the state volume.
+Completed messages remain durable in `sessions/latest.jsonl` on the state
+volume.
 When the `Session` controller starts up again, it reconciles every non-terminal
 `Session` from the API.
 
-The controller inspects the durable `messages.jsonl` transcript on the state
-volume to determine where the session left off.
+The controller inspects the durable `sessions/latest.jsonl` transcript on the
+state volume to determine where the session left off.
 If the transcript already contains a completed turn or tool result, the
 controller reflects that progress in `Session` status and continues.
 If the crash interrupted an exchange before completion, the controller resumes
