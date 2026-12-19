@@ -22,10 +22,10 @@ you have a reason to depart from it.
 - **The harness decides, the agent proposes.** Go code re-measures a
   candidate before a pull request is opened. Never move that decision into a
   prompt or trust a number an agent reports.
-- **Sandboxes hold no credentials.** GitHub tokens and model keys are injected
-  by the service-portals sidecar or used by the control plane. Never pass a
-  secret into a sandbox pod spec, an environment variable the agent can read,
-  or a log line.
+- **Sandboxes hold no credentials.** The control plane or
+  `gke-labs/service-portals` in per-node NRI mode handles GitHub tokens and
+  model keys. Never pass a secret into a sandbox pod spec, an environment
+  variable the agent can read, or a log line.
 - **Upstream projects.** The sandbox API is kubernetes-sigs/agent-sandbox
   with its `sandboxd` runtime daemon; egress and credentials come from
   gke-labs/service-portals; workspace storage comes from
@@ -39,9 +39,12 @@ you have a reason to depart from it.
   removes a lot of code. Use `any` instead of `interface{}`.
 - **Server-rendered UI.** Pages are `html/template`. No JavaScript framework.
 - **One function per page.** Web pages are `RenderXPage(ctx, w, data XPageData) error` functions with their template and data type in the same file. Handlers stay thin. Reuse domain types in page data rather than copying them into view models.
-- **State is files.** Records live under one state directory as JSON and
-  JSONL, with exactly one writer per file. Anything else is a rebuildable
-  cache.
+- **Split workflow and bulk state.** `kube-apiserver` stores `HeroRun`,
+  `Session`, and `SessionMessage` custom resources as the authoritative
+  workflow and session state. Bulk records such as repository metadata,
+  transcripts, tool outputs, and append-only event logs live under one state
+  directory as JSON and JSONL files with one writer per file. Anything else is
+  a rebuildable cache.
 - **Structured logging.** Use `log := scoped.Log(ctx)`, pass the context
   down, and log with structured fields such as
   `log.Info("sandbox ready", "sandbox", name)` rather than formatted strings.
@@ -134,16 +137,15 @@ The project uses the gke-labs `ap` tool. Run it with `go run`:
 
 - `go run github.com/gke-labs/gke-labs-infra/ap@latest generate //...`:
   regenerate code and format.
-- `go run github.com/gke-labs/gke-labs-infra/ap@latest test`: run unit tests.
-- `go run github.com/gke-labs/gke-labs-infra/ap@latest e2e`: run end-to-end
+- `go run github.com/gke-labs/gke-labs-infra/ap@latest build //...`: build
+  container images.
+- `go run github.com/gke-labs/gke-labs-infra/ap@latest test //...`: run unit
+  tests.
+- `go run github.com/gke-labs/gke-labs-infra/ap@latest e2e .`: run end-to-end
   tests on kind.
-- `go run github.com/gke-labs/gke-labs-infra/ap@latest lint`: static
+- `go run github.com/gke-labs/gke-labs-infra/ap@latest lint //...`: run static
   analysis.
 
-Until the `.ap/` configuration exists in this repository, run `gofmt -l .`,
-`go vet ./...`, and `go test ./...` instead, and add the `.ap/` configuration
-as part of the first code milestone.
-
-**Reminder**: run at least `ap generate //...` and `ap lint` before sending a
-PR, and preferably `ap e2e` as well. The CI presubmit `ap-verify-generate`
-fails if generated code is stale.
+**Reminder**: run at least `ap generate //...` and `ap lint //...` before
+sending a PR, and preferably `ap e2e .` as well. The CI presubmit
+`ap-verify-generate` fails if generated code is stale.
