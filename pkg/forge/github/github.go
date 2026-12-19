@@ -38,8 +38,23 @@ import (
 const (
 	defaultBaseURL        = "https://api.github.com"
 	defaultRateLimitFloor = 100
+	defaultHTTPTimeout    = 30 * time.Second
+	maxResponseBytes      = 10 << 20
 	githubAPIVersion      = "2022-11-28"
 )
+
+var errResponseTooLarge = errors.New("response body exceeded size limit")
+
+func readResponseBody(r io.Reader) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, maxResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > maxResponseBytes {
+		return nil, fmt.Errorf("%w (%d bytes)", errResponseTooLarge, maxResponseBytes)
+	}
+	return body, nil
+}
 
 type cachedResponse struct {
 	etag string
@@ -77,9 +92,12 @@ func WithBaseURL(baseURL string) Option {
 }
 
 // WithHTTPClient overrides the default HTTP client.
+// It ignores a nil client so Forge retains its default client with a timeout.
 func WithHTTPClient(client *http.Client) Option {
 	return func(f *Forge) {
-		f.httpClient = client
+		if client != nil {
+			f.httpClient = client
+		}
 	}
 }
 
@@ -100,7 +118,7 @@ func WithRemote(remote forge.Forge) Option {
 func newForge(opts ...Option) *Forge {
 	f := &Forge{
 		baseURL:        defaultBaseURL,
-		httpClient:     http.DefaultClient,
+		httpClient:     &http.Client{Timeout: defaultHTTPTimeout},
 		rateLimitFloor: defaultRateLimitFloor,
 		cache:          make(map[string]cachedResponse),
 	}
@@ -323,7 +341,7 @@ func (f *Forge) doRead(ctx context.Context, req *http.Request) ([]byte, error) {
 		return nil, fmt.Errorf("received 304 Not Modified without cached body for %s", cacheKey)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readResponseBody(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("reading response body: %w", err)
 	}
@@ -455,7 +473,7 @@ func (f *Forge) OpenPullRequest(ctx context.Context, repoURL, head, base, title,
 
 	f.updateRateLimit(ctx, resp)
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := readResponseBody(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("reading response body: %w", err)
 	}

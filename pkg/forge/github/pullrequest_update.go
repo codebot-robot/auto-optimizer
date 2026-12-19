@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
@@ -77,7 +76,7 @@ func (f *Forge) UpdatePullRequest(ctx context.Context, repoURL string, number in
 
 	f.updateRateLimit(ctx, resp)
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := readResponseBody(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("reading response body: %w", err)
 	}

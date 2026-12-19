@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -81,7 +80,7 @@ func (f *Forge) CreatePullRequestComment(ctx context.Context, repoURL string, nu
 
 	f.updateRateLimit(ctx, resp)
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := readResponseBody(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("reading response body: %w", err)
 	}
