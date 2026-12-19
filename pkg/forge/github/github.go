@@ -24,6 +24,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -244,27 +245,19 @@ func (f *Forge) DefaultBranch(ctx context.Context, repoURL string) (string, erro
 	return r.DefaultBranch(ctx, repoURL)
 }
 
-func parseRepo(repoURL string) (owner, name string, err error) {
+func parseRepo(repoURL string) (string, string, error) {
 	key, err := state.ParseRepoURL(repoURL)
-	if err == nil && key.Owner != "" && key.Name != "" && key.Owner != "_" {
-		return key.Owner, key.Name, nil
-	}
-
-	trimmed := strings.TrimSpace(repoURL)
-	trimmed = strings.TrimPrefix(trimmed, "https://")
-	trimmed = strings.TrimPrefix(trimmed, "http://")
-	trimmed = strings.TrimPrefix(trimmed, "github.com/")
-	trimmed = strings.TrimPrefix(trimmed, "git@github.com:")
-	trimmed = strings.TrimSuffix(trimmed, ".git")
-	trimmed = strings.Trim(trimmed, "/")
-	parts := strings.Split(trimmed, "/")
-	if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
-		return parts[0], parts[1], nil
-	}
 	if err != nil {
-		return "", "", fmt.Errorf("parsing repository URL %q: %w", repoURL, err)
+		return "", "", fmt.Errorf("parsing repository URL: %w", err)
 	}
-	return "", "", fmt.Errorf("could not derive owner and name from repository URL %q", repoURL)
+	if key.Owner == "" || key.Name == "" || key.Owner == "_" {
+		return "", "", errors.New("could not derive owner and name from repository URL")
+	}
+	return key.Owner, key.Name, nil
+}
+
+func repoPath(owner, name string) string {
+	return fmt.Sprintf("/repos/%s/%s", url.PathEscape(owner), url.PathEscape(name))
 }
 
 func (f *Forge) updateRateLimit(ctx context.Context, resp *http.Response) {
@@ -386,7 +379,7 @@ func (f *Forge) ListPullRequests(ctx context.Context, repoURL, headPrefix string
 		return nil, err
 	}
 
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls?state=all&per_page=100", f.baseURL, owner, name)
+	endpoint := f.baseURL + repoPath(owner, name) + "/pulls?state=all&per_page=100"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("creating list pull requests request: %w", err)
@@ -439,7 +432,7 @@ func (f *Forge) OpenPullRequest(ctx context.Context, repoURL, head, base, title,
 		return nil, err
 	}
 
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls", f.baseURL, owner, name)
+	endpoint := f.baseURL + repoPath(owner, name) + "/pulls"
 	payload := map[string]string{
 		"title": title,
 		"body":  body,

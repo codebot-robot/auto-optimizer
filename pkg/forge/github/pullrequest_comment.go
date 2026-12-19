@@ -47,9 +47,10 @@ func (f *Forge) CreatePullRequestComment(ctx context.Context, repoURL string, nu
 		return nil, err
 	}
 
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", f.baseURL, owner, name, number)
+	base := f.baseURL + repoPath(owner, name)
+	endpoint := fmt.Sprintf("%s/issues/%d/comments", base, number)
 	if replyTo > 0 {
-		endpoint = fmt.Sprintf("%s/repos/%s/%s/pulls/%d/comments/%d/replies", f.baseURL, owner, name, number, replyTo)
+		endpoint = fmt.Sprintf("%s/pulls/%d/comments/%d/replies", base, number, replyTo)
 	}
 
 	reqData, err := json.Marshal(struct {

@@ -57,7 +57,7 @@ func (f *Forge) GetPullRequest(ctx context.Context, repoURL string, number int) 
 	if err != nil {
 		return nil, err
 	}
-	base := fmt.Sprintf("%s/repos/%s/%s", f.baseURL, owner, name)
+	base := f.baseURL + repoPath(owner, name)
 
 	var ghPR githubPullRequestDetail
 	if err := f.getJSON(ctx, repoURL, fmt.Sprintf("%s/pulls/%d", base, number), &ghPR); err != nil {
