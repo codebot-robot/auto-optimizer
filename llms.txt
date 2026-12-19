@@ -7,7 +7,7 @@
 Place each goal in `.goals/<name>.md` on the repository's default branch.
 The control plane ignores subdirectories and non-Markdown files under `.goals/`.
 
-The file name without `.md` becomes the goal name in branch names, pull request titles, and the web UI.
+The file name without `.md` becomes the goal name in `auto-optimizer/<goal>/<run-id>` branch names, default `Optimize <goal>` pull request titles, and the web UI.
 Use only lowercase letters `a-z`, digits `0-9`, `-`, `_`, and `.` in `<name>`.
 Do not start a name with `-` or `.`, end it with `.` or `.lock`, or include `..`.
 
@@ -32,20 +32,20 @@ Add optional YAML front matter between `---` delimiters at the top of the file.
 The parser in [pkg/goals/goal.go](pkg/goals/goal.go) uses strict decoding and rejects unknown fields.
 Goals without a `metric` section are judged goals that maintainers evaluate on pull requests.
 
-- `eternal`: Set `true` for ongoing maintenance and code quality goals. An eternal run continues across periodic session rotations and keeps persistent memory in `/workspace/MEMORY.md` and `/workspace/PLAN.md`. Omit `schedule` and `budget` when `eternal: true`.
+- `eternal`: Set `true` for ongoing maintenance and code quality goals. An eternal run rotates its root session on the `--session-rotation` interval, which defaults to `24h`. With persistent workspaces enabled, it keeps memory in `/workspace/MEMORY.md` and `/workspace/PLAN.md` across runs. Eternal runs ignore `budget.maxDuration`, while `schedule: manual` still blocks automatic scheduling, so omit `schedule` and `budget` when `eternal: true`.
 - `allowGoalEdits`: Set `true` to allow a meta-goal to create or improve other `.goals/*.md` files through pull requests. Defaults to `false`. Even when enabled, the harness rejects edits to the running goal's own `.goals/<name>.md` file.
 - `schedule`: Set when the scheduler starts a finite run. Valid values are `on-change`, `daily`, `weekly`, and `manual`, with `on-change` as the default. Omit this field when `eternal: true`.
-- `verify`: Define a shell command that the harness runs from the repository root and requires to exit `0` before opening a pull request. Keep the command fast and ensure the sandbox image provides every required tool.
-- `budget.maxDuration`: Cap the wall-clock time of a finite run with a Go duration string such as `30m` or `2h`.
-- `budget.maxCostUSD`: Set an optional numeric cost limit in US dollars for a finite run.
-- `metric`: Configure a benchmark for a metric-driven goal. The harness runs the benchmark in a clean sandbox and opens a pull request only when the candidate beats the baseline.
-  - `metric.command`: Specify the required shell command that the harness runs from the repository root. The harness parses the last non-empty stdout line as a bare number, a number with a unit, or JSON.
+- `verify`: Define a shell command that the harness runs from the repository root and requires to exit `0` before opening or updating a pull request. Verification uses the `--verify-timeout` limit, which defaults to `10m`. Keep the command fast and ensure the sandbox image provides every required tool.
+- `budget.maxDuration`: Cap the wall-clock time of a finite run with a positive Go duration string such as `30m` or `2h`. Finite runs default to `1h`, configurable via `--default-max-duration`, when omitted.
+- `budget.maxCostUSD`: Set an optional numeric cost limit in US dollars for a finite run. The control plane parses this value and records it on `HeroRun` resources, but it does not enforce monetary limits yet.
+- `metric`: Configure benchmark metadata for a metric-driven goal. The control plane parses these fields and records them on `HeroRun` resources, but it does not run automated benchmark re-measurement in a clean sandbox yet.
+  - `metric.command`: Specify the required shell command to run from the repository root. By design, the command prints a bare number, a number with a unit, or JSON on its last non-empty stdout line.
   - `metric.direction`: Set the required optimization direction to `lower` or `higher`.
   - `metric.unit`: Set an optional display unit such as `ns/op` or `ms`.
-  - `metric.minImprovement`: Require a minimum improvement as a number such as `5` or a percentage such as `1%`.
-  - `metric.runs`: Set a positive integer for how many times the harness repeats the command to compute the median. The default is `1`.
-  - `metric.timeout`: Cap each measurement run with a Go duration string such as `10m`.
-- `agents`: List optional inner-session agent personalities allowed to work on the goal.
+  - `metric.minImprovement`: Set an optional minimum improvement as a number such as `5` or a percentage such as `1%`.
+  - `metric.runs`: Set an optional positive integer for repeated measurement runs. The default is `1`.
+  - `metric.timeout`: Set an optional per-measurement timeout string such as `10m`. The parser stores this string without validating duration syntax.
+- `agents`: List optional inner-session agent personalities for the goal. The control plane parses this list and records it on `HeroRun` resources, but it does not select or restrict agent personalities from it yet.
 
 ## Examples
 
