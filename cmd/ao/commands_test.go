@@ -1238,7 +1238,7 @@ func TestServeNetworkServices(t *testing.T) {
 
 		svcMgr := service.NewManager()
 		svcMgr.Add("grpc-server", serveGRPC(grpc.NewServer(), grpcListener))
-		svcMgr.Add("http-server", serveHTTP(httpServer, httpListener))
+		svcMgr.Add("http-server", service.HTTPServer(httpServer, httpListener))
 
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -1291,7 +1291,7 @@ func TestServeNetworkServices(t *testing.T) {
 
 			svcMgr := service.NewManager()
 			svcMgr.Add("grpc-server", serveGRPC(grpc.NewServer(), grpcListener))
-			svcMgr.Add("http-server", serveHTTP(&http.Server{}, httpListener))
+			svcMgr.Add("http-server", service.HTTPServer(&http.Server{}, httpListener))
 
 			err := svcMgr.Run(t.Context())
 			if err == nil || !strings.Contains(err.Error(), failService) {

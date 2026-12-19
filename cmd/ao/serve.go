@@ -518,14 +518,9 @@ func runServe(ctx context.Context, opts serveOptions) error {
 	svcMgr.Add("controller-manager", service.Func(mgr.Start))
 	svcMgr.Add("grpc-server", serveGRPC(grpcServer, listener))
 	if httpServer != nil {
-		svcMgr.Add("http-server", serveHTTP(httpServer, httpListener))
+		svcMgr.Add("http-server", service.HTTPServer(httpServer, httpListener))
 	}
-	svcMgr.AddFunc("session-turns", func(ctx context.Context) error {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return srv.Shutdown(shutdownCtx)
-	})
+	svcMgr.Add("session-api", srv)
 
 	return svcMgr.Run(ctx)
 }
@@ -544,29 +539,6 @@ func serveGRPC(grpcServer *grpc.Server, listener net.Listener) service.Func {
 			<-stopDone
 		}
 		if errors.Is(err, grpc.ErrServerStopped) && ctx.Err() != nil {
-			return nil
-		}
-		return err
-	}
-}
-
-func serveHTTP(httpServer *http.Server, listener net.Listener) service.Func {
-	return func(ctx context.Context) error {
-		stopDone := make(chan struct{})
-		stop := context.AfterFunc(ctx, func() {
-			defer close(stopDone)
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := httpServer.Shutdown(shutdownCtx); err != nil {
-				scoped.Log(ctx).V(2).Info("HTTP server shutdown error", "error", err)
-			}
-		})
-
-		err := httpServer.Serve(listener)
-		if !stop() {
-			<-stopDone
-		}
-		if errors.Is(err, http.ErrServerClosed) && ctx.Err() != nil {
 			return nil
 		}
 		return err

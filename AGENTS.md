@@ -48,6 +48,10 @@ you have a reason to depart from it.
 - **Structured logging.** Use `log := scoped.Log(ctx)`, pass the context
   down, and log with structured fields such as
   `log.Info("sandbox ready", "sandbox", name)` rather than formatted strings.
+- **Service lifecycle.** Long-lived background loops and servers implement
+  `pkg/service.Service` with a `Run(ctx context.Context) error` method.
+  Register them with `pkg/service.Manager` instead of spawning raw goroutines
+  or adding ad-hoc `Shutdown` or `Stop` methods.
 - **Testability.** Unit tests use the fake forge, the fake LLM, and a fake
   sandboxd client, with no network. End-to-end tests run on kind.
 
