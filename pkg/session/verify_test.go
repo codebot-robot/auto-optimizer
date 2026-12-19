@@ -15,6 +15,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -241,5 +242,116 @@ func TestTailWriter_ChunkedAndIncompleteLines(t *testing.T) {
 	want := "line3\nline4\nfinal-no-newline"
 	if got := tw.String(); got != want {
 		t.Errorf("tw.String() = %q, want %q", got, want)
+	}
+}
+
+func TestTailWriter_CapsUnboundedSingleLine(t *testing.T) {
+	tw := newTailWriter(50)
+	chunks := [][]byte{
+		bytes.Repeat([]byte("a"), maxTailBytes/2),
+		bytes.Repeat([]byte("b"), maxTailBytes+128),
+		bytes.Repeat([]byte("c"), maxTailBytes/4),
+		[]byte("tail-marker"),
+	}
+	var all []byte
+	for _, chunk := range chunks {
+		n, err := tw.Write(chunk)
+		if err != nil || n != len(chunk) {
+			t.Fatalf("Write(%d) = (%d, %v), want (%d, nil)", len(chunk), n, err, len(chunk))
+		}
+		all = append(all, chunk...)
+	}
+
+	got := tw.String()
+	want := string(all[len(all)-maxTailBytes:])
+	if len(got) != maxTailBytes {
+		t.Fatalf("len(tw.String()) = %d, want %d", len(got), maxTailBytes)
+	}
+	if got != want {
+		t.Errorf("tw.String() tail mismatch: suffix=%q, want %q", got[len(got)-32:], want[len(want)-32:])
+	}
+	if cap(tw.buf) > maxTailBytes {
+		t.Errorf("cap(tw.buf) = %d, want <= %d", cap(tw.buf), maxTailBytes)
+	}
+
+	// Completing the oversized line and adding a short line keeps both within maxTailBytes.
+	suffix := []byte("\nexit status 1\n")
+	if _, err := tw.Write(suffix); err != nil {
+		t.Fatalf("Write(suffix) error = %v", err)
+	}
+	all = append(all, suffix...)
+	got = tw.String()
+	want = string(all[len(all)-maxTailBytes:])
+	if len(got) != maxTailBytes {
+		t.Fatalf("len(tw.String()) after newline = %d, want %d", len(got), maxTailBytes)
+	}
+	if got != want {
+		t.Errorf("tw.String() after newline mismatch: suffix=%q, want %q", got[len(got)-32:], want[len(want)-32:])
+	}
+}
+
+func TestTailWriter_CapsTotalBytesAcrossLinesAndWraps(t *testing.T) {
+	tw := newTailWriter(50)
+	var all []byte
+	for i, ch := range []byte{'a', 'b', 'c', 'd'} {
+		line := append(bytes.Repeat([]byte{ch}, maxTailBytes/2-1), '\n')
+		if _, err := tw.Write(line); err != nil {
+			t.Fatalf("Write line %d error = %v", i, err)
+		}
+		all = append(all, line...)
+	}
+	trailing := []byte("pending-tail")
+	if _, err := tw.Write(trailing); err != nil {
+		t.Fatalf("Write trailing error = %v", err)
+	}
+	all = append(all, trailing...)
+
+	got := tw.String()
+	want := string(all[len(all)-maxTailBytes:])
+	if len(got) != maxTailBytes {
+		t.Fatalf("len(tw.String()) = %d, want %d", len(got), maxTailBytes)
+	}
+	if got != want {
+		t.Errorf("tw.String() mismatch: suffix=%q, want %q", got[len(got)-20:], want[len(want)-20:])
+	}
+	if cap(tw.buf) > maxTailBytes {
+		t.Errorf("cap(tw.buf) = %d, want <= %d", cap(tw.buf), maxTailBytes)
+	}
+
+	// After wrapping the ring buffer, tailLines still trims to the last N lines.
+	twShort := newTailWriter(2)
+	_, _ = twShort.Write(bytes.Repeat([]byte("z"), maxTailBytes))
+	_, _ = twShort.Write([]byte("\nline1\nline2\nline3\n"))
+	if got, want := twShort.String(), "line2\nline3\n"; got != want {
+		t.Errorf("twShort.String() = %q, want %q", got, want)
+	}
+}
+
+func TestRunVerify_CapsOversizedOutput(t *testing.T) {
+	srv := &fakeProcessServer{
+		startStdout: [][]byte{
+			bytes.Repeat([]byte("x"), maxTailBytes),
+			bytes.Repeat([]byte("y"), maxTailBytes),
+		},
+		startStderr: [][]byte{
+			[]byte("\nFAIL: verify\n"),
+		},
+		startExit: 1,
+	}
+	sb, cleanup := setupTestProcessClient(t, srv, nil, "")
+	defer cleanup()
+
+	res, err := sb.RunVerify(t.Context(), "/workspace/repo", "verify.sh", 50)
+	if err != nil {
+		t.Fatalf("RunVerify() error = %v, want nil", err)
+	}
+	if res.ExitCode != 1 {
+		t.Errorf("ExitCode = %d, want 1", res.ExitCode)
+	}
+	if len(res.Tail) != maxTailBytes {
+		t.Fatalf("len(Tail) = %d, want %d", len(res.Tail), maxTailBytes)
+	}
+	if !strings.HasSuffix(res.Tail, "\nFAIL: verify\n") {
+		t.Errorf("Tail suffix = %q, want %q", res.Tail[len(res.Tail)-20:], "\nFAIL: verify\n")
 	}
 }
