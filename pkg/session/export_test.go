@@ -20,6 +20,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
+	"github.com/gke-labs/auto-optimizer/pkg/tools"
 	processv1 "sigs.k8s.io/agent-sandbox/packages/sandboxd/spec/process/v1"
 )
 
@@ -149,11 +151,11 @@ func TestExportCommits(t *testing.T) {
 			name: "success without pending changes",
 			opts: ExportOptions{Base: base},
 			commands: map[string]cmdResult{
-				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": {},
-				"git -C /workspace/repo diff --name-only -z " + base + " HEAD":          {stdout: "pkg/session/export.go\x00"},
-				"git -C /workspace/repo rev-parse --verify HEAD^{commit}":               {stdout: tip + "\n"},
-				"git -C /workspace/repo rev-list --objects " + base + "..HEAD":          {stdout: "obj1\nobj2\n"},
-				"git -C /workspace/repo pack-objects --stdout --no-thin -q":             {},
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                          {},
+				"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + base + " HEAD": {stdout: "pkg/session/export.go\x00"},
+				"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                                        {stdout: tip + "\n"},
+				"git -C /workspace/repo --no-replace-objects rev-list --objects " + base + "..HEAD":              {stdout: "obj1\nobj2\n"},
+				"git -C /workspace/repo pack-objects --stdout --no-thin -q":                                      {},
 			},
 			startStdout: []byte("PACK-STREAM"),
 			wantTip:     tip,
@@ -172,8 +174,8 @@ func TestExportCommits(t *testing.T) {
 			name: "empty diff returns ErrNoChanges",
 			opts: ExportOptions{Base: base},
 			commands: map[string]cmdResult{
-				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": {},
-				"git -C /workspace/repo diff --name-only -z " + base + " HEAD":          {},
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                          {},
+				"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + base + " HEAD": {},
 			},
 			wantErr: ErrNoChanges,
 		},
@@ -181,8 +183,8 @@ func TestExportCommits(t *testing.T) {
 			name: "goals changes return ErrGoalsChanged",
 			opts: ExportOptions{Base: base},
 			commands: map[string]cmdResult{
-				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": {},
-				"git -C /workspace/repo diff --name-only -z " + base + " HEAD":          {stdout: "main.go\x00.goals/goal.md\x00"},
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                          {},
+				"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + base + " HEAD": {stdout: "main.go\x00.goals/goal.md\x00"},
 			},
 			wantErr: ErrGoalsChanged,
 		},
@@ -190,11 +192,11 @@ func TestExportCommits(t *testing.T) {
 			name: "allowGoalEdits allows editing other top-level .goals/*.md files",
 			opts: ExportOptions{Base: base, AllowGoalEdits: true, GoalName: "meta"},
 			commands: map[string]cmdResult{
-				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":     {},
-				"git -C /workspace/repo diff --no-renames --name-only -z " + base + " HEAD": {stdout: ".goals/other.md\x00.goals/new-goal.md\x00"},
-				"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                   {stdout: tip + "\n"},
-				"git -C /workspace/repo rev-list --objects " + base + "..HEAD":              {stdout: "obj1\n"},
-				"git -C /workspace/repo pack-objects --stdout --no-thin -q":                 {},
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                          {},
+				"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + base + " HEAD": {stdout: ".goals/other.md\x00.goals/new-goal.md\x00"},
+				"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                                        {stdout: tip + "\n"},
+				"git -C /workspace/repo --no-replace-objects rev-list --objects " + base + "..HEAD":              {stdout: "obj1\n"},
+				"git -C /workspace/repo pack-objects --stdout --no-thin -q":                                      {},
 			},
 			startStdout: []byte("PACK-STREAM"),
 			wantTip:     tip,
@@ -204,8 +206,8 @@ func TestExportCommits(t *testing.T) {
 			name: "allowGoalEdits refuses editing running goal's own file",
 			opts: ExportOptions{Base: base, AllowGoalEdits: true, GoalName: "meta"},
 			commands: map[string]cmdResult{
-				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":     {},
-				"git -C /workspace/repo diff --no-renames --name-only -z " + base + " HEAD": {stdout: ".goals/other.md\x00.goals/meta.md\x00"},
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                          {},
+				"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + base + " HEAD": {stdout: ".goals/other.md\x00.goals/meta.md\x00"},
 			},
 			wantErr: ErrGoalsChanged,
 		},
@@ -213,8 +215,8 @@ func TestExportCommits(t *testing.T) {
 			name: "allowGoalEdits refuses nested or non-markdown files under .goals/",
 			opts: ExportOptions{Base: base, AllowGoalEdits: true, GoalName: "meta"},
 			commands: map[string]cmdResult{
-				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":     {},
-				"git -C /workspace/repo diff --no-renames --name-only -z " + base + " HEAD": {stdout: ".goals/sub/other.md\x00"},
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                          {},
+				"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + base + " HEAD": {stdout: ".goals/sub/other.md\x00"},
 			},
 			wantErr: ErrGoalsChanged,
 		},
@@ -222,8 +224,8 @@ func TestExportCommits(t *testing.T) {
 			name: "allowGoalEdits without GoalName fails closed",
 			opts: ExportOptions{Base: base, AllowGoalEdits: true},
 			commands: map[string]cmdResult{
-				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":     {},
-				"git -C /workspace/repo diff --no-renames --name-only -z " + base + " HEAD": {stdout: ".goals/other.md\x00"},
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                          {},
+				"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + base + " HEAD": {stdout: ".goals/other.md\x00"},
 			},
 			wantErr: ErrGoalsChanged,
 		},
@@ -231,12 +233,12 @@ func TestExportCommits(t *testing.T) {
 			name: "expected author matches",
 			opts: ExportOptions{Base: base, ExpectedAuthor: "Bot <bot@example.com>"},
 			commands: map[string]cmdResult{
-				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":   {},
-				"git -C /workspace/repo diff --name-only -z " + base + " HEAD":            {stdout: "pkg/session/export.go\x00"},
-				"git -C /workspace/repo log --format=%H%x09%ae%x09%ce " + base + "..HEAD": {stdout: tip + "\tbot@example.com\tbot@example.com\n"},
-				"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                 {stdout: tip + "\n"},
-				"git -C /workspace/repo rev-list --objects " + base + "..HEAD":            {stdout: "obj1\n"},
-				"git -C /workspace/repo pack-objects --stdout --no-thin -q":               {},
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                          {},
+				"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + base + " HEAD": {stdout: "pkg/session/export.go\x00"},
+				"git -C /workspace/repo --no-replace-objects log --format=%H%x09%ae%x09%ce " + base + "..HEAD":   {stdout: tip + "\tbot@example.com\tbot@example.com\n"},
+				"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                                        {stdout: tip + "\n"},
+				"git -C /workspace/repo --no-replace-objects rev-list --objects " + base + "..HEAD":              {stdout: "obj1\n"},
+				"git -C /workspace/repo pack-objects --stdout --no-thin -q":                                      {},
 			},
 			startStdout: []byte("PACK-STREAM"),
 			wantTip:     tip,
@@ -246,9 +248,9 @@ func TestExportCommits(t *testing.T) {
 			name: "mismatched commit author returns ErrAuthorMismatch",
 			opts: ExportOptions{Base: base, ExpectedAuthor: "Bot <bot@example.com>"},
 			commands: map[string]cmdResult{
-				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":   {},
-				"git -C /workspace/repo diff --name-only -z " + base + " HEAD":            {stdout: "main.go\x00"},
-				"git -C /workspace/repo log --format=%H%x09%ae%x09%ce " + base + "..HEAD": {stdout: tip + "\tagent@gke-labs.com\tagent@gke-labs.com\n"},
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                          {},
+				"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + base + " HEAD": {stdout: "main.go\x00"},
+				"git -C /workspace/repo --no-replace-objects log --format=%H%x09%ae%x09%ce " + base + "..HEAD":   {stdout: tip + "\tagent@gke-labs.com\tagent@gke-labs.com\n"},
 			},
 			wantErr: ErrAuthorMismatch,
 		},
@@ -258,14 +260,24 @@ func TestExportCommits(t *testing.T) {
 			errSub: "invalid base commit SHA",
 		},
 		{
+			name: "invalid tip SHA rejected before writing packfile",
+			opts: ExportOptions{Base: base},
+			commands: map[string]cmdResult{
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                          {},
+				"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + base + " HEAD": {stdout: "file.txt\x00"},
+				"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                                        {stdout: "../../escape\n"},
+			},
+			errSub: "invalid tip commit SHA",
+		},
+		{
 			name: "pack-objects failure cleans up temp file",
 			opts: ExportOptions{Base: base},
 			commands: map[string]cmdResult{
-				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": {},
-				"git -C /workspace/repo diff --name-only -z " + base + " HEAD":          {stdout: "file.txt\x00"},
-				"git -C /workspace/repo rev-parse --verify HEAD^{commit}":               {stdout: tip + "\n"},
-				"git -C /workspace/repo rev-list --objects " + base + "..HEAD":          {stdout: "obj\n"},
-				"git -C /workspace/repo pack-objects --stdout --no-thin -q":             {},
+				"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                          {},
+				"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + base + " HEAD": {stdout: "file.txt\x00"},
+				"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                                        {stdout: tip + "\n"},
+				"git -C /workspace/repo --no-replace-objects rev-list --objects " + base + "..HEAD":              {stdout: "obj\n"},
+				"git -C /workspace/repo pack-objects --stdout --no-thin -q":                                      {},
 			},
 			startExit: 128,
 			errSub:    "packfile generation failed",
@@ -330,4 +342,150 @@ func TestExportCommits(t *testing.T) {
 			}
 		})
 	}
+}
+
+type localGitSandbox struct{}
+
+func (localGitSandbox) ExecCommand(ctx context.Context, opts tools.ExecCommandOptions) (*tools.ExecCommandResult, error) {
+	cmd := exec.CommandContext(ctx, opts.Command[0], opts.Command[1:]...)
+	cmd.Stdin = opts.Stdin
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if opts.Stdout != nil {
+		cmd.Stdout = opts.Stdout
+	}
+	if opts.Stderr != nil {
+		cmd.Stderr = opts.Stderr
+	}
+	exitCode := 0
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			return nil, err
+		}
+		exitCode = exitErr.ExitCode()
+	}
+	return &tools.ExecCommandResult{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: exitCode}, nil
+}
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func initTestRepo(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	runGit(t, dir, "init", "-q")
+	runGit(t, dir, "config", "user.name", "Bot")
+	runGit(t, dir, "config", "user.email", "bot@example.com")
+	if err := os.MkdirAll(filepath.Join(dir, ".goals"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".goals", "goal.md"), []byte("original goal\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-qm", "base")
+	return dir, runGit(t, dir, "rev-parse", "HEAD")
+}
+
+func TestExportCommits_RealGitSecurity(t *testing.T) {
+	t.Run("rename out of .goals rejected when allowGoalEdits is false", func(t *testing.T) {
+		dir, base := initTestRepo(t)
+		runGit(t, dir, "mv", ".goals/goal.md", "moved.md")
+		runGit(t, dir, "commit", "-qm", "move goal")
+		_, err := ExportCommits(t.Context(), localGitSandbox{}, ExportOptions{RepoDir: dir, Base: base, DestDir: t.TempDir()})
+		if !errors.Is(err, ErrGoalsChanged) {
+			t.Fatalf("err = %v, want %v", err, ErrGoalsChanged)
+		}
+	})
+
+	t.Run("git replace cannot hide .goals edits", func(t *testing.T) {
+		dir, base := initTestRepo(t)
+		if err := os.WriteFile(filepath.Join(dir, ".goals", "goal.md"), []byte("tampered\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n// edit\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-qm", "tamper")
+		tip := runGit(t, dir, "rev-parse", "HEAD")
+
+		runGit(t, dir, "checkout", "-q", "--orphan", "fake-base")
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-qm", "fake base")
+		fakeBase := runGit(t, dir, "rev-parse", "HEAD")
+		runGit(t, dir, "checkout", "-q", tip)
+		runGit(t, dir, "replace", base, fakeBase)
+
+		_, err := ExportCommits(t.Context(), localGitSandbox{}, ExportOptions{RepoDir: dir, Base: base, DestDir: t.TempDir()})
+		if !errors.Is(err, ErrGoalsChanged) {
+			t.Fatalf("err = %v, want %v", err, ErrGoalsChanged)
+		}
+	})
+
+	t.Run("git replace cannot spoof commit author email", func(t *testing.T) {
+		dir, base := initTestRepo(t)
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n// edit\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, dir, "add", "main.go")
+		runGit(t, dir, "-c", "user.email=untrusted@example.com", "commit", "-qm", "untrusted")
+		tip := runGit(t, dir, "rev-parse", "HEAD")
+
+		runGit(t, dir, "checkout", "-q", "--orphan", "fake-tip")
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "-c", "user.email=bot@example.com", "commit", "-qm", "spoofed")
+		fakeTip := runGit(t, dir, "rev-parse", "HEAD")
+		runGit(t, dir, "checkout", "-q", tip)
+		runGit(t, dir, "replace", tip, fakeTip)
+
+		_, err := ExportCommits(t.Context(), localGitSandbox{}, ExportOptions{
+			RepoDir: dir, Base: base, DestDir: t.TempDir(), ExpectedAuthor: "Bot <bot@example.com>",
+		})
+		if !errors.Is(err, ErrAuthorMismatch) {
+			t.Fatalf("err = %v, want %v", err, ErrAuthorMismatch)
+		}
+	})
+
+	t.Run("valid commit exports packfile and creates DestDir with 0700", func(t *testing.T) {
+		dir, base := initTestRepo(t)
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n// valid\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, dir, "add", "main.go")
+		runGit(t, dir, "commit", "-qm", "valid")
+		wantTip := runGit(t, dir, "rev-parse", "HEAD")
+
+		destDir := filepath.Join(t.TempDir(), "export-out")
+		res, err := ExportCommits(t.Context(), localGitSandbox{}, ExportOptions{
+			RepoDir: dir, Base: base, DestDir: destDir, ExpectedAuthor: "Bot <bot@example.com>",
+		})
+		if err != nil {
+			t.Fatalf("unexpected err = %v", err)
+		}
+		if res.Tip != wantTip {
+			t.Errorf("res.Tip = %q, want %q", res.Tip, wantTip)
+		}
+		if info, err := os.Stat(destDir); err != nil {
+			t.Fatalf("Stat(destDir): %v", err)
+		} else if info.Mode().Perm() != 0700 {
+			t.Errorf("destDir perm = %o, want 0700", info.Mode().Perm())
+		}
+		if info, err := os.Stat(res.PackfilePath); err != nil || info.Size() == 0 {
+			t.Errorf("packfile stat = (%v, %v), want non-empty file", info, err)
+		}
+	})
 }

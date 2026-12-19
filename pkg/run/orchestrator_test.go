@@ -4917,10 +4917,10 @@ func TestOrchestrator_Selecting_PushesBranch_Succeeds(t *testing.T) {
 
 	procSrv := &scriptedExportServer{
 		commands: map[string]string{
-			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": "",
-			"git -C /workspace/repo diff --name-only -z " + baseSHA + " HEAD":       "feat.txt\x00",
-			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":               tipSHA + "\n",
-			"git -C /workspace/repo rev-list --objects " + baseSHA + "..HEAD":       tipSHA + "\n",
+			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                             "",
+			"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + baseSHA + " HEAD": "feat.txt\x00",
+			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                                           tipSHA + "\n",
+			"git -C /workspace/repo --no-replace-objects rev-list --objects " + baseSHA + "..HEAD":              tipSHA + "\n",
 		},
 		pack: packBytes,
 	}
@@ -5076,10 +5076,10 @@ func TestOrchestrator_Selecting_BranchMoved_Fails(t *testing.T) {
 
 	procSrv := &scriptedExportServer{
 		commands: map[string]string{
-			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": "",
-			"git -C /workspace/repo diff --name-only -z " + baseSHA + " HEAD":       "feat.txt\x00",
-			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":               tipSHA + "\n",
-			"git -C /workspace/repo rev-list --objects " + baseSHA + "..HEAD":       tipSHA + "\n",
+			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                             "",
+			"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + baseSHA + " HEAD": "feat.txt\x00",
+			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                                           tipSHA + "\n",
+			"git -C /workspace/repo --no-replace-objects rev-list --objects " + baseSHA + "..HEAD":              tipSHA + "\n",
 		},
 		pack: packBytes,
 	}
@@ -5188,10 +5188,10 @@ func TestOrchestrator_Selecting_PushFailed(t *testing.T) {
 
 	procSrv := &scriptedExportServer{
 		commands: map[string]string{
-			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": "",
-			"git -C /workspace/repo diff --name-only -z " + baseSHA + " HEAD":       "feat.txt\x00",
-			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":               tipSHA + "\n",
-			"git -C /workspace/repo rev-list --objects " + baseSHA + "..HEAD":       tipSHA + "\n",
+			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                             "",
+			"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + baseSHA + " HEAD": "feat.txt\x00",
+			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                                           tipSHA + "\n",
+			"git -C /workspace/repo --no-replace-objects rev-list --objects " + baseSHA + "..HEAD":              tipSHA + "\n",
 		},
 		pack: packBytes,
 	}
@@ -5289,10 +5289,10 @@ func TestOrchestrator_Selecting_NilForge_Fails(t *testing.T) {
 
 	procSrv := &scriptedExportServer{
 		commands: map[string]string{
-			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": "",
-			"git -C /workspace/repo diff --name-only -z " + baseSHA + " HEAD":       "feat.txt\x00",
-			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":               tipSHA + "\n",
-			"git -C /workspace/repo rev-list --objects " + baseSHA + "..HEAD":       tipSHA + "\n",
+			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                             "",
+			"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + baseSHA + " HEAD": "feat.txt\x00",
+			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                                           tipSHA + "\n",
+			"git -C /workspace/repo --no-replace-objects rev-list --objects " + baseSHA + "..HEAD":              tipSHA + "\n",
 		},
 		pack: packBytes,
 	}
@@ -5366,8 +5366,8 @@ func TestOrchestrator_Selecting_Refusals_NoImprovement(t *testing.T) {
 			ctx := t.Context()
 			procSrv := &scriptedExportServer{
 				commands: map[string]string{
-					"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": "",
-					"git -C /workspace/repo diff --name-only -z " + baseSHA + " HEAD":       tt.diffOutput,
+					"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                             "",
+					"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + baseSHA + " HEAD": tt.diffOutput,
 				},
 			}
 			orch, store, agentsCS, repo, run := setupSelectingRun(t, state.PhaseSelecting, baseSHA, procSrv, nil)
@@ -5409,10 +5409,10 @@ func TestOrchestrator_Selecting_Verify_PassingProceedsToExport(t *testing.T) {
 	expectedVerifyShell := "sh -c cd '/workspace/repo' && " + verifyCmd
 	procSrv := &scriptedExportServer{
 		commands: map[string]string{
-			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": "",
-			"git -C /workspace/repo diff --name-only -z " + baseSHA + " HEAD":       "feat.txt\x00",
-			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":               tipSHA + "\n",
-			"git -C /workspace/repo rev-list --objects " + baseSHA + "..HEAD":       tipSHA + "\n",
+			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                             "",
+			"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + baseSHA + " HEAD": "feat.txt\x00",
+			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                                           tipSHA + "\n",
+			"git -C /workspace/repo --no-replace-objects rev-list --objects " + baseSHA + "..HEAD":              tipSHA + "\n",
 		},
 		pack: packBytes,
 		startHandlers: map[string]func(stream processv1.ProcessService_StartServer) error{
@@ -5655,10 +5655,10 @@ func TestOrchestrator_Selecting_GoalWithoutVerify_RunsNoCommandBeforeExport(t *t
 	_, _, _, baseSHA, tipSHA, packBytes := createTestRemoteAndPackfile(t)
 	procSrv := &scriptedExportServer{
 		commands: map[string]string{
-			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": "",
-			"git -C /workspace/repo diff --name-only -z " + baseSHA + " HEAD":       "feat.txt\x00",
-			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":               tipSHA + "\n",
-			"git -C /workspace/repo rev-list --objects " + baseSHA + "..HEAD":       tipSHA + "\n",
+			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                             "",
+			"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + baseSHA + " HEAD": "feat.txt\x00",
+			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                                           tipSHA + "\n",
+			"git -C /workspace/repo --no-replace-objects rev-list --objects " + baseSHA + "..HEAD":              tipSHA + "\n",
 		},
 		pack: packBytes,
 	}
@@ -5979,10 +5979,10 @@ func TestOrchestrator_Selecting_PushesAndOpensPullRequest_WithFakeForge(t *testi
 
 	procSrv := &scriptedExportServer{
 		commands: map[string]string{
-			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": "",
-			"git -C /workspace/repo diff --name-only -z " + baseSHA + " HEAD":       "feat.txt\x00",
-			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":               tipSHA + "\n",
-			"git -C /workspace/repo rev-list --objects " + baseSHA + "..HEAD":       tipSHA + "\n",
+			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all":                             "",
+			"git -C /workspace/repo --no-replace-objects diff --no-renames --name-only -z " + baseSHA + " HEAD": "feat.txt\x00",
+			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":                                           tipSHA + "\n",
+			"git -C /workspace/repo --no-replace-objects rev-list --objects " + baseSHA + "..HEAD":              tipSHA + "\n",
 		},
 		pack: packBytes,
 	}
