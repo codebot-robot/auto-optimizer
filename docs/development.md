@@ -78,10 +78,11 @@ Installs all cluster infrastructure and prerequisites needed by `auto-optimizer`
      - `PersistentVolumeClaim` `ao-state` in `ao-system` for state directory persistence.
      - `Deployment` `ao` in `ao-system` running `ao serve` with a `PersistentVolumeClaim` state volume and read-only root filesystem.
      - `Service` `ao` ClusterIP on port 8080 named `http` and port 8081 named `grpc`.
+   - Copies the `service-portal-controller-ca` Secret from `service-portal-system` into `ao-system` when it exists.
    - Builds container images (`ao`, `geminicli-toolbox`, `sandbox-go`, and `sandboxd`) with `ap build` and loads them into kind or pushes them to `IMAGE_PREFIX`.
    - Runs `ap deploy` to apply manifests with image tags replaced.
-   - On kind, patches `deployment/ao` with `--insecure-no-auth` and `--workspace-storage-class=objectfs-exclusive-local`, and copies `service-portal-controller-ca` into `ao-system` when present. It sets `OPENAI_MODEL=fake-eliza`, `SANDBOX_IMAGE=${IMAGE_PREFIX}/geminicli-toolbox:${IMAGE_TAG}`, and `SANDBOXD_IMAGE=${IMAGE_PREFIX}/sandboxd:${IMAGE_TAG}` in `ao-config` by default.
-   - Waits for the `heroruns`, `sessions`, and `sessionmessages` CRDs to be established and for `deployment/ao` in `ao-system` to roll out.
+   - On kind, patches `deployment/ao` with `--insecure-no-auth` and `--workspace-storage-class=objectfs-exclusive-local`. It sets `OPENAI_MODEL=fake-eliza`, `SANDBOX_IMAGE=${IMAGE_PREFIX}/geminicli-toolbox:${IMAGE_TAG}`, and `SANDBOXD_IMAGE=${IMAGE_PREFIX}/sandboxd:${IMAGE_TAG}` in `ao-config` by default. When `service-portal-controller-ca` exists in `service-portal-system` and `PORTAL_CONTROLLER_ADDR` is unset, it also sets `PORTAL_CONTROLLER_ADDR=service-portal-controller.service-portal-system.svc:8443`.
+   - Waits for the `heroruns`, `sessions`, and `sessionmessages` CRDs to be established. On kind or when `ao-web-auth` exists in `ao-system`, it also waits for `deployment/ao` to roll out. On non-kind clusters without `ao-web-auth`, it logs a warning and skips the rollout wait.
 
 #### Interacting with the In-Cluster Control Plane
 
@@ -173,39 +174,51 @@ To deploy `auto-optimizer` to a real cluster (such as Google Kubernetes Engine):
    gcloud auth configure-docker us-west1-docker.pkg.dev
    ```
 
-3. Create the `ao-model-keys` Secret in `ao-system` with your model credentials (such as `GEMINI_API_KEY`):
+3. Create the `ao-forge`, `ao-web-auth`, and optional `ao-model-keys` Secrets in `ao-system`. Run `./dev/tasks/setup-secrets` to create the namespace and configure these Secrets interactively, or create the namespace and each Secret manually:
    ```bash
    kubectl create namespace ao-system --dry-run=client -o yaml | kubectl apply -f -
-   kubectl create secret generic ao-model-keys \
-     -n ao-system \
-     --from-literal=GEMINI_API_KEY="your-api-key"
    ```
-   *(Alternatively, use Vertex AI with Workload Identity described below to avoid storing API keys in the cluster.)*
+   - `ao-model-keys` holds model credentials such as `GEMINI_API_KEY`:
+     ```bash
+     kubectl create secret generic ao-model-keys \
+       -n ao-system \
+       --from-literal=GEMINI_API_KEY="your-api-key"
+     ```
+     Alternatively, configure Vertex AI with Workload Identity as described below to avoid storing API keys in the cluster.
+   - `ao-forge` holds GitHub App credentials (`GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY`) or a personal access token (`GITHUB_TOKEN`) with `repo` scope on the target repository:
+     ```bash
+     kubectl create secret generic ao-forge \
+       -n ao-system \
+       --from-literal=GITHUB_TOKEN=...
+     ```
+   - `ao-web-auth` holds GitHub OAuth credentials and a session key of at least 32 bytes. Non-kind deployments run `ao serve` without `--insecure-no-auth`, so `ao serve` requires this Secret to start:
+     ```bash
+     kubectl create secret generic ao-web-auth \
+       -n ao-system \
+       --from-literal=AO_GITHUB_CLIENT_ID="<client-id>" \
+       --from-literal=AO_GITHUB_CLIENT_SECRET="<client-secret>" \
+       --from-literal=AO_SESSION_KEY="$(openssl rand -hex 32)"
+     ```
 
-4. Create the `ao-forge` Secret in `ao-system` with your GitHub token:
+4. Deploy `ao` with `IMAGE_PREFIX` pointing to your container registry, along with `AO_PUBLIC_URL` and `AO_GITHUB_ALLOWED_USERS` for GitHub OAuth:
    ```bash
-   kubectl create secret generic ao-forge \
-     -n ao-system \
-     --from-literal=GITHUB_TOKEN=...
-   ```
-   The token needs `repo` scope on the target repository (a fork, since the account that holds the token opens the pull requests), and `AO_REPOS` lists the repositories to watch.
-
-5. Deploy `ao` with `IMAGE_PREFIX` pointing to your container registry:
-   ```bash
-   IMAGE_PREFIX=us-west1-docker.pkg.dev/gke-labs-corp-dev/images ./dev/tasks/deploy-to-kube --only ao
+   IMAGE_PREFIX=us-west1-docker.pkg.dev/gke-labs-corp-dev/images \
+   AO_PUBLIC_URL=https://ao.example.com \
+   AO_GITHUB_ALLOWED_USERS=<github-login> \
+   ./dev/tasks/deploy-to-kube --only ao
    ```
 
-   When deploying to non-kind clusters, `deploy-to-kube` creates the `ao-system` and `ao-sandboxes` namespaces, pushes the `ao`, `geminicli-toolbox`, `sandbox-go`, and `sandboxd` images to `IMAGE_PREFIX`, deploys manifests using `ap deploy`, and sets `SANDBOX_IMAGE` to `${IMAGE_PREFIX}/geminicli-toolbox:${IMAGE_TAG}` and `SANDBOXD_IMAGE` to `${IMAGE_PREFIX}/sandboxd:${IMAGE_TAG}` in `ao-config`. You can pass `OPENAI_MODEL` to specify the model to use (for example, `OPENAI_MODEL=gemini-2.5-flash`), `AO_REPOS` to configure the repositories to watch (comma-separated URLs), `AO_PUBLIC_URL` for the web UI and GitHub OAuth callback URL, and `AO_PR_PUBLIC_URL` for run page links in pull request bodies. The sandbox image must exist in `IMAGE_PREFIX` for sandboxes to pull; you can verify it is present in the registry with:
+   When deploying to non-kind clusters, `deploy-to-kube` creates the `ao-system` and `ao-sandboxes` namespaces, pushes the `ao`, `geminicli-toolbox`, `sandbox-go`, and `sandboxd` images to `IMAGE_PREFIX`, deploys manifests using `ap deploy`, and sets `SANDBOX_IMAGE` to `${IMAGE_PREFIX}/geminicli-toolbox:${IMAGE_TAG}` and `SANDBOXD_IMAGE` to `${IMAGE_PREFIX}/sandboxd:${IMAGE_TAG}` in `ao-config`. Pass `AO_PUBLIC_URL` and `AO_GITHUB_ALLOWED_USERS` because `ao serve` requires both when `ao-web-auth` is configured. You can also pass `OPENAI_MODEL` to specify the model (for example, `OPENAI_MODEL=gemini-2.5-flash`), `AO_REPOS` to configure comma-separated repository URLs to watch, and `AO_PR_PUBLIC_URL` for run page links in pull request bodies. The sandbox image must exist in `IMAGE_PREFIX` for sandboxes to pull. Verify it is present in the registry with:
    ```bash
    gcloud artifacts docker images list ${IMAGE_PREFIX}
    ```
 
-6. Port-forward the in-cluster service to your workstation:
+5. Port-forward the in-cluster service to your workstation:
    ```bash
    kubectl -n ao-system port-forward svc/ao 8081:8081
    ```
 
-7. Send a request to verify the server and sandbox:
+6. Send a request to verify the server and sandbox:
    ```bash
    ao session send demo "run: uname -a"
    ```
@@ -258,7 +271,7 @@ kubectl -n ao-system patch configmap ao-config --type=merge -p '{"data":{"VERTEX
 kubectl -n ao-system rollout restart deploy/ao
 ```
 
-When `VERTEX_PROJECT` is set and no `GEMINI_API_KEY` is present, `ao` connects to the Vertex AI OpenAI-compatible endpoint using Google Application Default Credentials / Workload Identity. Model names on this endpoint should be fully specified with the provider prefix, for example `OPENAI_MODEL=google/gemini-3.5-flash`.
+When `VERTEX_PROJECT` is set and neither `GEMINI_API_KEY` nor `OPENAI_BASE_URL` is set, `ao` connects to the Vertex AI OpenAI-compatible endpoint using Google Application Default Credentials / Workload Identity. Model names on this endpoint should be fully specified with the provider prefix, for example `OPENAI_MODEL=google/gemini-3.5-flash`.
 
 #### Bumping Pinned Versions
 
