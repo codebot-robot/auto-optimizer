@@ -42,9 +42,10 @@ Seven invariants govern workflow design.
 5. **Controllers never poll in-process or block unrelated work.**
    The `HeroRun` controller returns promptly and relies on Kubernetes watches
    over owned resources rather than waiting on slow work.
-   The `Session` controller isolates model turns and tool calls in its own
-   worker pool and returns promptly whenever a session waits on a sandbox or
-   child sessions.
+   The `Session` controller isolates model turns, tool calls, and on-demand
+   sandbox replacement in its own worker pool.
+   It returns promptly whenever a session waits on messages, child sessions,
+   pull request updates, or a scheduled wakeup.
 6. **Persisted state never holds credentials.**
    Authentication tokens and signing keys stay out of `HeroRun`, `Session`, and
    state files.
@@ -195,9 +196,14 @@ natively with `kubectl`.
 
 A `HeroRun` moves through five active phases before reaching a terminal phase.
 
-- **`Pending`.** The `HeroRun` controller ensures the workspace claim and
-  initial sandbox exist with controller owner references pointing to `HeroRun`,
-  records those references in status, and advances to `Preparing`.
+- **`Pending`.** When an operator configures persistent workspaces, the
+  `HeroRun` controller ensures the per-goal workspace claim `goal-<slug>-<hash>`
+  exists without a `HeroRun` owner reference.
+  That omission lets workspace state outside `/workspace/repo` persist across
+  runs of the same goal.
+  The controller also ensures the initial sandbox exists with a controller owner
+  reference pointing to `HeroRun`, records those references in status, and
+  advances to `Preparing`.
 - **`Preparing`.** The `HeroRun` controller waits for the sandbox to become
   ready without blocking.
   Once ready, the controller binds the portal egress policy, ensures the
@@ -207,10 +213,16 @@ A `HeroRun` moves through five active phases before reaching a terminal phase.
   exists with a controller owner reference pointing to `HeroRun`, records that
   reference in status, and returns while the `Session` controller runs the
   conversation.
-  When the root `Session` requests a pull request, `HeroRun` advances to
-  `Selecting`.
-  When the root `Session` finishes without requesting a pull request, `HeroRun`
-  enters `NoImprovement`.
+  During `Working`, the root `Session` can call `open_pull_request` inline to
+  verify the candidate, export commits, push the branch, open or reuse the pull
+  request, and record the branch and pull request metadata on `HeroRun` status
+  without ending the session.
+  When the root `Session` finishes after publishing a pull request inline,
+  `HeroRun` enters `Succeeded` directly.
+  When the root `Session` exits with a `PullRequest` outcome before inline
+  publication completes, `HeroRun` advances to `Selecting`.
+  When the root `Session` finishes without publishing or requesting a pull
+  request, `HeroRun` enters `NoImprovement`.
   When the root `Session` fails, `HeroRun` enters `Failed`.
 - **`Selecting`.** The `HeroRun` controller verifies the candidate, exports the
   candidate commits, pushes the branch to the forge, and advances to
@@ -253,8 +265,9 @@ maps through the owner reference and enqueues the owning `HeroRun`.
 On that wake-up, `HeroRun` reads the updated `Session` status.
 If the `Session` is still active, `HeroRun` stays in `Working` and returns
 promptly.
-If the `Session` has requested a pull request or reached a terminal state,
-`HeroRun` transitions to `Selecting`, `NoImprovement`, or `Failed`.
+If the `Session` has reached a terminal state, `HeroRun` transitions to
+`Succeeded`, `Selecting`, `NoImprovement`, or `Failed` based on the session
+outcome and whether the run already published a pull request inline.
 All coordination travels through `Session` status and Kubernetes watches rather
 than controller memory.
 
@@ -267,11 +280,11 @@ session's `messages.jsonl` transcript from the state volume, drives bounded LLM
 and tool-call work against the sandbox, appends new messages to the transcript,
 and writes updated progress or outcome to `Session` status.
 
-If the sandbox disappears during a turn, the `Session` controller obtains a
-replacement sandbox attached to the same persistent workspace volume and
-continues cleanly.
-If the replacement sandbox is still starting, the controller returns promptly
-and wakes when the sandbox becomes ready rather than polling in-process.
+If the sandbox disappears during a turn, the run's shared sandbox owner
+creates a replacement sandbox attached to the same persistent workspace volume.
+It waits for readiness, rebinds the portal egress policy, and retries the tool
+call inside the `Session` controller worker pool without blocking `HeroRun`
+reconciliation.
 
 ### Child sessions as `Session` resources
 
@@ -290,7 +303,7 @@ custom resources with controller owner references pointing to the parent
   watch on `Session` as well.
   When a parent session pauses to wait for child sessions, its reconcile pass
   returns without spending model turns or occupying a worker slot.
-  When a child `Session` updates its status or reaches a terminal outcome, the
+  When a child `Session` reaches a terminal phase or Kubernetes deletes it, the
   watch event wakes the parent `Session` through its owner reference so the
   parent can observe the result and resume.
 - **Hierarchical ownership.** Owner references form a clean tree from `HeroRun`
@@ -344,24 +357,27 @@ the same end state without duplicating work or corrupting the run.
 
 Consider pushing candidate commits during `Selecting`.
 
-1. `HeroRun` records phase `Selecting`, the run's deterministic branch name, and
-   the candidate commit SHA.
+1. `HeroRun` records phase `Selecting`, and the controller derives the run's
+   deterministic branch name from the goal and run ID.
 2. The `HeroRun` controller exports the candidate commits and pushes them to the
    forge.
    The remote repository now points the branch at the candidate commit.
 3. Before the controller writes phase `OpeningPR` to `HeroRun`, the control
    plane crashes.
    The Kubernetes API still records phase `Selecting`.
-4. After restart, the controller reads `HeroRun`, sees phase `Selecting`, and
-   repeats the push step for the same branch and commit.
+4. After restart, the controller reads `HeroRun`, sees phase `Selecting`,
+   re-exports the commits from the sandbox, and repeats the push for the same
+   branch.
 5. The forge reports that the remote branch already points to that commit, so
    the push succeeds with no duplicate side effects.
 6. The controller updates `HeroRun` status to `OpeningPR` and continues to the
    next step.
 
 The same principle applies across all phases and both controllers.
-Creating a workspace claim, sandbox, or owned `Session` reuses an existing
-resource owned by the same parent rather than creating duplicates.
+Creating a per-goal workspace claim reuses any existing workspace claim for
+that repository and goal.
+Creating a sandbox or owned `Session` reuses an existing resource owned by the
+same parent rather than creating duplicates.
 Binding portal egress policy is idempotent.
 Opening a pull request reuses an existing open pull request on the run's
 deterministic branch.
@@ -382,14 +398,17 @@ deterministic branch.
   resources.
   Operators can also delete a `HeroRun` manually at any time with `kubectl`.
 - **Cascading Kubernetes cleanup.**
-  The root `Session`, each child sandbox, and the workspace claim carry
-  controller owner references to `HeroRun`.
+  The root `Session` and each child sandbox carry controller owner references
+  to `HeroRun`.
   Each child `Session` carries a controller owner reference to its parent
   `Session`, and each `SessionMessage` carries a controller owner reference to
   its target `Session`.
   Deleting `HeroRun` causes standard Kubernetes garbage collection to delete the
-  entire `Session` tree, all owned `SessionMessage` resources, any remaining
-  child sandbox, and the workspace claim automatically.
+  entire `Session` tree, all owned `SessionMessage` resources, and any remaining
+  child sandbox automatically.
+  The per-goal workspace claim `goal-<slug>-<hash>` intentionally carries no
+  `HeroRun` owner reference so workspace state outside `/workspace/repo`
+  persists across runs of the same goal.
 - **State volume cleanup.**
   The control plane watches for `HeroRun` deletion and deletes the run's
   directory on the state volume, removing root and child session transcripts,
