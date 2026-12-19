@@ -37,15 +37,15 @@ Goals without a `metric` section are judged goals that maintainers evaluate on p
 - `schedule`: Set when the scheduler starts a finite run. Valid values are `on-change`, `daily`, `weekly`, and `manual`, with `on-change` as the default. Omit this field when `eternal: true`.
 - `verify`: Define a shell command that the harness runs from the repository root and requires to exit `0` before opening or updating a pull request. Verification uses the `--verify-timeout` limit, which defaults to `10m`. Keep the command fast and ensure the sandbox image provides every required tool.
 - `budget.maxDuration`: Cap the wall-clock time of a finite run with a positive Go duration string such as `30m` or `2h`. Finite runs default to `1h`, configurable via `--default-max-duration`, when omitted.
-- `budget.maxCostUSD`: Set an optional numeric cost limit in US dollars for a finite run. The harness parses and records this value on run records, but it does not enforce monetary limits yet.
-- `metric`: Configure benchmark metadata for a metric-driven goal. The parser validates these fields and records them on run resources, but the harness does not run automated benchmark re-measurement in a clean sandbox yet.
+- `budget.maxCostUSD`: Set an optional numeric cost limit in US dollars for a finite run. The control plane parses this value and records it on `HeroRun` resources, but it does not enforce monetary limits yet.
+- `metric`: Configure benchmark metadata for a metric-driven goal. The control plane parses these fields and records them on `HeroRun` resources, but it does not run automated benchmark re-measurement in a clean sandbox yet.
   - `metric.command`: Specify the required shell command to run from the repository root. By design, the command prints a bare number, a number with a unit, or JSON on its last non-empty stdout line.
   - `metric.direction`: Set the required optimization direction to `lower` or `higher`.
   - `metric.unit`: Set an optional display unit such as `ns/op` or `ms`.
   - `metric.minImprovement`: Set an optional minimum improvement as a number such as `5` or a percentage such as `1%`.
   - `metric.runs`: Set an optional positive integer for repeated measurement runs. The default is `1`.
-  - `metric.timeout`: Set an optional per-measurement timeout as a Go duration string such as `10m`.
-- `agents`: List optional inner-session agent personalities for the goal. The parser accepts and records this list on run resources, but the runtime does not select or restrict agent personalities from it yet.
+  - `metric.timeout`: Set an optional per-measurement timeout string such as `10m`. The parser stores this string without validating duration syntax.
+- `agents`: List optional inner-session agent personalities for the goal. The control plane parses this list and records it on `HeroRun` resources, but it does not select or restrict agent personalities from it yet.
 
 ## Examples
 
