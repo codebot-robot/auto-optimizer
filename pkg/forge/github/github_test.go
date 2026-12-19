@@ -15,15 +15,18 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
 )
@@ -426,5 +429,145 @@ func TestForgeDelegation(t *testing.T) {
 	branch, err := client.DefaultBranch(ctx, "https://github.com/foo/bar")
 	if err != nil || !defaultBranchCalled || branch != "trunk" {
 		t.Errorf("DefaultBranch delegation failed: err=%v, called=%v, branch=%q", err, defaultBranchCalled, branch)
+	}
+}
+
+func TestDefaultHTTPClient_TimeoutAndNilOption(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/owner/ok/pulls":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintln(w, `[]`)
+		case "/repos/owner/stalled/pulls":
+			<-r.Context().Done()
+		default:
+			http.Error(w, "not found", http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := New("token", WithBaseURL(server.URL), WithHTTPClient(nil))
+	if client.httpClient == nil {
+		t.Fatal("httpClient is nil after WithHTTPClient(nil)")
+	}
+	if client.httpClient == http.DefaultClient {
+		t.Fatal("default httpClient must not share http.DefaultClient")
+	}
+	if client.httpClient.Timeout != defaultHTTPTimeout {
+		t.Fatalf("httpClient.Timeout = %v; want %v", client.httpClient.Timeout, defaultHTTPTimeout)
+	}
+
+	prs, err := client.ListPullRequests(t.Context(), "https://github.com/owner/ok", "")
+	if err != nil {
+		t.Fatalf("ListPullRequests with default client failed: %v", err)
+	}
+	if len(prs) != 0 {
+		t.Fatalf("got %d PRs; want 0", len(prs))
+	}
+
+	// Lower the client's timeout in this test to verify stalled requests fail promptly
+	// without mutating http.DefaultClient.
+	defaultTimeoutBefore := http.DefaultClient.Timeout
+	client.httpClient.Timeout = 20 * time.Millisecond
+
+	_, err = client.ListPullRequests(t.Context(), "https://github.com/owner/stalled", "")
+	if err == nil {
+		t.Fatal("expected timeout error from stalled server, got nil")
+	}
+	var netErr net.Error
+	if !errors.Is(err, context.DeadlineExceeded) && (!errors.As(err, &netErr) || !netErr.Timeout()) {
+		t.Errorf("expected timeout error, got: %v", err)
+	}
+	if http.DefaultClient.Timeout != defaultTimeoutBefore {
+		t.Errorf("http.DefaultClient.Timeout changed from %v to %v", defaultTimeoutBefore, http.DefaultClient.Timeout)
+	}
+}
+
+func TestResponseBodyLimit(t *testing.T) {
+	exactBody := make([]byte, maxResponseBytes)
+	exactBody[0] = '['
+	for i := 1; i < len(exactBody)-1; i++ {
+		exactBody[i] = ' '
+	}
+	exactBody[len(exactBody)-1] = ']'
+
+	oversizedBody := bytes.Repeat([]byte("a"), maxResponseBytes+1)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/repos/owner/exact/pulls" {
+			_, _ = w.Write(exactBody)
+			return
+		}
+		_, _ = w.Write(oversizedBody)
+	}))
+	defer server.Close()
+
+	client := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()))
+	ctx := t.Context()
+
+	prs, err := client.ListPullRequests(ctx, "https://github.com/owner/exact", "")
+	if err != nil {
+		t.Fatalf("ListPullRequests at exact size limit failed: %v", err)
+	}
+	if len(prs) != 0 {
+		t.Fatalf("got %d PRs; want 0", len(prs))
+	}
+
+	_, pkcs1PEM, _ := generateTestRSAKey(t)
+	appClient, err := NewApp("12345", pkcs1PEM, WithBaseURL(server.URL), WithHTTPClient(server.Client()))
+	if err != nil {
+		t.Fatalf("NewApp failed: %v", err)
+	}
+
+	title := "Updated title"
+	cases := []struct {
+		name string
+		call func() error
+	}{
+		{
+			name: "ListPullRequests",
+			call: func() error {
+				_, err := client.ListPullRequests(ctx, "https://github.com/owner/oversized", "")
+				return err
+			},
+		},
+		{
+			name: "OpenPullRequest",
+			call: func() error {
+				_, err := client.OpenPullRequest(ctx, "https://github.com/owner/oversized", "head", "main", "title", "body")
+				return err
+			},
+		},
+		{
+			name: "CreatePullRequestComment",
+			call: func() error {
+				_, err := client.CreatePullRequestComment(ctx, "https://github.com/owner/oversized", 7, "hello", 0)
+				return err
+			},
+		},
+		{
+			name: "UpdatePullRequest",
+			call: func() error {
+				_, err := client.UpdatePullRequest(ctx, "https://github.com/owner/oversized", 7, &title, nil)
+				return err
+			},
+		},
+		{
+			name: "AppRequest",
+			call: func() error {
+				_, err := appClient.ListPullRequests(ctx, "https://github.com/owner/oversized", "")
+				return err
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.call()
+			if !errors.Is(err, errResponseTooLarge) {
+				t.Errorf("%s error = %v; want %v", tc.name, err, errResponseTooLarge)
+			}
+		})
 	}
 }

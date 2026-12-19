@@ -26,7 +26,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -151,7 +150,7 @@ func (f *Forge) appRequest(ctx context.Context, method, path string, out any) er
 			scoped.Log(ctx).V(2).Info("failed to close response body", "error", closeErr)
 		}
 	}()
-	body, err := io.ReadAll(resp.Body)
+	body, err := readResponseBody(resp.Body)
 	if err != nil {
 		return fmt.Errorf("reading GitHub App %s %s response: %w", method, path, err)
 	}
@@ -206,7 +205,7 @@ func (f *Forge) installationTokenForRepo(ctx context.Context, repoURL string) (i
 		return installationToken{}, fmt.Errorf("empty installation token for installation %d", installID)
 	}
 	var remoteOpts []forge.GitRemoteOption
-	if f.httpClient != nil && f.httpClient != http.DefaultClient {
+	if f.httpClient != nil {
 		remoteOpts = append(remoteOpts, forge.WithHTTPClient(f.httpClient))
 	}
 	tok := installationToken{
