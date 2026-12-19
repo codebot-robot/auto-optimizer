@@ -1,4 +1,5 @@
 ---
+schedule: weekly
 budget:
   maxDuration: 15m
 ---
