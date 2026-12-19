@@ -16,6 +16,7 @@ package forge
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -35,6 +36,22 @@ func assertNoSecrets(t *testing.T, label, got string, secrets ...string) {
 		if strings.Contains(got, s) {
 			t.Errorf("%s leaked secret %q: %s", label, s, got)
 		}
+	}
+}
+
+func contextWithLogCapture(t *testing.T) (context.Context, func() string) {
+	t.Helper()
+	var mu sync.Mutex
+	var buf strings.Builder
+	logger := funcr.New(func(_, args string) {
+		mu.Lock()
+		buf.WriteString(args)
+		mu.Unlock()
+	}, funcr.Options{Verbosity: 2})
+	return scoped.WithLog(t.Context(), logger), func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.String()
 	}
 }
 
@@ -66,7 +83,14 @@ func TestParseGitRepo(t *testing.T) {
 		}
 	}
 
-	for _, bad := range []string{"", "https://alice:s3cr3t@host:badport/repo.git", "http://alice:s3cr3t@host\x7f/repo.git"} {
+	badURLs := []string{
+		"",
+		"https://",
+		"https:alice:s3cr3t@github.com/org/repo.git",
+		"https://alice:s3cr3t@host:badport/repo.git",
+		"http://alice:s3cr3t@host\x7f/repo.git",
+	}
+	for _, bad := range badURLs {
 		_, err := ParseGitRepo(bad)
 		if err == nil {
 			t.Errorf("ParseGitRepo(%q) expected error, got nil", bad)
@@ -102,16 +126,17 @@ func TestGitRepoFormattingAndWithBasicAuth(t *testing.T) {
 		if err != nil {
 			t.Fatalf("json.Marshal: %v", err)
 		}
-		var logged strings.Builder
-		funcr.New(func(_, args string) { logged.WriteString(args) }, funcr.Options{}).Info("check", "repo", repo)
+		ctx, readLogs := contextWithLogCapture(t)
+		scoped.Log(ctx).Info("check", "repo", repo)
 
 		for label, got := range map[string]string{
 			"String":     repo.String(),
 			"%v":         fmt.Sprintf("%v", repo),
+			"%+v":        fmt.Sprintf("%+v", repo),
 			"%#v":        fmt.Sprintf("%#v", repo),
 			"json":       string(jsonBytes),
 			"MarshalLog": fmt.Sprint(repo.MarshalLog()),
-			"log":        logged.String(),
+			"log":        readLogs(),
 		} {
 			assertNoSecrets(t, label, got, secrets...)
 			if !strings.Contains(got, wantURL) {
@@ -121,161 +146,128 @@ func TestGitRepoFormattingAndWithBasicAuth(t *testing.T) {
 	}
 }
 
-func TestGitRemoteAndPushPackfileSecretSafety(t *testing.T) {
-	t.Run("GitRemote", func(t *testing.T) {
-		var mu sync.Mutex
-		var gotUser, gotPass string
-		var failMode atomic.Int32 // 0: ok, 1: 400 on POST, 2: 500 on GET
-
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			u, p, ok := r.BasicAuth()
-			if !ok {
-				http.Error(w, "missing auth", http.StatusUnauthorized)
-				return
-			}
-			mu.Lock()
-			gotUser, gotPass = u, p
-			mu.Unlock()
-
-			var buf bytes.Buffer
-			if r.Method == http.MethodGet {
-				if failMode.Load() == 2 {
-					http.Error(w, "boom", http.StatusInternalServerError)
-					return
-				}
-				_ = writePktLine(&buf, "# service=git-upload-pack\n")
-				_ = writePktFlush(&buf)
-				_ = writePktLine(&buf, "version 2\n")
-				_ = writePktFlush(&buf)
-			} else {
-				if failMode.CompareAndSwap(1, 0) {
-					http.Error(w, "downgraded", http.StatusBadRequest)
-					return
-				}
-				_ = writePktLine(&buf, "1111111111111111111111111111111111111111 HEAD symref-target:refs/heads/main\n")
-				_ = writePktLine(&buf, "1111111111111111111111111111111111111111 refs/heads/main\n")
-				_ = writePktFlush(&buf)
-			}
-			_, _ = w.Write(buf.Bytes())
-		}))
-		defer srv.Close()
-
-		cleanURL := srv.URL + "/repo.git"
-		credURL := strings.Replace(cleanURL, "http://", "http://urluser:urlsecret@", 1)
-
-		var logBuf strings.Builder
-		ctx := scoped.WithLog(t.Context(), funcr.New(func(_, args string) {
-			mu.Lock()
-			logBuf.WriteString(args)
-			mu.Unlock()
-		}, funcr.Options{Verbosity: 2}))
-
-		client := NewGitRemote(WithHTTPClient(srv.Client()))
-		if _, err := client.ListRefs(ctx, credURL); err != nil {
-			t.Fatalf("ListRefs: %v", err)
+func newSmartHTTPAuthServer(t *testing.T, failMode *atomic.Int32) (*httptest.Server, *atomic.Value) {
+	t.Helper()
+	var gotAuth atomic.Value
+	var v2Discovery, v2Refs bytes.Buffer
+	_ = writePktLine(&v2Discovery, "# service=git-upload-pack\n")
+	_ = writePktFlush(&v2Discovery)
+	_ = writePktLine(&v2Discovery, "version 2\n")
+	_ = writePktFlush(&v2Discovery)
+	_ = writePktLine(&v2Refs, "1111111111111111111111111111111111111111 refs/heads/main\n")
+	_ = writePktFlush(&v2Refs)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok {
+			http.Error(w, "missing auth", http.StatusUnauthorized)
+			return
 		}
-		mu.Lock()
-		if gotUser != "urluser" || gotPass != "urlsecret" {
-			t.Errorf("BasicAuth = (%q, %q), want (urluser, urlsecret)", gotUser, gotPass)
+		gotAuth.Store(u + ":" + p)
+		switch {
+		case r.Method == http.MethodGet && failMode.Load() == 2:
+			http.Error(w, "boom", http.StatusInternalServerError)
+		case r.Method == http.MethodGet:
+			_, _ = w.Write(v2Discovery.Bytes())
+		case failMode.CompareAndSwap(1, 0):
+			http.Error(w, "downgraded", http.StatusBadRequest)
+		default:
+			_, _ = w.Write(v2Refs.Bytes())
 		}
-		mu.Unlock()
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &gotAuth
+}
 
-		// Trigger v2 POST 400 rediscovery (logged) and then GET 500 error.
-		failMode.Store(1)
-		if _, err := client.ListRefs(ctx, credURL); err != nil {
-			t.Fatalf("ListRefs rediscovery: %v", err)
-		}
-		client.mu.Lock()
-		for k := range client.cache {
-			assertNoSecrets(t, "cache key", k, "urluser", "urlsecret")
-		}
-		for k := range client.v2Servers {
-			assertNoSecrets(t, "v2Servers key", k, "urluser", "urlsecret")
-		}
-		delete(client.v2Servers, cleanURL)
-		client.mu.Unlock()
+func TestGitRemoteSecretSafety(t *testing.T) {
+	var failMode atomic.Int32 // 0: ok, 1: 400 on POST, 2: 500 on GET
+	srv, gotAuth := newSmartHTTPAuthServer(t, &failMode)
+	cleanURL := srv.URL + "/repo.git"
+	credURL := strings.Replace(cleanURL, "http://", "http://urluser:urlsecret@", 1)
+	ctx, readLogs := contextWithLogCapture(t)
+	client := NewGitRemote(WithHTTPClient(srv.Client()))
 
-		failMode.Store(2)
-		_, err := client.ListRefs(ctx, credURL)
-		if err == nil {
-			t.Fatal("expected ListRefs error")
-		}
+	if _, err := client.ListRefs(ctx, credURL); err != nil {
+		t.Fatalf("ListRefs: %v", err)
+	}
+	if got := gotAuth.Load(); got != "urluser:urlsecret" {
+		t.Errorf("BasicAuth = %v, want urluser:urlsecret", got)
+	}
+
+	// Trigger v2 POST 400 rediscovery (logged) and verify cache keys are credential-free.
+	failMode.Store(1)
+	if _, err := client.ListRefs(ctx, credURL); err != nil {
+		t.Fatalf("ListRefs rediscovery: %v", err)
+	}
+	client.mu.Lock()
+	if _, ok := client.cache[cleanURL]; !ok || len(client.cache) != 1 || len(client.v2Servers) != 1 || !client.v2Servers[cleanURL] {
+		t.Errorf("unexpected cache keys: cache=%v v2=%v", client.cache, client.v2Servers)
+	}
+	delete(client.v2Servers, cleanURL)
+	client.mu.Unlock()
+
+	failMode.Store(2)
+	if _, err := client.ListRefs(ctx, credURL); err == nil {
+		t.Fatal("expected ListRefs error")
+	} else {
 		assertNoSecrets(t, "ListRefs error", err.Error(), "urluser", "urlsecret")
-
-		_, err = client.FetchTree(ctx, credURL, "1111111111111111111111111111111111111111", "")
-		if err == nil {
-			t.Fatal("expected FetchTree error")
-		}
+	}
+	if _, err := client.FetchTree(ctx, credURL, "1111111111111111111111111111111111111111", ""); err == nil {
+		t.Fatal("expected FetchTree error")
+	} else {
 		assertNoSecrets(t, "FetchTree error", err.Error(), "urluser", "urlsecret")
+	}
+	logs := readLogs()
+	assertNoSecrets(t, "GitRemote logs", logs, "urluser", "urlsecret")
+	if !strings.Contains(logs, cleanURL) {
+		t.Errorf("GitRemote logs missing clean URL %q: %s", cleanURL, logs)
+	}
 
-		mu.Lock()
-		logs := logBuf.String()
-		mu.Unlock()
-		assertNoSecrets(t, "GitRemote logs", logs, "urluser", "urlsecret")
-		if !strings.Contains(logs, cleanURL) {
-			t.Errorf("GitRemote logs missing clean URL %q: %s", cleanURL, logs)
+	failMode.Store(0)
+	override := NewGitRemoteWithCredentials("explicituser", "explicitsecret", WithHTTPClient(srv.Client()))
+	if _, err := override.ListRefs(ctx, credURL); err != nil {
+		t.Fatalf("override ListRefs: %v", err)
+	}
+	if got := gotAuth.Load(); got != "explicituser:explicitsecret" {
+		t.Errorf("override BasicAuth = %v, want explicituser:explicitsecret", got)
+	}
+}
+
+func TestPushPackfileSecretSafety(t *testing.T) {
+	var gotAuth atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, _ := r.BasicAuth()
+		gotAuth.Store(u + ":" + p)
+		http.Error(w, "denied", http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+
+	cleanURL := srv.URL + "/repo.git"
+	credURL := strings.Replace(cleanURL, "http://", "http://urluser:urlsecret@", 1)
+	secrets := []string{"urluser", "urlsecret", "creduser", "credsecret"}
+
+	for _, tc := range []struct {
+		creds    *fakeCredentialer
+		wantAuth string
+	}{
+		{wantAuth: "urluser:urlsecret"},
+		{creds: &fakeCredentialer{user: "creduser", pass: "credsecret"}, wantAuth: "creduser:credsecret"},
+	} {
+		ctx, readLogs := contextWithLogCapture(t)
+		opts := PushPackfileOptions{RemoteURL: credURL, Branch: "ao/test/r1", Packfile: bytes.NewReader(nil)}
+		if tc.creds != nil {
+			opts.Credentials = tc.creds
 		}
-
-		// Explicit GitRemote credentials override URL credentials.
-		failMode.Store(0)
-		overrideClient := NewGitRemoteWithCredentials("explicituser", "explicitsecret", WithHTTPClient(srv.Client()))
-		if _, err := overrideClient.ListRefs(ctx, credURL); err != nil {
-			t.Fatalf("override ListRefs: %v", err)
-		}
-		mu.Lock()
-		if gotUser != "explicituser" || gotPass != "explicitsecret" {
-			t.Errorf("override BasicAuth = (%q, %q), want (explicituser, explicitsecret)", gotUser, gotPass)
-		}
-		mu.Unlock()
-	})
-
-	t.Run("PushPackfile", func(t *testing.T) {
-		var mu sync.Mutex
-		var gotUser, gotPass string
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			u, p, _ := r.BasicAuth()
-			mu.Lock()
-			gotUser, gotPass = u, p
-			mu.Unlock()
-			http.Error(w, "denied", http.StatusForbidden)
-		}))
-		defer srv.Close()
-
-		cleanURL := srv.URL + "/repo.git"
-		credURL := strings.Replace(cleanURL, "http://", "http://urluser:urlsecret@", 1)
-
-		var logBuf strings.Builder
-		ctx := scoped.WithLog(t.Context(), funcr.New(func(_, args string) {
-			logBuf.WriteString(args)
-		}, funcr.Options{Verbosity: 2}))
-
-		err := PushPackfile(ctx, PushPackfileOptions{RemoteURL: credURL, Branch: "ao/test/r1", Packfile: bytes.NewReader(nil)})
+		err := PushPackfile(ctx, opts)
 		if err == nil {
 			t.Fatal("expected PushPackfile error")
 		}
-		mu.Lock()
-		if gotUser != "urluser" || gotPass != "urlsecret" {
-			t.Errorf("URL BasicAuth = (%q, %q), want (urluser, urlsecret)", gotUser, gotPass)
+		if tc.creds != nil && tc.creds.calledWith != cleanURL {
+			t.Errorf("PushCredentials called with %q, want %q", tc.creds.calledWith, cleanURL)
 		}
-		mu.Unlock()
-		assertNoSecrets(t, "PushPackfile error", err.Error(), "urluser", "urlsecret")
-		assertNoSecrets(t, "PushPackfile log", logBuf.String(), "urluser", "urlsecret")
-
-		logBuf.Reset()
-		creds := &fakeCredentialer{user: "creduser", pass: "credsecret"}
-		err = PushPackfile(ctx, PushPackfileOptions{RemoteURL: credURL, Branch: "ao/test/r1", Packfile: bytes.NewReader(nil), Credentials: creds})
-		if err == nil {
-			t.Fatal("expected PushPackfile error with credentials")
+		if got := gotAuth.Load(); got != tc.wantAuth {
+			t.Errorf("BasicAuth = %v, want %q", got, tc.wantAuth)
 		}
-		if creds.calledWith != cleanURL {
-			t.Errorf("PushCredentials called with %q, want %q", creds.calledWith, cleanURL)
-		}
-		mu.Lock()
-		if gotUser != "creduser" || gotPass != "credsecret" {
-			t.Errorf("override BasicAuth = (%q, %q), want (creduser, credsecret)", gotUser, gotPass)
-		}
-		mu.Unlock()
-		assertNoSecrets(t, "PushPackfile override error", err.Error(), "urluser", "urlsecret", "creduser", "credsecret")
-		assertNoSecrets(t, "PushPackfile override log", logBuf.String(), "urluser", "urlsecret", "creduser", "credsecret")
-	})
+		assertNoSecrets(t, "PushPackfile error", err.Error(), secrets...)
+		assertNoSecrets(t, "PushPackfile log", readLogs(), secrets...)
+	}
 }

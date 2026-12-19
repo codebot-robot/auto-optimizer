@@ -66,6 +66,9 @@ func ParseGitRepo(rawURL string) (GitRepo, error) {
 	}
 
 	if u.Scheme == "http" || u.Scheme == "https" {
+		if u.Opaque != "" || u.Host == "" {
+			return GitRepo{}, errors.New("invalid git repository URL: missing host")
+		}
 		var repo GitRepo
 		if u.User != nil {
 			repo.username = u.User.Username()
