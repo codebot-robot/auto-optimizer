@@ -41,9 +41,14 @@ func (fn Func) Run(ctx context.Context) error { return fn(ctx) }
 const httpShutdownTimeout = 5 * time.Second
 
 // HTTPServer adapts srv serving on ln to [Service]. When ctx ends, Run shuts
-// down srv gracefully with a 5-second timeout. HTTPServer panics if srv or ln
-// is nil.
+// down srv gracefully with a 5-second timeout. If graceful shutdown fails, Run
+// calls [http.Server.Close] to close stalled connections and returns the error.
+// HTTPServer panics if srv or ln is nil.
 func HTTPServer(srv *http.Server, ln net.Listener) Service {
+	return httpServer(srv, ln, httpShutdownTimeout)
+}
+
+func httpServer(srv *http.Server, ln net.Listener, shutdownTimeout time.Duration) Service {
 	if srv == nil {
 		panic("service: http server must not be nil")
 	}
@@ -51,13 +56,14 @@ func HTTPServer(srv *http.Server, ln net.Listener) Service {
 		panic("service: listener must not be nil")
 	}
 	return Func(func(ctx context.Context) error {
+		var shutdownErr error
 		stopDone := make(chan struct{})
 		stop := context.AfterFunc(ctx, func() {
 			defer close(stopDone)
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 			defer cancel()
 			if err := srv.Shutdown(shutdownCtx); err != nil {
-				scoped.Log(ctx).V(2).Info("HTTP server shutdown error", "error", err)
+				shutdownErr = errors.Join(err, srv.Close())
 			}
 		})
 
@@ -66,9 +72,9 @@ func HTTPServer(srv *http.Server, ln net.Listener) Service {
 			<-stopDone
 		}
 		if errors.Is(err, http.ErrServerClosed) && ctx.Err() != nil {
-			return nil
+			return shutdownErr
 		}
-		return err
+		return errors.Join(err, shutdownErr)
 	})
 }
 

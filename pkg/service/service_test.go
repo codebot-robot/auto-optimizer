@@ -139,39 +139,90 @@ func TestManagerPanics(t *testing.T) {
 }
 
 func TestHTTPServer(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-
-	assertPanics(t, func() { HTTPServer(nil, ln) })
-	assertPanics(t, func() { HTTPServer(&http.Server{}, nil) })
-
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	done := make(chan error, 1)
-	go func() { done <- HTTPServer(srv, ln).Run(ctx) }()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+ln.Addr().String(), nil)
-	if err != nil {
-		t.Fatalf("NewRequestWithContext: %v", err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("GET: %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	listenLoopback := func(t *testing.T) net.Listener {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		return ln
 	}
 
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatalf("Run() = %v, want nil", err)
-	}
+	t.Run("serves request and shuts down cleanly", func(t *testing.T) {
+		ln := listenLoopback(t)
+		assertPanics(t, func() { HTTPServer(nil, ln) })
+		assertPanics(t, func() { HTTPServer(&http.Server{}, nil) })
+
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() { done <- HTTPServer(srv, ln).Run(ctx) }()
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+ln.Addr().String(), nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext: %v", err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+		}
+
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("Run() = %v, want nil", err)
+		}
+	})
+
+	t.Run("closes stalled connection and returns error on shutdown timeout", func(t *testing.T) {
+		ln := listenLoopback(t)
+		inFlight, release := make(chan struct{}), make(chan struct{})
+		defer close(release)
+
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(inFlight)
+			<-release
+			w.WriteHeader(http.StatusOK)
+		})}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() { done <- httpServer(srv, ln, 0).Run(ctx) }()
+
+		transport := &http.Transport{}
+		t.Cleanup(transport.CloseIdleConnections)
+		client := &http.Client{Transport: transport}
+		reqErr := make(chan error, 1)
+		go func() {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+ln.Addr().String(), nil)
+			if err != nil {
+				reqErr <- err
+				return
+			}
+			resp, err := client.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+			reqErr <- err
+		}()
+
+		<-inFlight
+		cancel()
+
+		if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Run() = %v, want context.DeadlineExceeded", err)
+		}
+		if err := <-reqErr; err == nil {
+			t.Fatal("GET succeeded after shutdown timeout; want connection close error")
+		}
+	})
 }

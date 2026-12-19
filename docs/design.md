@@ -108,10 +108,10 @@ proposal and the maintainer judges the result.
 | `pkg/web` | Renders the HTML web UI and enforces GitHub OAuth sign-in. |
 
 Inside `ao serve`, every long-lived background loop and server implements
-`pkg/service.Service` with a `Run(ctx context.Context) error` method. A
+`pkg/service.Service` with a `Run(ctx context.Context) error` method instead
+of spawning raw goroutines or adding ad-hoc `Shutdown` or `Stop` methods. A
 `pkg/service.Manager` starts all registered services together, cancels sibling
-services if one fails, and waits for every service to drain on shutdown instead
-of spawning raw goroutines or adding ad-hoc `Shutdown` or `Stop` methods.
+services if one fails, and waits for every service to drain on shutdown.
 
 ## Goals
 
