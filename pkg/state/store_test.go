@@ -669,6 +669,52 @@ func TestParseRepoURL_RejectsEmbeddedCredentials(t *testing.T) {
 			secret:        "secret",
 			wantErrSubstr: "invalid port",
 		},
+		{
+			name:          "ssh URL with password",
+			input:         "ssh://git:secret@github.com/org/repo.git",
+			secret:        "secret",
+			wantErrSubstr: "embedded credentials",
+		},
+		{
+			name:          "scp URL with password",
+			input:         "git:secret@github.com:org/repo.git",
+			secret:        "secret",
+			wantErrSubstr: "embedded credentials",
+		},
+		{
+			name:          "shorthand with token",
+			input:         "ghp_secret@github.com/org/repo",
+			secret:        "ghp_secret",
+			wantErrSubstr: "embedded credentials",
+		},
+		{
+			name:          "opaque https URL with credentials",
+			input:         "https:user:secret@github.com/org/repo",
+			secret:        "secret",
+			wantErrSubstr: "must use '://'",
+		},
+		{
+			name:          "opaque https URL with single slash and credentials",
+			input:         "https:/user:secret@github.com/org/repo",
+			secret:        "secret",
+			wantErrSubstr: "must use '://'",
+		},
+		{
+			name:          "opaque http URL on loopback with token",
+			input:         "http:ghp_secret@localhost/org/repo",
+			secret:        "ghp_secret",
+			wantErrSubstr: "must use '://'",
+		},
+		{
+			name:          "opaque https URL without credentials",
+			input:         "https:github.com/org/repo",
+			wantErrSubstr: "must use '://'",
+		},
+		{
+			name:          "https URL without repository path",
+			input:         "https://github.com/",
+			wantErrSubstr: "repository path",
+		},
 	}
 
 	for _, tc := range tests {
@@ -680,7 +726,7 @@ func TestParseRepoURL_RejectsEmbeddedCredentials(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.wantErrSubstr) {
 				t.Errorf("ParseRepoURL error = %q, want substring %q", err.Error(), tc.wantErrSubstr)
 			}
-			if strings.Contains(err.Error(), tc.secret) {
+			if tc.secret != "" && strings.Contains(err.Error(), tc.secret) {
 				t.Errorf("ParseRepoURL error leaked secret: %v", err)
 			}
 		})
@@ -923,5 +969,49 @@ func TestFileStore_RejectsTraversalIdentifiers(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(store.repoDir(repoKey), "escape")); !os.IsNotExist(err) {
 		t.Errorf("unexpected escape directory created outside runs directory: err=%v", err)
+	}
+}
+
+func TestFileStore_PutRepoRejectsEmbeddedCredentials(t *testing.T) {
+	ctx := t.Context()
+	store := NewFileStore(t.TempDir())
+	repoKey := RepoKey{Host: "github.com", Owner: "gke-labs", Name: "auto-optimizer"}
+
+	tests := []struct {
+		name   string
+		url    string
+		secret string
+	}{
+		{
+			name:   "https user and password",
+			url:    "https://user:secret-pass@github.com/gke-labs/auto-optimizer",
+			secret: "secret-pass",
+		},
+		{
+			name:   "opaque https URL with credentials",
+			url:    "https:user:secret-pass@github.com/gke-labs/auto-optimizer",
+			secret: "secret-pass",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &Repo{
+				URL:   tc.url,
+				Host:  repoKey.Host,
+				Owner: repoKey.Owner,
+				Name:  repoKey.Name,
+			}
+			err := store.PutRepo(ctx, repo)
+			if err == nil {
+				t.Fatalf("PutRepo(%q) succeeded, want error", tc.url)
+			}
+			if strings.Contains(err.Error(), tc.secret) {
+				t.Errorf("PutRepo(%q) error leaked %q: %v", tc.url, tc.secret, err)
+			}
+			if _, err := store.GetRepo(ctx, repoKey); !errors.Is(err, ErrNotFound) {
+				t.Errorf("GetRepo after rejected PutRepo: got err=%v, want ErrNotFound", err)
+			}
+		})
 	}
 }

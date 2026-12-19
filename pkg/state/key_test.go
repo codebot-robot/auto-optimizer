@@ -15,6 +15,7 @@
 package state
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -69,12 +70,17 @@ func TestParseRepoKey_Errors(t *testing.T) {
 		"host/owner/..",
 		"host/../name",
 		"../owner/name",
+		"user:secret@github.com/owner/name",
 	}
 
 	for _, input := range tests {
 		t.Run(input, func(t *testing.T) {
-			if _, err := ParseRepoKey(input); err == nil {
-				t.Errorf("ParseRepoKey(%q) expected error, got nil", input)
+			_, err := ParseRepoKey(input)
+			if err == nil {
+				t.Fatalf("ParseRepoKey(%q) expected error, got nil", input)
+			}
+			if strings.Contains(err.Error(), "secret") {
+				t.Errorf("ParseRepoKey(%q) error leaked secret: %v", input, err)
 			}
 		})
 	}

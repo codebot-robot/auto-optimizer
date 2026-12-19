@@ -39,6 +39,9 @@ func ValidateRepoKey(key RepoKey) error {
 	if key.Name == "" {
 		return errors.New("repository name cannot be empty")
 	}
+	if strings.Contains(key.Host, "@") {
+		return errors.New("repository host must not contain '@'")
+	}
 
 	for field, val := range map[string]string{
 		"host":  key.Host,
@@ -89,10 +92,39 @@ func ValidateGoalName(name string) error {
 	return nil
 }
 
+// hasOpaqueScheme reports whether raw begins with a URI scheme followed by ":"
+// without "://" (for example "https:user:pass@github.com/org/repo").
+func hasOpaqueScheme(raw string) bool {
+	if strings.Contains(raw, "://") {
+		return false
+	}
+	colonIdx := strings.Index(raw, ":")
+	if colonIdx <= 0 {
+		return false
+	}
+	scheme := raw[:colonIdx]
+	for i := 0; i < len(scheme); i++ {
+		c := scheme[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+			continue
+		}
+		if !isLetter && !isDigit && c != '+' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 // ParseRepoURL parses a git URL, HTTP URL, host/owner/name shorthand, or local
 // filesystem path into a validated [RepoKey].
-// Local paths map to host "local". ParseRepoURL rejects HTTP and HTTPS URLs
-// that contain embedded credentials.
+// Local paths map to host "local". ParseRepoURL rejects URLs containing
+// embedded credentials, opaque schemes without "://", and schemed URLs without
+// a repository path.
 func ParseRepoURL(rawURL string) (RepoKey, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
@@ -102,20 +134,26 @@ func ParseRepoURL(rawURL string) (RepoKey, error) {
 	// Case 1: scp-like syntax, e.g. git@github.com:owner/name.git
 	if strings.Contains(trimmed, "@") && strings.Contains(trimmed, ":") && !strings.Contains(trimmed, "://") {
 		atIdx := strings.Index(trimmed, "@")
-		colonIdx := strings.Index(trimmed, ":")
-		if colonIdx > atIdx {
-			host := trimmed[atIdx+1 : colonIdx]
-			path := strings.TrimPrefix(trimmed[colonIdx+1:], "/")
-			path = strings.TrimSuffix(path, ".git")
-			parts := strings.Split(path, "/")
-			if len(parts) >= 2 {
-				owner := parts[len(parts)-2]
-				name := parts[len(parts)-1]
-				key := RepoKey{Host: host, Owner: owner, Name: name}
-				if err := ValidateRepoKey(key); err != nil {
-					return RepoKey{}, err
+		userPart := trimmed[:atIdx]
+		rest := trimmed[atIdx+1:]
+		if !strings.Contains(userPart, "/") {
+			if colonIdx := strings.Index(rest, ":"); colonIdx > 0 {
+				if strings.Contains(userPart, ":") {
+					return RepoKey{}, errors.New("repository URL must not contain embedded credentials")
 				}
-				return key, nil
+				host := rest[:colonIdx]
+				path := strings.TrimPrefix(rest[colonIdx+1:], "/")
+				path = strings.TrimSuffix(path, ".git")
+				parts := strings.Split(path, "/")
+				if len(parts) >= 2 {
+					owner := parts[len(parts)-2]
+					name := parts[len(parts)-1]
+					key := RepoKey{Host: host, Owner: owner, Name: name}
+					if err := ValidateRepoKey(key); err != nil {
+						return RepoKey{}, err
+					}
+					return key, nil
+				}
 			}
 		}
 	}
@@ -131,8 +169,13 @@ func ParseRepoURL(rawURL string) (RepoKey, error) {
 			return RepoKey{}, errors.New("parsing repository URL: invalid URL")
 		}
 
-		if (u.Scheme == "http" || u.Scheme == "https") && u.User != nil {
-			return RepoKey{}, errors.New("repository URL must not contain embedded credentials")
+		if u.User != nil {
+			if u.Scheme == "http" || u.Scheme == "https" {
+				return RepoKey{}, errors.New("repository URL must not contain embedded credentials")
+			}
+			if _, hasPassword := u.User.Password(); hasPassword {
+				return RepoKey{}, errors.New("repository URL must not contain embedded credentials")
+			}
 		}
 
 		if u.Scheme == "file" {
@@ -174,11 +217,19 @@ func ParseRepoURL(rawURL string) (RepoKey, error) {
 			}
 			return key, nil
 		}
+		return RepoKey{}, errors.New("repository URL must include a repository path")
+	}
+
+	if hasOpaqueScheme(trimmed) {
+		return RepoKey{}, errors.New("repository URL with scheme must use '://'")
 	}
 
 	// Case 3: remote host/owner/name shorthand (e.g. github.com/owner/name)
 	parts := strings.Split(trimmed, "/")
 	if len(parts) == 3 && strings.Contains(parts[0], ".") && !strings.HasPrefix(parts[0], ".") {
+		if strings.Contains(parts[0], "@") {
+			return RepoKey{}, errors.New("repository URL must not contain embedded credentials")
+		}
 		name := strings.TrimSuffix(parts[2], ".git")
 		key := RepoKey{Host: parts[0], Owner: parts[1], Name: name}
 		if err := ValidateRepoKey(key); err != nil {
