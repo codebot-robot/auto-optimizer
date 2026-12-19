@@ -38,7 +38,11 @@ you have a reason to depart from it.
 - **Go, with the standard library first.** Add a dependency only when it
   removes a lot of code. Use `any` instead of `interface{}`.
 - **Server-rendered UI.** Pages are `html/template`. No JavaScript framework.
-- **One function per page.** Web pages are `RenderXPage(ctx, w, data XPageData) error` functions with their template and data type in the same file. Handlers stay thin. Reuse domain types in page data rather than copying them into view models.
+- **One function per page.** Each web page defines `XPageData` and
+  `RenderXPage(ctx, w, data XPageData) error` in `<page>_page.go` and embeds
+  its companion `<page>_page.html` template with `//go:embed`. Handlers stay
+  thin. Reuse domain types in page data rather than copying them into view
+  models.
 - **Split workflow and bulk state.** `kube-apiserver` stores `HeroRun`,
   `Session`, and `SessionMessage` custom resources as the authoritative
   workflow and session state. Bulk records such as repository metadata,
