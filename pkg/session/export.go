@@ -131,37 +131,37 @@ func ExportCommits(ctx context.Context, sb tools.Sandbox, opts ExportOptions) (*
 		return nil, fmt.Errorf("invalid tip commit SHA: %q", tip)
 	}
 
-	// 5. Produce the packfile streaming stdout to a temporary file in DestDir.
+	// 5. Produce the packfile by streaming stdout to a unique temporary file in DestDir.
+	revListRes, err := git.Run(ctx, "--no-replace-objects", "rev-list", "--objects", opts.Base+"..HEAD")
+	if err != nil {
+		return nil, fmt.Errorf("git rev-list: %w", err)
+	}
+
 	if err := os.MkdirAll(opts.DestDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create destination directory: %w", err)
 	}
 
 	packFilename := filepath.Join(opts.DestDir, fmt.Sprintf("pack-%s.pack", tip))
-	tmpFilename := packFilename + ".tmp"
-
-	tmpFile, err := os.OpenFile(tmpFilename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	tmpFile, err := os.CreateTemp(opts.DestDir, fmt.Sprintf(".pack-%s-*.tmp", tip))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create temporary packfile %s: %w", tmpFilename, err)
+		return nil, fmt.Errorf("failed to create temporary packfile in %s: %w", opts.DestDir, err)
 	}
+	tmpFilename := tmpFile.Name()
 
+	tmpClosed := false
 	shouldDeleteTempFile := true
 	defer func() {
+		if !tmpClosed {
+			if closeErr := tmpFile.Close(); closeErr != nil {
+				log.V(2).Info("failed to close temporary packfile", "path", tmpFilename, "error", closeErr)
+			}
+		}
 		if shouldDeleteTempFile {
 			if removeErr := os.Remove(tmpFilename); removeErr != nil && !os.IsNotExist(removeErr) {
-				log.V(2).Info("unable to remove temporary packfile", "error", removeErr)
+				log.V(2).Info("unable to remove temporary packfile", "path", tmpFilename, "error", removeErr)
 			}
 		}
 	}()
-	defer func() {
-		if closeErr := tmpFile.Close(); closeErr != nil {
-			log.V(2).Info("failed to close temporary packfile", "error", closeErr)
-		}
-	}()
-
-	revListRes, err := git.Run(ctx, "--no-replace-objects", "rev-list", "--objects", opts.Base+"..HEAD")
-	if err != nil {
-		return nil, fmt.Errorf("git rev-list: %w", err)
-	}
 
 	_, err = git.RunWithOptions(ctx, tools.ExecCommandOptions{
 		Command: []string{"pack-objects", "--stdout", "--no-thin", "-q"},
@@ -172,6 +172,10 @@ func ExportCommits(ctx context.Context, sb tools.Sandbox, opts ExportOptions) (*
 		return nil, fmt.Errorf("packfile generation failed: %w", err)
 	}
 
+	if err := tmpFile.Sync(); err != nil {
+		return nil, fmt.Errorf("failed to sync temporary packfile: %w", err)
+	}
+	tmpClosed = true
 	if err := tmpFile.Close(); err != nil {
 		return nil, fmt.Errorf("failed to close temporary packfile: %w", err)
 	}

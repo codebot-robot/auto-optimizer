@@ -27,12 +27,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
+	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 	"github.com/gke-labs/auto-optimizer/pkg/tools"
 	processv1 "sigs.k8s.io/agent-sandbox/packages/sandboxd/spec/process/v1"
 )
@@ -324,17 +326,21 @@ func TestExportCommits(t *testing.T) {
 				if !bytes.Equal(data, tc.wantPack) {
 					t.Errorf("packfile data = %q, want %q", data, tc.wantPack)
 				}
-				if _, err := os.Stat(res.PackfilePath + ".tmp"); !os.IsNotExist(err) {
-					t.Errorf("temp packfile still exists on success")
+				entries, err := os.ReadDir(opts.DestDir)
+				if err != nil {
+					t.Fatalf("ReadDir(%s): %v", opts.DestDir, err)
+				}
+				if len(entries) != 1 || entries[0].Name() != filepath.Base(res.PackfilePath) {
+					t.Errorf("DestDir entries = %v, want only %q", entries, filepath.Base(res.PackfilePath))
 				}
 			}
 			if tc.errSub != "" {
-				finalPath := filepath.Join(opts.DestDir, "pack-"+tip+".pack")
-				if _, err := os.Stat(finalPath); !os.IsNotExist(err) {
-					t.Errorf("final packfile exists despite error")
+				entries, err := os.ReadDir(opts.DestDir)
+				if err != nil && !os.IsNotExist(err) {
+					t.Fatalf("ReadDir(%s): %v", opts.DestDir, err)
 				}
-				if _, err := os.Stat(finalPath + ".tmp"); !os.IsNotExist(err) {
-					t.Errorf("temp packfile exists despite error")
+				if len(entries) != 0 {
+					t.Errorf("DestDir has %d leftover entries despite error", len(entries))
 				}
 			}
 			if tc.checkStdin != "" && srv.CapturedStdin() != tc.checkStdin {
@@ -488,4 +494,133 @@ func TestExportCommits_RealGitSecurity(t *testing.T) {
 			t.Errorf("packfile stat = (%v, %v), want non-empty file", info, err)
 		}
 	})
+}
+
+type barrierExportSandbox struct {
+	tip         string
+	packPayload []byte
+	started     chan struct{}
+	release     chan struct{}
+}
+
+func (s *barrierExportSandbox) ExecCommand(ctx context.Context, opts tools.ExecCommandOptions) (*tools.ExecCommandResult, error) {
+	cmd := strings.Join(opts.Command, " ")
+	switch {
+	case strings.Contains(cmd, " status "):
+		return &tools.ExecCommandResult{}, nil
+	case strings.Contains(cmd, " diff "):
+		return &tools.ExecCommandResult{Stdout: "pkg/session/export.go\x00"}, nil
+	case strings.Contains(cmd, " rev-parse "):
+		return &tools.ExecCommandResult{Stdout: s.tip + "\n"}, nil
+	case strings.Contains(cmd, " rev-list "):
+		return &tools.ExecCommandResult{Stdout: "obj1\n"}, nil
+	case strings.Contains(cmd, " pack-objects "):
+		mid := len(s.packPayload) / 2
+		if _, err := opts.Stdout.Write(s.packPayload[:mid]); err != nil {
+			return nil, err
+		}
+		if s.started != nil {
+			s.started <- struct{}{}
+		}
+		if s.release != nil {
+			select {
+			case <-s.release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if _, err := opts.Stdout.Write(s.packPayload[mid:]); err != nil {
+			return nil, err
+		}
+		return &tools.ExecCommandResult{}, nil
+	default:
+		return nil, errors.New("unexpected command: " + cmd)
+	}
+}
+
+func TestExportCommits_ConcurrentSameTip(t *testing.T) {
+	const (
+		base = "1234567890abcdef1234567890abcdef12345678"
+		tip  = "abcdef1234567890abcdef1234567890abcdef12"
+	)
+	payload := []byte("PACK-HEADER-AND-OBJECTS-BODY-PAYLOAD")
+	sb := &barrierExportSandbox{
+		tip:         tip,
+		packPayload: payload,
+		started:     make(chan struct{}, 2),
+		release:     make(chan struct{}),
+	}
+	destDir := t.TempDir()
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	results := make([]*ExportResult, 2)
+	for i := range 2 {
+		wg.Go(func() {
+			results[i], errs[i] = ExportCommits(t.Context(), sb, ExportOptions{Base: base, DestDir: destDir})
+		})
+	}
+
+	// Wait until both exports stream pack-objects concurrently.
+	<-sb.started
+	<-sb.started
+	close(sb.release)
+	wg.Wait()
+
+	wantPath := filepath.Join(destDir, "pack-"+tip+".pack")
+	for i := range 2 {
+		if errs[i] != nil {
+			t.Fatalf("export %d failed: %v", i, errs[i])
+		}
+		if results[i].Tip != tip || results[i].PackfilePath != wantPath {
+			t.Fatalf("export %d result = %+v, want tip=%q path=%q", i, results[i], tip, wantPath)
+		}
+	}
+
+	got, err := os.ReadFile(wantPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", wantPath, err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("packfile content = %q, want %q", got, payload)
+	}
+	if info, err := os.Stat(wantPath); err != nil {
+		t.Fatalf("Stat(%s): %v", wantPath, err)
+	} else if info.Mode().Perm() != 0600 {
+		t.Errorf("packfile perm = %o, want 0600", info.Mode().Perm())
+	}
+	if entries, err := os.ReadDir(destDir); err != nil {
+		t.Fatalf("ReadDir(%s): %v", destDir, err)
+	} else if len(entries) != 1 || entries[0].Name() != filepath.Base(wantPath) {
+		t.Errorf("DestDir entries = %v, want only %q", entries, filepath.Base(wantPath))
+	}
+}
+
+func TestExportCommits_NoDoubleCloseLog(t *testing.T) {
+	const (
+		base = "1234567890abcdef1234567890abcdef12345678"
+		tip  = "abcdef1234567890abcdef1234567890abcdef12"
+	)
+
+	var logMu sync.Mutex
+	var logs []string
+	logger := funcr.New(func(prefix, args string) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		logs = append(logs, prefix+" "+args)
+	}, funcr.Options{Verbosity: 2})
+
+	sb := &barrierExportSandbox{tip: tip, packPayload: []byte("PACK-STREAM")}
+	ctx := scoped.WithLog(t.Context(), logger)
+	if _, err := ExportCommits(ctx, sb, ExportOptions{Base: base, DestDir: t.TempDir()}); err != nil {
+		t.Fatalf("ExportCommits: %v", err)
+	}
+
+	logMu.Lock()
+	defer logMu.Unlock()
+	for _, line := range logs {
+		if strings.Contains(line, "failed to close temporary packfile") {
+			t.Errorf("unexpected double-close log line: %s", line)
+		}
+	}
 }
