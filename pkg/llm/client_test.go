@@ -15,6 +15,7 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -414,6 +415,112 @@ func TestCreateChatCompletion_RetryClassification(t *testing.T) {
 		defer dlCancel()
 		if _, err := c.CreateChatCompletion(dlCtx, ChatCompletionRequest{Model: "m"}); err == nil || IsRetryable(err) {
 			t.Fatalf("caller deadline err = %v (retryable=%v), want non-retryable error", err, IsRetryable(err))
+		}
+	})
+}
+
+func TestWithHTTPClient_NilPanics(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected WithHTTPClient(nil) to panic, but it did not")
+		}
+	}()
+	WithHTTPClient(nil)
+}
+
+func TestCreateChatCompletion_ResponseBodyLimit(t *testing.T) {
+	prefix := []byte(`{"id":"chatcmpl-exact","choices":[]`)
+	exactBody := make([]byte, maxResponseBytes)
+	copy(exactBody, prefix)
+	for i := len(prefix); i < len(exactBody)-1; i++ {
+		exactBody[i] = ' '
+	}
+	exactBody[len(exactBody)-1] = '}'
+
+	oversizedBody := bytes.Repeat([]byte("a"), maxResponseBytes+1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/exact/chat/completions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(exactBody)
+		case "/oversized-ok/chat/completions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(oversizedBody)
+		case "/oversized-500/chat/completions":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write(oversizedBody)
+		case "/truncated/chat/completions":
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"partial"`))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Run("exact limit succeeds", func(t *testing.T) {
+		c, err := NewClient(srv.URL+"/exact", "test-key", WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		resp, err := c.CreateChatCompletion(t.Context(), ChatCompletionRequest{Model: "m"})
+		if err != nil {
+			t.Fatalf("CreateChatCompletion at exact limit failed: %v", err)
+		}
+		if resp.ID != "chatcmpl-exact" {
+			t.Errorf("resp.ID = %q; want chatcmpl-exact", resp.ID)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "oversized 200 fails without retry", path: "/oversized-ok"},
+		{name: "oversized 500 fails without retry", path: "/oversized-500"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := NewClient(srv.URL+tc.path, "test-key", WithHTTPClient(srv.Client()))
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			_, err = c.CreateChatCompletion(t.Context(), ChatCompletionRequest{Model: "m"})
+			if !errors.Is(err, errResponseTooLarge) {
+				t.Fatalf("error = %v; want %v", err, errResponseTooLarge)
+			}
+			if IsRetryable(err) {
+				t.Errorf("oversized response error should not be retryable: %v", err)
+			}
+		})
+	}
+
+	t.Run("truncated response body remains retryable", func(t *testing.T) {
+		c, err := NewClient(srv.URL+"/truncated", "test-key", WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		_, err = c.CreateChatCompletion(t.Context(), ChatCompletionRequest{Model: "m"})
+		if err == nil {
+			t.Fatal("expected read error for truncated response, got nil")
+		}
+		if errors.Is(err, errResponseTooLarge) {
+			t.Fatalf("unexpected errResponseTooLarge for truncated response: %v", err)
+		}
+		if !IsRetryable(err) {
+			t.Fatalf("truncated response error = %v; want retryable error", err)
 		}
 	})
 }
