@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"strings"
 
@@ -29,7 +28,6 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
 	"github.com/go-git/go-git/v5/plumbing/transport"
-	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 )
 
 // ErrBranchMoved is returned when pushing a branch fails because the remote branch moved.
@@ -69,18 +67,17 @@ type PushPackfileOptions struct {
 
 // PushPackfile imports a packfile into a temporary bare repository and pushes Tip to Branch on the remote.
 func PushPackfile(ctx context.Context, opts PushPackfileOptions) error {
-	remoteHost := "unknown"
-	u, err := url.Parse(opts.RemoteURL)
+	repo, err := ParseGitRepo(opts.RemoteURL)
 	if err != nil {
-		remoteHost = "invalid-url"
-	} else if u.Host != "" {
-		remoteHost = u.Host
-	} else if u.Scheme != "" {
-		remoteHost = u.Scheme
-	} else {
-		remoteHost = "local"
+		return err
 	}
-	scoped.Log(ctx).Info("pushing packfile to remote", "host", remoteHost, "branch", opts.Branch)
+	if opts.Credentials != nil {
+		username, password := opts.Credentials.PushCredentials(repo.URL())
+		if username != "" || password != "" {
+			repo = repo.WithBasicAuth(username, password)
+		}
+	}
+	scoped.Log(ctx).Info("pushing packfile to remote", "repo", repo, "branch", opts.Branch)
 
 	tmpDir, err := os.MkdirTemp("", "ao-push-*")
 	if err != nil {
@@ -99,22 +96,13 @@ func PushPackfile(ctx context.Context, opts PushPackfileOptions) error {
 
 	rem, err := r.CreateRemote(&config.RemoteConfig{
 		Name: "origin",
-		URLs: []string{opts.RemoteURL},
+		URLs: []string{repo.URL()},
 	})
 	if err != nil {
 		return fmt.Errorf("creating remote origin: %w", err)
 	}
 
-	var auth transport.AuthMethod
-	if opts.Credentials != nil {
-		username, password := opts.Credentials.PushCredentials(opts.RemoteURL)
-		if username != "" || password != "" {
-			auth = &githttp.BasicAuth{
-				Username: username,
-				Password: password,
-			}
-		}
-	}
+	auth := repo.transportAuth()
 
 	branch := strings.TrimPrefix(opts.Branch, "refs/heads/")
 	branchRef := plumbing.ReferenceName("refs/heads/" + branch)
@@ -124,7 +112,7 @@ func PushPackfile(ctx context.Context, opts PushPackfileOptions) error {
 		Auth: auth,
 	})
 	if err != nil && !errors.Is(err, transport.ErrEmptyRemoteRepository) {
-		return fmt.Errorf("listing remote %s refs: %w", remoteHost, err)
+		return fmt.Errorf("listing remote %s refs: %w", repo, err)
 	}
 
 	var requireRemoteRefs []config.RefSpec
@@ -144,7 +132,7 @@ func PushPackfile(ctx context.Context, opts PushPackfileOptions) error {
 		RefSpecs:   []config.RefSpec{"+refs/heads/*:refs/remotes/origin/*"},
 	})
 	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) && !errors.Is(err, transport.ErrEmptyRemoteRepository) {
-		return fmt.Errorf("fetching remote %s: %w", remoteHost, err)
+		return fmt.Errorf("fetching remote %s: %w", repo, err)
 	}
 
 	if err := packfile.UpdateObjectStorage(r.Storer, opts.Packfile); err != nil {
@@ -192,11 +180,11 @@ func PushPackfile(ctx context.Context, opts PushPackfileOptions) error {
 		if strings.Contains(err.Error(), "required to be") || strings.Contains(err.Error(), "non-fast-forward") {
 			return &BranchMovedError{
 				Branch: branch,
-				Remote: remoteHost,
+				Remote: repo.URL(),
 				Err:    err,
 			}
 		}
-		return fmt.Errorf("pushing to %s: %w", remoteHost, err)
+		return fmt.Errorf("pushing to %s: %w", repo, err)
 	}
 
 	return nil
