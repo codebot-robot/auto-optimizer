@@ -19,9 +19,13 @@ import (
 	cryptorand "crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -148,5 +152,106 @@ func TestLoadOrGenerateSigningKey(t *testing.T) {
 	}
 	if _, err := LoadOrGenerateSigningKey(b64Path); err == nil {
 		t.Errorf("LoadOrGenerateSigningKey should reject base64 encoded key file")
+	}
+}
+
+func TestLoadOrGenerateSigningKey_Concurrent(t *testing.T) {
+	const (
+		iterations = 25
+		workers    = 16
+	)
+
+	root := t.TempDir()
+	for iter := range iterations {
+		keyDir := filepath.Join(root, fmt.Sprintf("iter-%02d", iter))
+		keyPath := filepath.Join(keyDir, "sandbox-signing-key")
+
+		start := make(chan struct{})
+		keys := make([]ed25519.PrivateKey, workers)
+		errs := make([]error, workers)
+
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				keys[i], errs[i] = LoadOrGenerateSigningKey(keyPath)
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("iter %d worker %d: LoadOrGenerateSigningKey returned error: %v", iter, i, err)
+			}
+			if len(keys[i]) != ed25519.PrivateKeySize {
+				t.Fatalf("iter %d worker %d: key len = %d, want %d", iter, i, len(keys[i]), ed25519.PrivateKeySize)
+			}
+			if !keys[i].Equal(keys[0]) {
+				t.Fatalf("iter %d worker %d: returned key differs from worker 0", iter, i)
+			}
+		}
+
+		info, err := os.Stat(keyPath)
+		if err != nil {
+			t.Fatalf("iter %d: Stat(%s): %v", iter, keyPath, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0600 {
+			t.Fatalf("iter %d: key file mode = %o, want 0600", iter, perm)
+		}
+
+		onDisk, err := os.ReadFile(keyPath)
+		if err != nil {
+			t.Fatalf("iter %d: ReadFile(%s): %v", iter, keyPath, err)
+		}
+		if !keys[0].Equal(ed25519.PrivateKey(onDisk)) {
+			t.Fatalf("iter %d: key on disk differs from returned key", iter)
+		}
+
+		assertDirEntries(t, keyDir, []string{"sandbox-signing-key"})
+	}
+}
+
+func TestLoadOrGenerateSigningKey_PublishFailure(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "missing-target")
+	keyPath := filepath.Join(dir, "sandbox-signing-key")
+	if err := os.Symlink(target, keyPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	_, err := LoadOrGenerateSigningKey(keyPath)
+	if err == nil {
+		t.Fatal("LoadOrGenerateSigningKey succeeded on dangling symlink, want error")
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("LoadOrGenerateSigningKey error = %v, want errors.Is(_, os.ErrNotExist)", err)
+	}
+
+	gotTarget, err := os.Readlink(keyPath)
+	if err != nil {
+		t.Fatalf("Readlink(%s): %v", keyPath, err)
+	}
+	if gotTarget != target {
+		t.Errorf("symlink target = %q, want %q", gotTarget, target)
+	}
+
+	assertDirEntries(t, dir, []string{"sandbox-signing-key"})
+}
+
+func assertDirEntries(t *testing.T, dir string, want []string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", dir, err)
+	}
+	got := make([]string, len(entries))
+	for i, entry := range entries {
+		got[i] = entry.Name()
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("directory %s entries = %v, want %v", dir, got, want)
 	}
 }
