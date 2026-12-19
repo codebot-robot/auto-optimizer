@@ -52,35 +52,36 @@ Installs all cluster infrastructure and prerequisites needed by `auto-optimizer`
    - Waits for the `sandboxes.agents.x-k8s.io` CRD to be established and the `agent-sandbox-controller` deployment in `agent-sandbox-system` to roll out.
 
 3. **service-portals**:
-   - Sandboxes use service-portals exclusively in transparent sidecar mode (see `docs/design.md`, Sandboxes). Auto-optimizer does not need the central explicit service proxy (`Deployment/service-portal`) or `cert-manager`.
-   - Clones `gke-labs/service-portals` outside the source tree under `${XDG_CACHE_HOME:-$HOME/.cache}/auto-optimizer/service-portals/<commit>` at pinned commit `686b34d8aa74546af1039119bbfa6e05ead15f53`.
-   - Builds container images (`init-service-portals`, `all-in-one-portal`, `gitproxy-server`, `service-portal`) using `ap build`.
-   - On `kind`, loads the built images into kind nodes. On a real cluster, builds and pushes images to `IMAGE_PREFIX`.
+   - Sandboxes use `service-portals` in per-node NRI mode. See [docs/design.md](design.md#sandboxes).
+   - Clones `gke-labs/service-portals` outside the source tree under `${XDG_CACHE_HOME:-$HOME/.cache}/auto-optimizer/service-portals/<commit>` at pinned commit `f34dec9ccc7282c0821129bb515a39a28de77c0f`.
+   - On `kind`, creates the privileged `service-portal-system` namespace and generates throwaway `service-portal-controller-tls` and `service-portal-controller-ca` Secrets. It builds `service-portal-controller`, `service-portal-agent`, and `service-portal-nri-plugin` with `ap build`, then deploys `k8s/controller.yaml` and `k8s/node-agent.yaml` with `ap deploy --skip-push --wait=false`.
+   - On a non-kind cluster, skips installation unless `INSTALL_SERVICE_PORTALS=true` and requires an existing `service-portal-controller-tls` Secret in `service-portal-system`. When enabled, it deploys `k8s/controller.yaml` and `k8s/node-agent.yaml` with `ap deploy --wait=false`.
+   - Runs `dev/tasks/configure --client-allowlist="system:serviceaccount:ao-system:ao"` and waits for `deployment/service-portal-controller` and `daemonset/portal-node-agent` in `service-portal-system` to roll out.
 
 4. **in-cluster-storage (ObjectFS)**:
-   - Clones `gke-labs/in-cluster-storage` outside the source tree under `${XDG_CACHE_HOME:-$HOME/.cache}/auto-optimizer/in-cluster-storage/<commit>` at pinned commit `923578df519c02cd0da1b7455d8a1e0278a103c4`.
-   - Deploys upstream manifests without patching using `ap deploy`. `ap deploy` builds the images and applies `k8s/wal.yaml` and `k8s/objectfs.yaml`, prefixing image references with `IMAGE_PREFIX`.
+   - Clones `gke-labs/in-cluster-storage` outside the source tree under `${XDG_CACHE_HOME:-$HOME/.cache}/auto-optimizer/in-cluster-storage/<commit>` at pinned commit `8ece1bbfdefb4afaceac89dec3eaa112428917a9`.
+   - Deploys upstream manifests without patching using `ap deploy`. `ap deploy` builds the images and applies the manifests, prefixing image references with `IMAGE_PREFIX`.
    - On local `kind` clusters:
-     - Builds in-cluster `fakes3` (`fakes3/`) with `ap build` and loads it into kind.
-     - Builds in-cluster-storage images (`wal-buffer`, `objectfs-controller`, `objectfs-node-daemon`) and loads them into kind.
-     - Runs `ap deploy --skip-push`.
-     - Applies the `objectfs-config` ConfigMap pointing `backend` to `fakes3`.
-     - Injects S3 credentials into `wal-buffer` and `objectfs-controller` StatefulSets via a Kubernetes Secret and `kubectl set env` (no manifest patching).
-   - Waits for the `wal-buffer` StatefulSet, `objectfs-controller` StatefulSet, and `objectfs-node-daemon` DaemonSet to roll out successfully.
+     - Builds in-cluster-storage images (`certsigner`, `objectfs-controller`, `objectfs-fuse-holder`, `objectfs-node-daemon`, `wal-buffer`, and `fakes3` when `OBJECTFS_BACKEND` is unset) with `ap build`.
+     - Loads `fakes3` into kind and deploys it when `OBJECTFS_BACKEND` is unset.
+     - Runs `ap deploy --skip-push --wait=false`.
+     - Applies the `objectfs-config` ConfigMap pointing `backend` to `fakes3` or `OBJECTFS_BACKEND`.
+     - Injects S3 credentials into `wal-buffer` and `objectfs-controller` StatefulSets via a Kubernetes Secret and `kubectl set env` when using `fakes3`.
+   - Waits for the `wal-buffer` StatefulSet, `objectfs-controller` StatefulSet, `objectfs-fuse-holder` DaemonSet, and `objectfs-node-daemon` DaemonSet to roll out successfully.
    - Waits for the `objectfs-exclusive-local` StorageClass to be established.
 
 5. **auto-optimizer (`ao`)**:
-   - Deploys control plane manifests in `k8s/ao.yaml`:
+   - Deploys control plane manifests in `k8s/ao.yaml` and the custom resource definitions in `k8s/crds/`:
      - `ServiceAccount` `ao` in `ao-system`.
-     - `Role` and `RoleBinding` in `ao-sandboxes` granting least-privilege access to manage `sandboxes` and sandbox execution.
+     - `Role` and `RoleBinding` in `ao-sandboxes` granting access to `sandboxes`, `pods`, `events`, `persistentvolumeclaims`, `heroruns`, `sessions`, and `sessionmessages`, without `pods/exec` or `pods/portforward`.
      - `ConfigMap` `ao-config` in `ao-system` setting server and sandbox configuration.
      - `PersistentVolumeClaim` `ao-state` in `ao-system` for state directory persistence.
      - `Deployment` `ao` in `ao-system` running `ao serve` with a `PersistentVolumeClaim` state volume and read-only root filesystem.
      - `Service` `ao` ClusterIP on port 8080 named `http` and port 8081 named `grpc`.
-   - Builds container images (`ao`, `geminicli-toolbox`) and loads them into kind (or pushes to `IMAGE_PREFIX`).
+   - Builds container images (`ao`, `geminicli-toolbox`, `sandbox-go`, and `sandboxd`) with `ap build` and loads them into kind or pushes them to `IMAGE_PREFIX`.
    - Runs `ap deploy` to apply manifests with image tags replaced.
-   - On kind, configures `OPENAI_MODEL=fake-eliza` and `SANDBOX_IMAGE=${IMAGE_PREFIX}/geminicli-toolbox:${IMAGE_TAG}` in `ao-config` by default.
-   - Waits for `deployment/ao` in `ao-system` to roll out.
+   - On kind, patches `deployment/ao` with `--insecure-no-auth` and `--workspace-storage-class=objectfs-exclusive-local`, and copies `service-portal-controller-ca` into `ao-system` when present. It sets `OPENAI_MODEL=fake-eliza`, `SANDBOX_IMAGE=${IMAGE_PREFIX}/geminicli-toolbox:${IMAGE_TAG}`, and `SANDBOXD_IMAGE=${IMAGE_PREFIX}/sandboxd:${IMAGE_TAG}` in `ao-config` by default.
+   - Waits for the `heroruns`, `sessions`, and `sessionmessages` CRDs to be established and for `deployment/ao` in `ao-system` to roll out.
 
 #### Interacting with the In-Cluster Control Plane
 
@@ -194,7 +195,7 @@ To deploy `auto-optimizer` to a real cluster (such as Google Kubernetes Engine):
    IMAGE_PREFIX=us-west1-docker.pkg.dev/gke-labs-corp-dev/images ./dev/tasks/deploy-to-kube --only ao
    ```
 
-   When deploying to non-kind clusters, `deploy-to-kube` creates the `ao-system` and `ao-sandboxes` namespaces, pushes the `ao` and `geminicli-toolbox` images to `IMAGE_PREFIX`, deploys manifests using `ap deploy`, and sets `SANDBOX_IMAGE` to `${IMAGE_PREFIX}/geminicli-toolbox:${IMAGE_TAG}` in `ao-config`. You can pass `OPENAI_MODEL` to specify the model to use (for example, `OPENAI_MODEL=gemini-2.5-flash`), `AO_REPOS` to configure the repositories to watch (comma-separated URLs), `AO_PUBLIC_URL` for the web UI and GitHub OAuth callback URL, and `AO_PR_PUBLIC_URL` for run page links in pull request bodies. The sandbox image must exist in `IMAGE_PREFIX` for sandboxes to pull; you can verify it is present in the registry with:
+   When deploying to non-kind clusters, `deploy-to-kube` creates the `ao-system` and `ao-sandboxes` namespaces, pushes the `ao`, `geminicli-toolbox`, `sandbox-go`, and `sandboxd` images to `IMAGE_PREFIX`, deploys manifests using `ap deploy`, and sets `SANDBOX_IMAGE` to `${IMAGE_PREFIX}/geminicli-toolbox:${IMAGE_TAG}` and `SANDBOXD_IMAGE` to `${IMAGE_PREFIX}/sandboxd:${IMAGE_TAG}` in `ao-config`. You can pass `OPENAI_MODEL` to specify the model to use (for example, `OPENAI_MODEL=gemini-2.5-flash`), `AO_REPOS` to configure the repositories to watch (comma-separated URLs), `AO_PUBLIC_URL` for the web UI and GitHub OAuth callback URL, and `AO_PR_PUBLIC_URL` for run page links in pull request bodies. The sandbox image must exist in `IMAGE_PREFIX` for sandboxes to pull; you can verify it is present in the registry with:
    ```bash
    gcloud artifacts docker images list ${IMAGE_PREFIX}
    ```
@@ -266,7 +267,7 @@ All upstream dependencies are pinned in variables at the top of `dev/tasks/deplo
 ```bash
 AGENT_SANDBOX_VERSION="v1.0.8"
 SERVICE_PORTALS_COMMIT="f34dec9ccc7282c0821129bb515a39a28de77c0f"
-IN_CLUSTER_STORAGE_COMMIT="923578df519c02cd0da1b7455d8a1e0278a103c4"
+IN_CLUSTER_STORAGE_COMMIT="8ece1bbfdefb4afaceac89dec3eaa112428917a9"
 ```
 
 To bump a version:
@@ -342,9 +343,10 @@ RUN_E2E=1 go test -v -count=1 -run TestSmoke/SandboxHealth ./tests/e2e/...
 #### Test Coverage
 
 Subtests in `TestSmoke` verify:
-- `SandboxHealth`: Creates a minimal `Sandbox` (`agents.x-k8s.io/v1beta1`) in `ao-sandboxes` running upstream `sandboxd`, waits for `Ready`, port-forwards to port 8080, queries `/v1/health` for `{"status":"ok"}`, and deletes the sandbox.
+- `SandboxHealth`: Creates a minimal `Sandbox` (`agents.x-k8s.io/v1beta1`) in `ao-sandboxes` running `sandboxd`, waits for `Ready`, port-forwards to port 8080, queries `/v1/health` for `{"status":"ok"}`, and deletes the sandbox.
 - `ObjectFSPVCWrite`: Creates a `PersistentVolumeClaim` with `storageClassName: objectfs-exclusive-local` and `ReadWriteOncePod` access mode. Launches a test Pod writing to the mounted volume, verifies successful exit and output, and deletes test resources.
 - `ServicePortals`: Verifies that the `service-portal-controller` Deployment and `portal-node-agent` DaemonSet in `service-portal-system` are ready.
+- `SandboxGoImage`: Runs a Pod using the `sandbox-go` image as UID 1000, verifies `go version` and `go build` succeed, and deletes the Pod.
 
 ---
 
@@ -371,6 +373,7 @@ GOTOOLCHAIN=auto go run github.com/gke-labs/gke-labs-infra/ap@latest test
 ### GitHub Actions Presubmits
 
 Pull requests run the presubmits defined in `.github/workflows/ci-presubmits.yaml`, which are generated by `ap generate`:
+- `ap-build`: Builds container images with `ap build`.
 - `ap-verify-generate`: Verifies that generated files are in sync with `ap generate`.
 - `ap-lint`: Static analysis and formatting check.
 - `ap-test`: Unit tests.
