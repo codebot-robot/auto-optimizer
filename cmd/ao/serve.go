@@ -520,6 +520,12 @@ func runServe(ctx context.Context, opts serveOptions) error {
 	if httpServer != nil {
 		svcMgr.Add("http-server", serveHTTP(httpServer, httpListener))
 	}
+	svcMgr.AddFunc("session-turns", func(ctx context.Context) error {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutdownCtx)
+	})
 
 	return svcMgr.Run(ctx)
 }
