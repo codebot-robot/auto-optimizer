@@ -47,6 +47,12 @@ var staticFS embed.FS
 
 const csrfCookieName = "csrf_token"
 
+// contentSecurityPolicy restricts web UI pages to same-origin scripts, styles,
+// images, and fetch requests while blocking framing and base-URL hijacking.
+// It omits form-action because POST /logout redirects through /login to the
+// external GitHub OAuth origin, and browsers enforce form-action across redirects.
+const contentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+
 // SessionService is the interface web requires from the session backend.
 type SessionService interface {
 	ListSessionSummaries(ctx context.Context) ([]sessionapi.SessionSummary, error)
@@ -123,12 +129,22 @@ func NewServer(service SessionService, stateStore state.Store, starter RunStarte
 	}, nil
 }
 
+func setSecurityHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Content-Security-Policy", contentSecurityPolicy)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+}
+
 func (s *Server) writeInternalError(ctx context.Context, w http.ResponseWriter, err error, msg string, keysAndValues ...any) {
 	scoped.Log(ctx).Error(err, msg, keysAndValues...)
 	http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	setSecurityHeaders(w)
+
 	if r.URL.Path == "/healthz" && r.Method == http.MethodGet {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
