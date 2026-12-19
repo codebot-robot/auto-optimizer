@@ -217,6 +217,11 @@ func (s *FileStore) PutRepo(ctx context.Context, repo *Repo) error {
 	if err := ValidateRepoKey(key); err != nil {
 		return err
 	}
+	if repo.URL != "" {
+		if _, err := ParseRepoURL(repo.URL); err != nil {
+			return err
+		}
+	}
 
 	log := scoped.Log(ctx)
 	p := s.repoPath(key)
