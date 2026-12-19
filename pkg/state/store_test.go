@@ -771,3 +771,96 @@ func TestFileStore_PendingMessages(t *testing.T) {
 		t.Fatalf("ClearPendingMessages on non-existent: %v", err)
 	}
 }
+
+func TestFileStore_RejectsTraversalIdentifiers(t *testing.T) {
+	ctx := t.Context()
+	storeDir := t.TempDir()
+	store := NewFileStore(storeDir)
+
+	repoKey := RepoKey{Host: "github.com", Owner: "gke-labs", Name: "auto-optimizer"}
+	validRunID := "20261123T100000Z-0001"
+	validSessionID := "sessiona"
+
+	// Seed a real run event so traversal attempts have an adjacent target file
+	// (events.jsonl) that would be read, corrupted, or deleted without validation.
+	if err := store.AppendEvent(ctx, repoKey, validRunID, Event{Message: "original event"}); err != nil {
+		t.Fatalf("AppendEvent seed: %v", err)
+	}
+	eventsFile := store.eventsPath(repoKey, validRunID)
+	originalEventsBytes, err := os.ReadFile(eventsFile)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", eventsFile, err)
+	}
+
+	// Place a sentinel file at <repoDir>/events.jsonl that runID=".." would target.
+	repoSentinel := filepath.Join(store.repoDir(repoKey), "events.jsonl")
+	if err := os.WriteFile(repoSentinel, []byte(`{"message":"sentinel"}`+"\n"), 0600); err != nil {
+		t.Fatalf("WriteFile(%s): %v", repoSentinel, err)
+	}
+
+	badIDs := []string{
+		"",
+		".",
+		"..",
+		"../events",
+		"../../escape",
+		"a/b",
+		`a\b`,
+		"bad\x00id",
+		".hidden",
+		"a..b",
+	}
+
+	for _, badRunID := range badIDs {
+		t.Run("runID/"+badRunID, func(t *testing.T) {
+			if err := store.PutRun(ctx, &Run{ID: badRunID, Repo: repoKey}); err == nil {
+				t.Errorf("PutRun(%q) succeeded, want error", badRunID)
+			}
+			if err := store.AppendEvent(ctx, repoKey, badRunID, Event{Message: "injected"}); err == nil {
+				t.Errorf("AppendEvent(%q) succeeded, want error", badRunID)
+			}
+			if events, err := store.ReadEvents(ctx, repoKey, badRunID); err == nil {
+				t.Errorf("ReadEvents(%q) succeeded with %+v, want error", badRunID, events)
+			}
+			if err := store.AppendPendingMessage(ctx, repoKey, badRunID, validSessionID, PendingMessage{Text: "injected"}); err == nil {
+				t.Errorf("AppendPendingMessage(%q, %q) succeeded, want error", badRunID, validSessionID)
+			}
+			if msgs, err := store.ReadPendingMessages(ctx, repoKey, badRunID, validSessionID); err == nil {
+				t.Errorf("ReadPendingMessages(%q, %q) succeeded with %+v, want error", badRunID, validSessionID, msgs)
+			}
+			if err := store.ClearPendingMessages(ctx, repoKey, badRunID, validSessionID); err == nil {
+				t.Errorf("ClearPendingMessages(%q, %q) succeeded, want error", badRunID, validSessionID)
+			}
+		})
+	}
+
+	for _, badSessionID := range badIDs {
+		t.Run("sessionID/"+badSessionID, func(t *testing.T) {
+			if err := store.AppendPendingMessage(ctx, repoKey, validRunID, badSessionID, PendingMessage{Text: "injected"}); err == nil {
+				t.Errorf("AppendPendingMessage(%q, %q) succeeded, want error", validRunID, badSessionID)
+			}
+			if msgs, err := store.ReadPendingMessages(ctx, repoKey, validRunID, badSessionID); err == nil {
+				t.Errorf("ReadPendingMessages(%q, %q) succeeded with %+v, want error", validRunID, badSessionID, msgs)
+			}
+			if err := store.ClearPendingMessages(ctx, repoKey, validRunID, badSessionID); err == nil {
+				t.Errorf("ClearPendingMessages(%q, %q) succeeded, want error", validRunID, badSessionID)
+			}
+		})
+	}
+
+	// Confirm the sibling events.jsonl file was neither modified nor deleted by
+	// sessionID="../events", and no escaped run.json was created outside runs/.
+	afterEventsBytes, err := os.ReadFile(eventsFile)
+	if err != nil {
+		t.Fatalf("events.jsonl missing after traversal attempts: %v", err)
+	}
+	if !bytes.Equal(afterEventsBytes, originalEventsBytes) {
+		t.Errorf("events.jsonl was modified by traversal attempts:\nwant: %q\ngot:  %q", originalEventsBytes, afterEventsBytes)
+	}
+	if _, err := os.Stat(filepath.Join(store.repoDir(repoKey), "run.json")); !os.IsNotExist(err) {
+		t.Errorf("unexpected run.json created outside runs directory: err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(store.repoDir(repoKey), "escape")); !os.IsNotExist(err) {
+		t.Errorf("unexpected escape directory created outside runs directory: err=%v", err)
+	}
+}

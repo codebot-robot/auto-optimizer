@@ -39,6 +39,25 @@ var (
 	testHookBeforeRename func(tmpPath string) error
 )
 
+// validatePathSegment verifies that val is a single non-hidden directory or
+// filename segment free of path separators, null bytes, and relative traversal
+// components.
+func validatePathSegment(field, val string) error {
+	if val == "" {
+		return fmt.Errorf("%s cannot be empty", field)
+	}
+	if strings.ContainsAny(val, "/\\\x00") {
+		return fmt.Errorf("%s %q contains invalid characters", field, val)
+	}
+	if val == "." || val == ".." || strings.Contains(val, "..") || strings.HasPrefix(val, ".") {
+		return fmt.Errorf("%s %q contains illegal relative path component", field, val)
+	}
+	if filepath.Base(val) != val {
+		return fmt.Errorf("%s %q is not a single path segment", field, val)
+	}
+	return nil
+}
+
 // Store defines the persistence operations for repositories, goals, and runs under the state directory.
 type Store interface {
 	// PutRepo creates or updates a repository record in repo.json.
@@ -447,8 +466,8 @@ func (s *FileStore) PutRun(ctx context.Context, run *Run) error {
 	if err := ValidateRepoKey(run.Repo); err != nil {
 		return err
 	}
-	if run.ID == "" {
-		return errors.New("run id cannot be empty")
+	if err := validatePathSegment("run id", run.ID); err != nil {
+		return err
 	}
 
 	log := scoped.Log(ctx)
@@ -505,8 +524,8 @@ func (s *FileStore) AppendEvent(ctx context.Context, key RepoKey, runID string, 
 	if err := ValidateRepoKey(key); err != nil {
 		return err
 	}
-	if runID == "" {
-		return errors.New("run id cannot be empty")
+	if err := validatePathSegment("run id", runID); err != nil {
+		return err
 	}
 	if len(events) == 0 {
 		return nil
@@ -529,8 +548,8 @@ func (s *FileStore) ReadEvents(ctx context.Context, key RepoKey, runID string) (
 	if err := ValidateRepoKey(key); err != nil {
 		return nil, err
 	}
-	if runID == "" {
-		return nil, errors.New("run id cannot be empty")
+	if err := validatePathSegment("run id", runID); err != nil {
+		return nil, err
 	}
 
 	log := scoped.Log(ctx)
@@ -553,11 +572,11 @@ func (s *FileStore) AppendPendingMessage(ctx context.Context, key RepoKey, runID
 	if err := ValidateRepoKey(key); err != nil {
 		return err
 	}
-	if runID == "" {
-		return errors.New("run id cannot be empty")
+	if err := validatePathSegment("run id", runID); err != nil {
+		return err
 	}
-	if sessionID == "" {
-		return errors.New("session id cannot be empty")
+	if err := validatePathSegment("session id", sessionID); err != nil {
+		return err
 	}
 	if msg.Text == "" {
 		return errors.New("message cannot be empty")
@@ -571,11 +590,11 @@ func (s *FileStore) ReadPendingMessages(ctx context.Context, key RepoKey, runID 
 	if err := ValidateRepoKey(key); err != nil {
 		return nil, err
 	}
-	if runID == "" {
-		return nil, errors.New("run id cannot be empty")
+	if err := validatePathSegment("run id", runID); err != nil {
+		return nil, err
 	}
-	if sessionID == "" {
-		return nil, errors.New("session id cannot be empty")
+	if err := validatePathSegment("session id", sessionID); err != nil {
+		return nil, err
 	}
 
 	p := s.pendingMessagesPath(key, runID, sessionID)
@@ -595,11 +614,11 @@ func (s *FileStore) ClearPendingMessages(ctx context.Context, key RepoKey, runID
 	if err := ValidateRepoKey(key); err != nil {
 		return err
 	}
-	if runID == "" {
-		return errors.New("run id cannot be empty")
+	if err := validatePathSegment("run id", runID); err != nil {
+		return err
 	}
-	if sessionID == "" {
-		return errors.New("session id cannot be empty")
+	if err := validatePathSegment("session id", sessionID); err != nil {
+		return err
 	}
 
 	p := s.pendingMessagesPath(key, runID, sessionID)
