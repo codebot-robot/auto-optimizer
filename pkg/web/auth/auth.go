@@ -463,7 +463,12 @@ func NewGitHubHandler(opts GitHubOptions, key []byte, now func() time.Time, next
 		key:    key,
 		now:    now,
 		authed: authed,
-		client: &http.Client{Timeout: 10 * time.Second},
+		client: &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}, nil
 }
 
@@ -489,6 +494,7 @@ func (h *gitHubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *gitHubHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	cookie, err := r.Cookie(CookieName)
 	if err != nil || cookie.Value == "" {
 		http.Error(w, "Forbidden: CSRF token missing or invalid", http.StatusForbidden)
@@ -509,6 +515,7 @@ func (h *gitHubHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *gitHubHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	next := r.URL.Query().Get("next")
 	if !isLocalPath(next) {
 		next = "/"
@@ -550,6 +557,7 @@ func decodeOAuthJSON(r io.Reader, dst any) error {
 }
 
 func (h *gitHubHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	log := scoped.Log(r.Context())
 
 	stateCookie, err := r.Cookie(OAuthStateCookieName)

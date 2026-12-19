@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -358,6 +359,9 @@ func TestGitHubOAuth(t *testing.T) {
 		if loginRec.Code != http.StatusFound {
 			t.Fatalf("login code = %d, want %d", loginRec.Code, http.StatusFound)
 		}
+		if got := loginRec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("login Cache-Control = %q, want no-store", got)
+		}
 		loc := loginRec.Header().Get("Location")
 		u, err := url.Parse(loc)
 		if err != nil {
@@ -393,6 +397,9 @@ func TestGitHubOAuth(t *testing.T) {
 
 		if cbRec.Code != http.StatusSeeOther {
 			t.Fatalf("callback code = %d, want %d", cbRec.Code, http.StatusSeeOther)
+		}
+		if got := cbRec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("callback Cache-Control = %q, want no-store", got)
 		}
 		if cbLoc := cbRec.Header().Get("Location"); cbLoc != "/repos" {
 			t.Errorf("callback Location = %q, want /repos", cbLoc)
@@ -570,6 +577,9 @@ func TestGitHubOAuth(t *testing.T) {
 		if recCorrect.Code != http.StatusSeeOther {
 			t.Fatalf("logout with correct token code = %d, want 303", recCorrect.Code)
 		}
+		if got := recCorrect.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("logout Cache-Control = %q, want no-store", got)
+		}
 		if loc := recCorrect.Header().Get("Location"); loc != "/login" {
 			t.Errorf("Location = %q, want /login", loc)
 		}
@@ -737,6 +747,62 @@ func TestGitHubOAuthCallbackReliability(t *testing.T) {
 			t.Errorf("logs leaked client secret:\n%s", logged)
 		}
 	})
+}
+
+func TestGitHubOAuth_RedirectBlocked(t *testing.T) {
+	var redirectHits atomic.Int32
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectHits.Add(1)
+		_, _ = w.Write([]byte(`{"access_token":"leaked","login":"octocat"}`))
+	}))
+	defer redirectTarget.Close()
+
+	mockGitHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/login/oauth/access_token" && r.FormValue("code") == "redirect-token":
+			http.Redirect(w, r, redirectTarget.URL+"/steal", http.StatusTemporaryRedirect)
+		case r.URL.Path == "/login/oauth/access_token":
+			_, _ = w.Write([]byte(`{"access_token":"` + r.FormValue("code") + `"}`))
+		case r.URL.Path == "/user" && r.Header.Get("Authorization") == "Bearer redirect-user":
+			http.Redirect(w, r, redirectTarget.URL+"/steal-user", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockGitHub.Close()
+
+	handler, err := NewGitHubHandler(GitHubOptions{
+		ClientID: "client-123", ClientSecret: "secret-abc", PublicURL: "https://ao.example.com",
+		AllowedUsers: []string{"octocat"}, BaseURL: mockGitHub.URL, APIURL: mockGitHub.URL,
+	}, []byte("session-signing-key-32-bytes-long!"), time.Now, nil)
+	if err != nil {
+		t.Fatalf("NewGitHubHandler failed: %v", err)
+	}
+
+	for _, code := range []string{"redirect-token", "redirect-user"} {
+		t.Run(code, func(t *testing.T) {
+			redirectHits.Store(0)
+			req := httptest.NewRequest(http.MethodGet, "/auth/github/callback?code="+code+"&state=s", nil)
+			req.AddCookie(&http.Cookie{Name: OAuthStateCookieName, Value: "s"})
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("status = %d, want 502 (body=%q)", rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", got)
+			}
+			if hits := redirectHits.Load(); hits != 0 {
+				t.Fatalf("redirect target received %d requests, want 0", hits)
+			}
+			for _, c := range rec.Result().Cookies() {
+				if c.Name == CookieName && c.Value != "" && c.MaxAge >= 0 {
+					t.Fatalf("unexpected session cookie set: %+v", c)
+				}
+			}
+		})
+	}
 }
 
 func TestGitHubOptionsValidation(t *testing.T) {
