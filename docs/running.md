@@ -62,7 +62,9 @@ Alternatively, on Google Kubernetes Engine you can configure Vertex AI with Work
 Provide forge credentials so the control plane can push branches and open pull requests.
 Use either a GitHub App (recommended) or a personal access token in the `ao-forge` Secret in `ao-system`.
 
-For a GitHub App, create an app under **Settings > Developer settings > GitHub Apps** with **Contents: Read and write** and **Pull requests: Read and write** repository permissions.
+For a GitHub App, create an app under **Settings > Developer settings > GitHub Apps** with **Contents: Read and write**, **Pull requests: Read and write**, and **Checks: Read-only** repository permissions.
+The **Checks: Read-only** permission lets sessions inspect CI check runs through `get_pull_request`.
+Without it, the control plane skips check runs when GitHub returns HTTP 403.
 Generate a private key (`.pem` file), install the app on your target repositories, and store its credentials in `ao-forge`:
 
 ```bash
@@ -127,7 +129,8 @@ kubectl -n ao-system patch configmap ao-config --type=merge -p '{
 kubectl -n ao-system rollout restart deploy/ao
 ```
 
-4. Sign in by navigating to `<public URL>` (or `http://localhost:8080` if using `kubectl port-forward`).
+4. Sign in by navigating to `<public URL>`.
+   If you access the web UI through `kubectl port-forward` on `http://localhost:8080`, set both `AO_PUBLIC_URL` and the GitHub OAuth App callback base URL to `http://localhost:8080`.
    The browser completes the GitHub OAuth authorization flow and signs in users listed in `AO_GITHUB_ALLOWED_USERS`.
 
 ## Writing a First Goal
@@ -195,8 +198,10 @@ kubectl -n ao-system port-forward svc/ao 8080:8080
 ```
 
 Open `http://localhost:8080/` in your browser.
-Sign in with an authorized GitHub account. The web UI requires authentication via GitHub OAuth; only users listed in `AO_GITHUB_ALLOWED_USERS` can sign in (local kind clusters run with `--insecure-no-auth`).
-The run page displays the session transcript, tool executions, and state events.
+Sign in with an authorized GitHub account.
+The web UI requires GitHub OAuth authentication for users listed in `AO_GITHUB_ALLOWED_USERS`, while local kind clusters run with `--insecure-no-auth`.
+The run page displays run details, the session tree, the phase timeline of state events, and the frozen goal definition.
+Follow any session link from the run page to inspect its transcript and tool executions.
 
 You will see several event kinds in the run event log:
 
