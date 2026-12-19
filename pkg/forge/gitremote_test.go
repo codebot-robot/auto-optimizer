@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"io/fs"
 	"net/http"
@@ -824,6 +825,157 @@ func TestSmartHTTP_Timeout(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected timeout error, got nil")
 	}
+}
+
+func TestWithHTTPClient_NilPanics(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected WithHTTPClient(nil) to panic, but it did not")
+		}
+	}()
+	WithHTTPClient(nil)
+}
+
+func padPktLinesToSize(t *testing.T, buf *bytes.Buffer, oid string, target int) {
+	t.Helper()
+	const minLineLen, maxLineLen = 64, 65520
+	for rem := target - buf.Len() - 4; rem > 0; rem = target - buf.Len() - 4 {
+		lineLen := min(rem, maxLineLen)
+		if rem > lineLen && rem-lineLen < minLineLen {
+			lineLen = rem - minLineLen
+		}
+		prefix := oid + " refs/heads/p"
+		padLen := lineLen - 4 - len(prefix) - 1
+		if padLen < 0 {
+			t.Fatalf("cannot pad remaining %d bytes into valid pkt-line", rem)
+		}
+		if err := writePktLine(buf, prefix+strings.Repeat("a", padLen)+"\n"); err != nil {
+			t.Fatalf("writePktLine: %v", err)
+		}
+	}
+	if err := writePktFlush(buf); err != nil {
+		t.Fatalf("writePktFlush: %v", err)
+	}
+	if buf.Len() != target {
+		t.Fatalf("padded pkt-line buffer length = %d; want %d", buf.Len(), target)
+	}
+}
+
+func TestSmartHTTP_ResponseBodyLimit(t *testing.T) {
+	ctx := t.Context()
+	const oid = "1111111111111111111111111111111111111111"
+
+	var exactV0, exactV2Post, v2Discovery, smallV2Post bytes.Buffer
+	_ = writePktLine(&exactV0, "# service=git-upload-pack\n")
+	_ = writePktFlush(&exactV0)
+	_ = writePktLine(&exactV0, oid+" HEAD\x00symref=HEAD:refs/heads/main\n")
+	_ = writePktLine(&exactV0, oid+" refs/heads/main\n")
+	padPktLinesToSize(t, &exactV0, oid, maxResponseBytes)
+
+	_ = writePktLine(&exactV2Post, oid+" HEAD symref-target:refs/heads/main\n")
+	_ = writePktLine(&exactV2Post, oid+" refs/heads/main\n")
+	padPktLinesToSize(t, &exactV2Post, oid, maxResponseBytes)
+
+	_ = writePktLine(&v2Discovery, "# service=git-upload-pack\n")
+	_ = writePktFlush(&v2Discovery)
+	_ = writePktLine(&v2Discovery, "version 2\n")
+	_ = writePktFlush(&v2Discovery)
+
+	_ = writePktLine(&smallV2Post, oid+" HEAD symref-target:refs/heads/main\n")
+	_ = writePktLine(&smallV2Post, oid+" refs/heads/main\n")
+	_ = writePktFlush(&smallV2Post)
+
+	oversized := bytes.Repeat([]byte("a"), maxResponseBytes+1)
+	var directV2Gets atomic.Int32
+	var failDirectV2Oversized400 atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v0-exact/info/refs":
+			_, _ = w.Write(exactV0.Bytes())
+		case "/v0-oversized-200/info/refs":
+			_, _ = w.Write(oversized)
+		case "/v0-oversized-500/info/refs":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write(oversized)
+		case "/v2-exact/info/refs", "/v2-oversized-200/info/refs":
+			_, _ = w.Write(v2Discovery.Bytes())
+		case "/v2-exact/git-upload-pack":
+			_, _ = w.Write(exactV2Post.Bytes())
+		case "/v2-oversized-200/git-upload-pack":
+			_, _ = w.Write(oversized)
+		case "/v2-direct-400/info/refs":
+			directV2Gets.Add(1)
+			_, _ = w.Write(v2Discovery.Bytes())
+		case "/v2-direct-400/git-upload-pack":
+			if failDirectV2Oversized400.Load() {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write(oversized)
+				return
+			}
+			_, _ = w.Write(smallV2Post.Bytes())
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct{ name, path string }{
+		{name: "GET exact limit succeeds", path: "/v0-exact"},
+		{name: "POST exact limit succeeds", path: "/v2-exact"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewGitRemote(WithHTTPClient(srv.Client()))
+			refs, err := client.ListRefs(ctx, srv.URL+tc.path)
+			if err != nil {
+				t.Fatalf("ListRefs at exact limit failed: %v", err)
+			}
+			if refs["refs/heads/main"] != oid {
+				t.Errorf("refs/heads/main = %q; want %q", refs["refs/heads/main"], oid)
+			}
+			branch, err := client.DefaultBranch(ctx, srv.URL+tc.path)
+			if err != nil {
+				t.Fatalf("DefaultBranch at exact limit failed: %v", err)
+			}
+			if branch != "main" {
+				t.Errorf("DefaultBranch = %q; want main", branch)
+			}
+		})
+	}
+
+	for _, tc := range []struct{ name, path string }{
+		{name: "GET oversized 200 fails", path: "/v0-oversized-200"},
+		{name: "GET oversized 500 fails", path: "/v0-oversized-500"},
+		{name: "POST oversized 200 fails", path: "/v2-oversized-200"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewGitRemote(WithHTTPClient(srv.Client()))
+			_, err := client.ListRefs(ctx, srv.URL+tc.path)
+			if !errors.Is(err, errResponseTooLarge) {
+				t.Fatalf("error = %v; want %v", err, errResponseTooLarge)
+			}
+		})
+	}
+
+	t.Run("direct v2 POST oversized 400 fails without rediscovery", func(t *testing.T) {
+		client := NewGitRemote(WithHTTPClient(srv.Client()))
+		repoURL := srv.URL + "/v2-direct-400"
+		if _, err := client.ListRefs(ctx, repoURL); err != nil {
+			t.Fatalf("initial ListRefs failed: %v", err)
+		}
+		if got := directV2Gets.Load(); got != 1 {
+			t.Fatalf("initial GET count = %d; want 1", got)
+		}
+
+		failDirectV2Oversized400.Store(true)
+		_, err := client.ListRefs(ctx, repoURL)
+		if !errors.Is(err, errResponseTooLarge) {
+			t.Fatalf("error = %v; want %v", err, errResponseTooLarge)
+		}
+		if got := directV2Gets.Load(); got != 1 {
+			t.Errorf("GET count after oversized 400 POST = %d; want 1 (no rediscovery)", got)
+		}
+	})
 }
 
 func TestSmartHTTP_LiveGitHub(t *testing.T) {
