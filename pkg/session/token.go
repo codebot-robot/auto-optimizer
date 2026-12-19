@@ -88,7 +88,7 @@ func MintSandboxTokenAt(priv ed25519.PrivateKey, aud string, ttl time.Duration, 
 // If path does not exist, it generates a new ed25519 keypair, syncs the raw
 // private key to a mode-0600 temporary file, and publishes it atomically at
 // path without overwriting an existing file.
-func LoadOrGenerateSigningKey(path string) (key ed25519.PrivateKey, retErr error) {
+func LoadOrGenerateSigningKey(path string) (ed25519.PrivateKey, error) {
 	data, err := os.ReadFile(path)
 	if err == nil {
 		return parseSigningKey(path, data)
@@ -102,42 +102,7 @@ func LoadOrGenerateSigningKey(path string) (key ed25519.PrivateKey, retErr error
 		return nil, fmt.Errorf("generating ed25519 key: %w", err)
 	}
 
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, fmt.Errorf("creating directory for signing key: %w", err)
-	}
-
-	tmpFile, err := os.CreateTemp(dir, ".signing-key-*.tmp")
-	if err != nil {
-		return nil, fmt.Errorf("creating temporary signing key file in %s: %w", dir, err)
-	}
-	tmpPath := tmpFile.Name()
-	tmpClosed := false
-	defer func() {
-		if !tmpClosed {
-			if closeErr := tmpFile.Close(); closeErr != nil {
-				key = nil
-				retErr = errors.Join(retErr, fmt.Errorf("closing temporary signing key file: %w", closeErr))
-			}
-		}
-		if removeErr := os.Remove(tmpPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			key = nil
-			retErr = errors.Join(retErr, fmt.Errorf("removing temporary signing key file: %w", removeErr))
-		}
-	}()
-
-	if _, err := tmpFile.Write(priv); err != nil {
-		return nil, fmt.Errorf("writing signing key data: %w", err)
-	}
-	if err := tmpFile.Sync(); err != nil {
-		return nil, fmt.Errorf("syncing signing key file: %w", err)
-	}
-	tmpClosed = true
-	if err := tmpFile.Close(); err != nil {
-		return nil, fmt.Errorf("closing signing key file: %w", err)
-	}
-
-	if err := os.Link(tmpPath, path); err != nil {
+	if err := writeFileExclusive(path, priv); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			data, readErr := os.ReadFile(path)
 			if readErr != nil {
@@ -149,6 +114,52 @@ func LoadOrGenerateSigningKey(path string) (key ed25519.PrivateKey, retErr error
 	}
 
 	return priv, nil
+}
+
+// writeFileExclusive writes data to a mode-0600 temporary file in the parent
+// directory of path, syncs the file to disk, and publishes it at path with
+// os.Link. Unlike os.Rename, os.Link fails with os.ErrExist without
+// overwriting an existing file at path.
+func writeFileExclusive(path string, data []byte) (retErr error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("creating directory %s: %w", dir, err)
+	}
+
+	tmpFile, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return fmt.Errorf("creating temporary file in %s: %w", dir, err)
+	}
+	tmpPath := tmpFile.Name()
+	tmpClosed := false
+	defer func() {
+		if !tmpClosed {
+			if closeErr := tmpFile.Close(); closeErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("closing temporary file %s: %w", tmpPath, closeErr))
+			}
+		}
+		if removeErr := os.Remove(tmpPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			retErr = errors.Join(retErr, fmt.Errorf("removing temporary file %s: %w", tmpPath, removeErr))
+		}
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		return fmt.Errorf("writing temporary file %s: %w", tmpPath, err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		return fmt.Errorf("syncing temporary file %s: %w", tmpPath, err)
+	}
+	tmpClosed = true
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("closing temporary file %s: %w", tmpPath, err)
+	}
+
+	// Publish with os.Link instead of os.Rename so a concurrent caller cannot
+	// overwrite an already-published file.
+	if err := os.Link(tmpPath, path); err != nil {
+		return fmt.Errorf("linking %s to %s: %w", tmpPath, path, err)
+	}
+	return nil
 }
 
 func parseSigningKey(path string, data []byte) (ed25519.PrivateKey, error) {
