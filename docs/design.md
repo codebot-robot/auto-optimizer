@@ -70,13 +70,13 @@ proposal and the maintainer judges the result.
  +------------------------------------------------------------------+
  |  ao serve  (control plane Deployment, namespace ao-system)       |
  |                                                                  |
- |   syncer -> goal discovery -> run scheduler -> workflow runner   |
- |                                                      |           |
- |   state volume (bulk data)         session manager <-+           |
- |   web UI & gRPC session API        (LLM loop, tools)             |
+ |   syncer -> goal discovery -> scheduler -> HeroRun controller    |
+ |   state volume (bulk data)                 Session controller    |
+ |   web UI & gRPC session API                (LLM loop, tools)     |
  +-----------------|------------------------------------|-----------+
-                   | HeroRun & Sandbox CRs              | sandboxd gRPC/HTTP
-                   v                                    | (ed25519 signed tokens)
+                   | HeroRun, Session,                  | sandboxd gRPC/HTTP
+                   | SessionMessage & Sandbox CRs       | (ed25519 signed tokens)
+                   v                                    |
           kube-apiserver                                v
  +------------------------------------------------------------------+
  |  Sandbox (namespace ao-sandboxes)                                |
@@ -92,11 +92,12 @@ proposal and the maintainer judges the result.
 | Component | Responsibility |
 |---|---|
 | `cmd/ao` | Provides the single binary for the `ao serve` control plane and CLI commands for sessions, repositories, goals, and runs. |
-| `api/herorun`, `api/session` | Define the `HeroRun` Kubernetes custom resource API and the gRPC session service contract. |
+| `api/herorun`, `api/session` | Define the `HeroRun`, `Session`, and `SessionMessage` Kubernetes custom resource APIs and the gRPC session service contract. |
 | `pkg/forge` | Abstracts repository refs, shallow tree fetches, branch pushes, and pull requests across GitHub, plain git remotes, and an in-memory fake. |
 | `pkg/syncer` | Polls registered repositories, discovers goals under `.goals/`, and writes repository and goal metadata. |
 | `pkg/goals` | Parses and validates `.goals/*.md` files and hashes their content to detect changes. |
 | `pkg/run` | Schedules runs, reconciles `HeroRun` custom resources, drives workflow phases, and enforces budgets and candidate verification. |
+| `pkg/sessioncontroller` | Reconciles `Session` custom resources, drives agent turns and child sessions, delivers `SessionMessage` resources, and watches pull request updates. |
 | `pkg/session` | Executes the control-plane agentic loop, dispatches tool calls to `sandboxd`, provisions sandboxes on demand, and persists transcripts. |
 | `pkg/sessionapi` | Serves the gRPC session API, serializes active turns per session, and streams turn events to clients. |
 | `pkg/llm` | Wraps OpenAI-compatible chat endpoints with tool calling and provides a scripted fake for tests. |
@@ -202,8 +203,9 @@ depth. Child sessions share the parent's sandbox, workspace, deadline, and turn
 budget. They coordinate through workspace files and control-plane messages, and
 they can pause without spending model turns while waiting for messages, child
 completion, pull request updates, or scheduled wakeups. On a control-plane
-restart, the top-level session resumes while in-flight child sessions remain
-stopped.
+restart, the `Session` controller reconciles every non-terminal root and child
+`Session` resource from its durable transcript unless its parent session is
+already terminal.
 
 The control plane also exposes a gRPC session API for CLI and programmatic
 clients. It runs one active turn per session at a time, creates sandboxes lazily
@@ -226,13 +228,16 @@ An init container injects `sandboxd` into a tool-rich worker container so
 commands execute directly inside the worker's root filesystem without a custom
 in-sandbox server or `pods/exec`. The control plane connects directly to
 `sandboxd` in-cluster because `sandbox-router` does not proxy gRPC. Each
-sandbox receives a fixed expiration time equal to the run deadline plus a grace
-period and deletes itself on expiry as a safety net if the control plane dies.
+sandbox receives a fixed expiration time at creation and deletes itself on
+expiry as a safety net if the control plane dies. Finite runs set that
+expiration to the run deadline plus a grace period, while eternal runs use a
+bounded sandbox lifetime plus the same grace period.
 
 When an operator configures persistent workspaces, the orchestrator provisions
-an ObjectFS `ReadWriteOncePod` volume owned by the run's `HeroRun` resource.
-The workspace survives sandbox recreation, and Kubernetes garbage collection
-removes it when the `HeroRun` disappears.
+a per-goal `ReadWriteOncePod` volume backed by the configured storage class,
+using ObjectFS in production. The volume intentionally carries no `HeroRun`
+owner reference. Workspace state outside `/workspace/repo` therefore survives
+both sandbox recreation and subsequent runs of the same goal.
 
 Sandbox pods opt into `service-portals` per-node NRI interception rather than
 running a sidecar. The node agent denies all egress by default until the
@@ -267,23 +272,24 @@ pull request merges or closes or the session finishes, the reconciler records
 `Selecting` and `OpeningPR` handle runs whose sessions exit before inline pull
 request publication completes.
 
-`HeroRun` custom resources in `kube-apiserver` hold the authoritative workflow
-state for every run. Representing runs as Kubernetes resources gives
-auto-optimizer standard owner references for cascading cleanup of sandboxes and
-workspace volumes, native cluster inspection through `kubectl`, and optimistic
-concurrency.
+`HeroRun`, `Session`, and `SessionMessage` custom resources in `kube-apiserver`
+hold the authoritative workflow and session state for every run. Representing
+runs and sessions as Kubernetes resources gives auto-optimizer standard owner
+references for cascading cleanup of session trees, messages, and sandboxes,
+native cluster inspection through `kubectl`, and optimistic concurrency.
 
-See [Workflows architecture](architecture/workflows.md) for the workflow runner
-model, crash-recovery idempotency, long-running operation tracking, retention
-rules, and storage scaling options.
+See [Workflows architecture](architecture/workflows.md) for the paired `HeroRun`
+and `Session` controller model, crash-recovery idempotency, retention rules,
+and storage scaling options.
 
 ## State and storage boundaries
 
 auto-optimizer splits state across two stores based on access pattern and size:
 
-- **`kube-apiserver`** stores `HeroRun` custom resources as the single source of
-  truth for run workflow state. The controller, CLI, and web UI read and watch
-  `HeroRun` directly through the Kubernetes client.
+- **`kube-apiserver`** stores `HeroRun`, `Session`, and `SessionMessage` custom
+  resources as the single source of truth for workflow and session state. The
+  controllers, CLI, and web UI read and watch these resources directly through
+  the Kubernetes client.
 - **The state volume** uses ObjectFS in production and a local directory in
   development. It stores bulk data and history, including repository and goal
   metadata, session transcripts, unabridged tool outputs, append-only event
@@ -340,9 +346,9 @@ The web UI uses server-rendered HTML templates with no JavaScript framework.
 Server rendering keeps the binary self-contained and avoids a frontend build
 pipeline. Live run and session pages refresh in place by polling the current
 page URL with lightweight vanilla JavaScript and patching the `<main>` element
-without reloading the document. The UI reads run state from `HeroRun` resources
-through the Kubernetes client and reads transcripts and event logs from the
-state volume.
+without reloading the document. The UI reads run and session state from
+`HeroRun` and `Session` resources through the Kubernetes client and reads
+transcripts and event logs from the state volume.
 
 ## Upstream dependencies
 
@@ -358,8 +364,8 @@ of carrying local workarounds:
 
 ## Further reading
 
-- [Workflows architecture](architecture/workflows.md) for the `HeroRun` workflow
-  model, crash recovery, and retention.
+- [Workflows architecture](architecture/workflows.md) for the paired `HeroRun`
+  and `Session` controller model, crash recovery, and retention.
 - [Running a first goal](running.md) for deploying and operating auto-optimizer
   against a real repository.
 - [Development guide](development.md) for local kind setup, upstream version
