@@ -42,6 +42,7 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/portal"
 	"github.com/gke-labs/auto-optimizer/pkg/run"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
+	"github.com/gke-labs/auto-optimizer/pkg/service"
 	"github.com/gke-labs/auto-optimizer/pkg/session"
 	"github.com/gke-labs/auto-optimizer/pkg/sessionapi"
 	"github.com/gke-labs/auto-optimizer/pkg/sessioncontroller"
@@ -378,11 +379,6 @@ func runServe(ctx context.Context, opts serveOptions) error {
 	if err != nil {
 		return fmt.Errorf("initializing syncer: %w", err)
 	}
-	go func() {
-		if err := syncerEngine.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Error(err, "syncer loop error")
-		}
-	}()
 
 	harnessFactory := func(toolsetName string) (*session.Harness, error) {
 		toolset, err := toolsets.Get(toolsetName)
@@ -436,11 +432,6 @@ func runServe(ctx context.Context, opts serveOptions) error {
 	prPoller := forge.NewPRPoller(forge.PRPollerOptions{
 		ForgeFor: forgeFor,
 	})
-	go func() {
-		if err := prPoller.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Error(err, "PR poller loop error")
-		}
-	}()
 	if err := setupSessionController(mgr, sessionStore, stateStore, harnessFactory, orchestrator, forgeFor, prPoller, opts); err != nil {
 		return err
 	}
@@ -453,17 +444,6 @@ func runServe(ctx context.Context, opts serveOptions) error {
 	if err != nil {
 		return fmt.Errorf("initializing scheduler: %w", err)
 	}
-	go func() {
-		if err := scheduler.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Error(err, "scheduler loop error")
-		}
-	}()
-
-	go func() {
-		if err := mgr.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Error(err, "controller manager error")
-		}
-	}()
 
 	srv, err := sessionapi.NewServer(sessionapi.ServerOptions{
 		Store:          sessionStore,
@@ -531,34 +511,58 @@ func runServe(ctx context.Context, opts serveOptions) error {
 		log.Info("web UI listening", "http", opts.http)
 	}
 
-	errCh := make(chan error, 2)
-	go func() {
-		if err := grpcServer.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-			errCh <- err
-		}
-	}()
-
+	svcMgr := service.NewManager()
+	svcMgr.Add("syncer", syncerEngine)
+	svcMgr.Add("pr-poller", prPoller)
+	svcMgr.Add("scheduler", scheduler)
+	svcMgr.Add("controller-manager", service.Func(mgr.Start))
+	svcMgr.Add("grpc-server", serveGRPC(grpcServer, listener))
 	if httpServer != nil {
-		go func() {
-			if err := httpServer.Serve(httpListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errCh <- err
-			}
-		}()
+		svcMgr.Add("http-server", serveHTTP(httpServer, httpListener))
 	}
 
-	select {
-	case <-ctx.Done():
-		log.Info("shutting down session server...")
-		grpcServer.GracefulStop()
-		if httpServer != nil {
+	return svcMgr.Run(ctx)
+}
+
+func serveGRPC(grpcServer *grpc.Server, listener net.Listener) service.Func {
+	return func(ctx context.Context) error {
+		stopDone := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(stopDone)
+			scoped.Log(ctx).Info("shutting down session server...")
+			grpcServer.GracefulStop()
+		})
+
+		err := grpcServer.Serve(listener)
+		if !stop() {
+			<-stopDone
+		}
+		if errors.Is(err, grpc.ErrServerStopped) && ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+}
+
+func serveHTTP(httpServer *http.Server, listener net.Listener) service.Func {
+	return func(ctx context.Context) error {
+		stopDone := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(stopDone)
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if err := httpServer.Shutdown(shutdownCtx); err != nil {
-				log.V(2).Info("HTTP server shutdown error", "error", err)
+				scoped.Log(ctx).V(2).Info("HTTP server shutdown error", "error", err)
 			}
+		})
+
+		err := httpServer.Serve(listener)
+		if !stop() {
+			<-stopDone
 		}
-		return nil
-	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) && ctx.Err() != nil {
+			return nil
+		}
 		return err
 	}
 }

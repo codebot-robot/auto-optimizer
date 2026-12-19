@@ -16,7 +16,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +34,7 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/forge/github"
 	"github.com/gke-labs/auto-optimizer/pkg/goals"
 	runpkg "github.com/gke-labs/auto-optimizer/pkg/run"
+	"github.com/gke-labs/auto-optimizer/pkg/service"
 	"github.com/gke-labs/auto-optimizer/pkg/session"
 	"github.com/gke-labs/auto-optimizer/pkg/sessionapi"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
@@ -1208,5 +1211,92 @@ func TestSetupControllersWithManager(t *testing.T) {
 		return harness, nil
 	}, orch, nil, nil, opts); err != nil {
 		t.Fatalf("setupSessionController: %v", err)
+	}
+}
+
+func TestServeNetworkServices(t *testing.T) {
+	listenLoopback := func(t *testing.T) net.Listener {
+		t.Helper()
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		t.Cleanup(func() { _ = l.Close() })
+		return l
+	}
+
+	t.Run("drains in-flight request on shutdown", func(t *testing.T) {
+		grpcListener, httpListener := listenLoopback(t), listenLoopback(t)
+
+		inFlight, shutdownStarted, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		httpServer := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(inFlight)
+			<-release
+			w.WriteHeader(http.StatusOK)
+		})}
+		httpServer.RegisterOnShutdown(func() { close(shutdownStarted) })
+
+		svcMgr := service.NewManager()
+		svcMgr.Add("grpc-server", serveGRPC(grpc.NewServer(), grpcListener))
+		svcMgr.Add("http-server", serveHTTP(httpServer, httpListener))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		runDone := make(chan error, 1)
+		go func() { runDone <- svcMgr.Run(ctx) }()
+
+		reqResult := make(chan error, 1)
+		go func() {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+httpListener.Addr().String(), nil)
+			if err != nil {
+				reqResult <- err
+				return
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					err = http.ErrNotSupported
+				}
+			}
+			reqResult <- err
+		}()
+
+		<-inFlight
+		cancel()
+		<-shutdownStarted
+		select {
+		case err := <-runDone:
+			t.Fatalf("Run returned before in-flight HTTP request drained: %v", err)
+		default:
+		}
+
+		close(release)
+		if err := <-reqResult; err != nil {
+			t.Fatalf("HTTP request failed during drain: %v", err)
+		}
+		if err := <-runDone; err != nil {
+			t.Fatalf("Run() = %v, want nil", err)
+		}
+	})
+
+	for _, failService := range []string{"grpc-server", "http-server"} {
+		t.Run("failure in "+failService+" cancels sibling", func(t *testing.T) {
+			grpcListener, httpListener := listenLoopback(t), listenLoopback(t)
+			if failService == "grpc-server" {
+				_ = grpcListener.Close()
+			} else {
+				_ = httpListener.Close()
+			}
+
+			svcMgr := service.NewManager()
+			svcMgr.Add("grpc-server", serveGRPC(grpc.NewServer(), grpcListener))
+			svcMgr.Add("http-server", serveHTTP(&http.Server{}, httpListener))
+
+			err := svcMgr.Run(t.Context())
+			if err == nil || !strings.Contains(err.Error(), failService) {
+				t.Fatalf("Run() = %v, want error mentioning %q", err, failService)
+			}
+		})
 	}
 }
