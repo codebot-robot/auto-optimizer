@@ -309,8 +309,8 @@ func TestWaitForReady_Success(t *testing.T) {
 		t.Fatalf("WaitForReady failed unexpectedly: %v", err)
 	}
 
-	if sandbox.podName != sbName {
-		t.Errorf("podName = %q, want %q", sandbox.podName, sbName)
+	if got := sandbox.PodInfo().Name; got != sbName {
+		t.Errorf("podName = %q, want %q", got, sbName)
 	}
 }
 
@@ -1265,11 +1265,22 @@ func TestSession_NoClaim_OnDemandSandbox_SnapshotsAtTurnBoundary(t *testing.T) {
 func TestSandbox_SetPodInfo(t *testing.T) {
 	sb := &Sandbox{}
 	sb.SetPodInfo("pod-abc", "10.0.0.1")
-	if sb.podName != "pod-abc" {
-		t.Errorf("expected podName 'pod-abc', got %q", sb.podName)
+	if got := sb.PodInfo(); got != (PodInfo{Name: "pod-abc", IP: "10.0.0.1"}) {
+		t.Errorf("PodInfo() = %+v, want {Name:pod-abc IP:10.0.0.1}", got)
 	}
-	if sb.podIP != "10.0.0.1" {
-		t.Errorf("expected podIP '10.0.0.1', got %q", sb.podIP)
+
+	// Empty values preserve previously cached fields.
+	sb.SetPodInfo("pod-def", "")
+	if got := sb.PodInfo(); got != (PodInfo{Name: "pod-def", IP: "10.0.0.1"}) {
+		t.Errorf("PodInfo() after name-only update = %+v, want {Name:pod-def IP:10.0.0.1}", got)
+	}
+	sb.SetPodInfo("", "10.0.0.2")
+	if got := sb.PodInfo(); got != (PodInfo{Name: "pod-def", IP: "10.0.0.2"}) {
+		t.Errorf("PodInfo() after IP-only update = %+v, want {Name:pod-def IP:10.0.0.2}", got)
+	}
+	sb.SetPodInfo("", "")
+	if got := sb.PodInfo(); got != (PodInfo{Name: "pod-def", IP: "10.0.0.2"}) {
+		t.Errorf("PodInfo() after empty update = %+v, want {Name:pod-def IP:10.0.0.2}", got)
 	}
 }
 
@@ -2267,8 +2278,7 @@ func TestSandbox_PodInfoConcurrency(t *testing.T) {
 		if got != (types.NamespacedName{Namespace: ns, Name: "pod-live"}) {
 			t.Errorf("PodNamespacedName() = %v, want %s/pod-live", got, ns)
 		}
-		_, gotIP := sb.podInfo()
-		if gotIP != "10.0.0.9" {
+		if gotIP := sb.PodInfo().IP; gotIP != "10.0.0.9" {
 			t.Errorf("podIP = %q, want %q", gotIP, "10.0.0.9")
 		}
 	})
