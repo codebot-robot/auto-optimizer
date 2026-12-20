@@ -6,20 +6,30 @@ verify: 'test -z "$(gofmt -l .)" && go vet ./... && go test ./...'
 
 Code under `pkg/`, `cmd/`, and hand-maintained manifests under `k8s/` enforces
 the security model in `docs/design.md`. The control plane isolates untrusted
-repository code, protects credentials, and validates all untrusted inputs.
+repository code, protects credentials, and validates untrusted inputs across
+real trust boundaries.
 
 Sandboxes hold no GitHub tokens, model keys, or cluster credentials. The
-control plane keeps secrets out of sandbox pod specs, environment variables,
-HTTP responses, error strings, and log fields. State files, private keys, and
-temporary files use restrictive permissions.
+control plane rejects embedded credentials at input boundaries. It isolates
+secrets structurally in types with unexported fields and safe `String`,
+`GoString`, and `MarshalLog` formatting instead of scattering ad-hoc string
+redactors across call sites. Secrets stay out of sandbox pod specs, environment
+variables, HTTP responses, error strings, and log fields. State files, private
+keys, and temporary files use restrictive permissions.
 
 File stores, web handlers, git helpers, and sandbox tools validate untrusted
-identifiers, file paths, redirects, and command arguments to block path
-traversal and flag injection. The web UI enforces authentication, allowlist
-checks, anti-forgery tokens, hardened cookie attributes, and HTTP security
-headers. HTTP handlers return safe error messages without leaking internal
-paths or system details. Handlers log full diagnostics through
-`scoped.Log(ctx)`.
+HTTP requests, sandbox inputs, external responses, identifiers, file paths,
+redirects, and command arguments to block path traversal and flag injection.
+Input validation removes loose string-parsing fallbacks and reuses
+standard-library parsers or shared helpers such as `url.Parse` and
+`state.ParseRepoURL` instead of writing parallel custom parsers. Hardening
+leaves trusted operator CLI flags, environment variables, and cluster
+ConfigMaps flexible for local and in-cluster endpoints.
+
+The web UI enforces authentication, allowlist checks, anti-forgery tokens,
+hardened cookie attributes, and HTTP security headers. HTTP handlers return
+safe error messages without leaking internal paths or system details. Handlers
+log full diagnostics through `scoped.Log(ctx)`.
 
 Candidate export and verification enforce the `.goals/` and metric-script edit
 restrictions reliably. Sandbox pods and control-plane workloads run
