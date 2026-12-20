@@ -102,13 +102,8 @@ func TestHandlers_HideInternalErrorsAndLogDiagnostics(t *testing.T) {
 
 			var req *http.Request
 			if tc.method == http.MethodPost {
-				form := url.Values{csrfFormField: {"valid-csrf"}}
-				for k, v := range tc.form {
-					form[k] = v
-				}
-				req = httptest.NewRequest(tc.method, tc.path, strings.NewReader(form.Encode()))
+				req = httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.form.Encode()))
 				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-				req.AddCookie(&http.Cookie{Name: csrfCookieName, Value: "valid-csrf"})
 			} else {
 				req = httptest.NewRequest(tc.method, tc.path, nil)
 			}

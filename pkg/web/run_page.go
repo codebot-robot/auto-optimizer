@@ -134,5 +134,5 @@ func RenderRunPage(ctx context.Context, w http.ResponseWriter, data RunPageData)
 	}
 	populateUser(ctx, &data.User)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	return executePageTemplate(ctx, runPageTmpl(), w, data)
+	return runPageTmpl().Execute(w, data)
 }

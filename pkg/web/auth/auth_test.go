@@ -19,7 +19,6 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -59,51 +58,6 @@ func TestSessionRoundTrip(t *testing.T) {
 	}
 	if !decoded.Expires.Equal(sess.Expires) {
 		t.Errorf("Expires = %v, want %v", decoded.Expires, sess.Expires)
-	}
-}
-
-func TestCSRFToken(t *testing.T) {
-	key := []byte("secret-session-key-for-test-32b!")
-	otherKey := []byte("other-secret-session-key-32bytes")
-	sessVal := "payload.signature"
-	otherSessVal := "different-payload.signature"
-
-	tok1 := CSRFToken(sessVal, key)
-	if tok1 == "" {
-		t.Fatal("expected non-empty CSRF token")
-	}
-
-	tok2 := CSRFToken(sessVal, key)
-	if tok1 != tok2 {
-		t.Errorf("CSRFToken not deterministic: got %q and %q", tok1, tok2)
-	}
-
-	tokDiffSess := CSRFToken(otherSessVal, key)
-	if tok1 == tokDiffSess {
-		t.Error("expected different tokens for different session values")
-	}
-
-	tokDiffKey := CSRFToken(sessVal, otherKey)
-	if tok1 == tokDiffKey {
-		t.Error("expected different tokens for different keys")
-	}
-
-	// Verify domain separation: token must differ from a bare HMAC of the cookie value.
-	bareMac := hmac.New(sha256.New, key)
-	bareMac.Write([]byte(sessVal))
-	bareToken := hex.EncodeToString(bareMac.Sum(nil))
-	if tok1 == bareToken {
-		t.Error("expected CSRF token to differ from bare HMAC of session value due to domain separation prefix")
-	}
-
-	if got := CSRFToken("", key); got != "" {
-		t.Errorf("CSRFToken with empty session value = %q, want empty", got)
-	}
-	if got := CSRFToken(sessVal, nil); got != "" {
-		t.Errorf("CSRFToken with nil key = %q, want empty", got)
-	}
-	if got := CSRFToken(sessVal, []byte{}); got != "" {
-		t.Errorf("CSRFToken with empty key = %q, want empty", got)
 	}
 }
 

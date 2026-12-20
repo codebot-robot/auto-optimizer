@@ -87,11 +87,6 @@
     if (curBtn && nextBtn && curBtn.disabled !== nextBtn.disabled) {
       curBtn.disabled = nextBtn.disabled;
     }
-    const curCSRF = curForm.querySelector('input[name="csrf"]');
-    const nextCSRF = nextForm.querySelector('input[name="csrf"]');
-    if (curCSRF && nextCSRF && curCSRF.value !== nextCSRF.value) {
-      curCSRF.value = nextCSRF.value;
-    }
   }
 
   function patchMain(curMain, nextMain) {

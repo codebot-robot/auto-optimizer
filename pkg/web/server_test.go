@@ -21,7 +21,6 @@ import (
 	"html"
 	"io"
 	"net/http"
-	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -167,48 +166,15 @@ func setupTestWebServer(t *testing.T, sb tools.Sandbox) (*httptest.Server, *sess
 	return ts, srv
 }
 
-func testCSRFToken(t *testing.T, client *http.Client, rawURL string) string {
-	t.Helper()
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		t.Fatalf("url.Parse: %v", err)
-	}
-	if client.Jar != nil {
-		for _, c := range client.Jar.Cookies(u) {
-			if c.Name == csrfCookieName {
-				return c.Value
-			}
-		}
-	}
-	t.Fatalf("csrf cookie %q not found in client jar for %s", csrfCookieName, rawURL)
-	return ""
-}
-
 func TestAcceptance_SendMessageAndPoll(t *testing.T) {
 	sb := &recordingSandbox{}
 	ts, _ := setupTestWebServer(t, sb)
+	client := &http.Client{}
 
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		t.Fatalf("cookiejar.New: %v", err)
-	}
-	client := &http.Client{Jar: jar}
-
-	// 1. Visit list page to establish SameSite CSRF cookie
-	resp, err := client.Get(ts.URL + "/")
-	if err != nil {
-		t.Fatalf("GET /: %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET / status = %d, want 200", resp.StatusCode)
-	}
-
-	// 2. Post a message to POST /sessions/test/messages
+	// 1. Post a message to POST /sessions/test/messages
 	prompt := "What is the capital of France?"
 	postResp, err := client.PostForm(ts.URL+"/sessions/test/messages", url.Values{
 		"text": {prompt},
-		"csrf": {testCSRFToken(t, client, ts.URL)},
 	})
 	if err != nil {
 		t.Fatalf("POST /sessions/test/messages: %v", err)
@@ -220,7 +186,7 @@ func TestAcceptance_SendMessageAndPoll(t *testing.T) {
 		t.Fatalf("post redirect status = %d, want 200", postResp.StatusCode)
 	}
 
-	// 3. Poll the transcript page until the refresh attribute disappears
+	// 2. Poll the transcript page until the refresh attribute disappears
 	const refreshAttr = `data-refresh-interval="2000"`
 	deadline := time.Now().Add(5 * time.Second)
 	var finalBody string
@@ -247,7 +213,7 @@ func TestAcceptance_SendMessageAndPoll(t *testing.T) {
 		t.Fatal("turn timed out: refresh attribute still present on transcript page")
 	}
 
-	// 4. Assert the Eliza reply is rendered in the page
+	// 3. Assert the Eliza reply is rendered in the page
 	wantReply := "What do you think it means when you say 'What is the capital of France?'?"
 	if !strings.Contains(html.UnescapeString(finalBody), wantReply) {
 		t.Errorf("expected reply %q in transcript page, got:\n%s", wantReply, finalBody)
@@ -257,24 +223,11 @@ func TestAcceptance_SendMessageAndPoll(t *testing.T) {
 func TestSendMessage_ToolCallExecution(t *testing.T) {
 	sb := &recordingSandbox{}
 	ts, _ := setupTestWebServer(t, sb)
-
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		t.Fatalf("cookiejar.New: %v", err)
-	}
-	client := &http.Client{Jar: jar}
-
-	// Initialize cookie
-	resp, err := client.Get(ts.URL + "/")
-	if err != nil {
-		t.Fatalf("GET /: %v", err)
-	}
-	_ = resp.Body.Close()
+	client := &http.Client{}
 
 	// Post message triggering run_command tool call
 	postResp, err := client.PostForm(ts.URL+"/sessions/toolcall/messages", url.Values{
 		"text": {"run: uname -a"},
-		"csrf": {testCSRFToken(t, client, ts.URL)},
 	})
 	if err != nil {
 		t.Fatalf("POST: %v", err)
@@ -322,29 +275,15 @@ func TestSendMessage_BusySessionReturns409(t *testing.T) {
 	}
 	ts, _ := setupTestWebServer(t, sb)
 
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		t.Fatalf("cookiejar.New: %v", err)
-	}
 	client := &http.Client{
-		Jar: jar,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse // don't follow redirects automatically
 		},
 	}
 
-	// Initialize cookie
-	resp, err := client.Get(ts.URL + "/")
-	if err != nil {
-		t.Fatalf("GET /: %v", err)
-	}
-	_ = resp.Body.Close()
-	tok := testCSRFToken(t, client, ts.URL)
-
 	// First message starts a blocking turn
 	postResp1, err := client.PostForm(ts.URL+"/sessions/busysess/messages", url.Values{
 		"text": {"run: sleep 10"},
-		"csrf": {tok},
 	})
 	if err != nil {
 		t.Fatalf("first POST: %v", err)
@@ -364,7 +303,6 @@ func TestSendMessage_BusySessionReturns409(t *testing.T) {
 	// Second POST to the busy session must return 409 Conflict
 	postResp2, err := client.PostForm(ts.URL+"/sessions/busysess/messages", url.Values{
 		"text": {"second message"},
-		"csrf": {tok},
 	})
 	if err != nil {
 		t.Fatalf("second POST: %v", err)
@@ -407,116 +345,95 @@ func TestSendMessage_BusySessionReturns409(t *testing.T) {
 	}
 }
 
-func TestCSRFProtection_RejectsCrossSitePost(t *testing.T) {
-	ts, _ := setupTestWebServer(t, nil)
-
-	// Client without cookiejar (no cookies sent)
-	client := &http.Client{}
-
-	resp, err := client.PostForm(ts.URL+"/sessions/nocookie/messages", url.Values{
-		"text": {"hello"},
-	})
-	if err != nil {
-		t.Fatalf("POST: %v", err)
-	}
-	_ = resp.Body.Close()
-
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("POST without cookie status = %d, want 403 Forbidden", resp.StatusCode)
-	}
-
-	// Create session without cookie must also fail
-	resp, err = client.PostForm(ts.URL+"/sessions", url.Values{
-		"name":    {"newsess"},
-		"toolset": {"basic"},
-	})
-	if err != nil {
-		t.Fatalf("POST /sessions: %v", err)
-	}
-	_ = resp.Body.Close()
-
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("POST /sessions without cookie status = %d, want 403 Forbidden", resp.StatusCode)
-	}
-}
-
-func TestCSRFToken_RenderedInPage(t *testing.T) {
-	key := []byte("secret-session-signing-key-32b!!")
-	fakeSvc := &fakeSessionService{}
-	webServer, err := NewServer(fakeSvc, nil, nil, ServerOptions{
-		RequireSignIn: true,
-		SessionKey:    key,
-		KubeClient:    setupFakeKubeClient(t),
-		Namespace:     session.DefaultNamespace,
-	})
+func TestCrossOriginProtection(t *testing.T) {
+	svc := &fakeSessionService{}
+	srv, err := NewServer(svc, nil, nil, testServerOptions(t))
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
-	ts := httptest.NewServer(webServer)
-	t.Cleanup(ts.Close)
 
-	sess := auth.Session{
-		Login:   "alice",
-		Expires: time.Now().Add(time.Hour),
+	// Cross-origin non-safe requests are rejected with 403 Forbidden.
+	for _, tc := range []struct {
+		name   string
+		target string
+		body   string
+		header string
+		value  string
+	}{
+		{"sessions cross-site Sec-Fetch-Site", "https://ao.example.com/sessions", "name=alpha", "Sec-Fetch-Site", "cross-site"},
+		{"sessions cross-origin Origin", "https://ao.example.com/sessions", "name=alpha", "Origin", "https://evil.example.com"},
+		{"messages cross-site Sec-Fetch-Site", "https://ao.example.com/sessions/alpha/messages", "text=hi", "Sec-Fetch-Site", "cross-site"},
+		{"messages cross-origin Origin", "https://ao.example.com/sessions/alpha/messages", "text=hi", "Origin", "https://evil.example.com"},
+		{"rerun cross-site Sec-Fetch-Site", "https://ao.example.com/runs/20261116T100000Z-aaaa/rerun", "", "Sec-Fetch-Site", "cross-site"},
+		{"goal run cross-origin Origin", "https://ao.example.com/repos/github.com/gke-labs/auto-optimizer/goals/g/run", "", "Origin", "https://evil.example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set(tc.header, tc.value)
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403 (body=%q)", rec.Code, rec.Body.String())
+			}
+		})
 	}
-	sessVal, err := sess.Encode(key)
-	if err != nil {
-		t.Fatalf("Encode session: %v", err)
-	}
-	expectedCSRF := auth.CSRFToken(sessVal, key)
-	if expectedCSRF == "" {
-		t.Fatal("expected non-empty derived CSRF token")
+	if len(svc.startTurnCalls) != 0 {
+		t.Fatalf("startTurnCalls = %d, want 0 after cross-origin rejections", len(svc.startTurnCalls))
 	}
 
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		t.Fatalf("cookiejar.New: %v", err)
+	// Same-origin POST requests succeed without any csrf field or cookie.
+	for _, tc := range []struct {
+		name   string
+		header string
+		value  string
+	}{
+		{"same-origin Sec-Fetch-Site", "Sec-Fetch-Site", "same-origin"},
+		{"same-origin Origin", "Origin", "https://ao.example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "https://ao.example.com/sessions", strings.NewReader("name=alpha&toolset=basic"))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set(tc.header, tc.value)
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusSeeOther {
+				t.Fatalf("status = %d, want 303 (body=%q)", rec.Code, rec.Body.String())
+			}
+		})
 	}
-	u, _ := url.Parse(ts.URL)
-	jar.SetCookies(u, []*http.Cookie{
-		{Name: auth.CookieName, Value: sessVal, Path: "/"},
+
+	// Safe GET requests are allowed and emit neither CSRF cookies nor hidden csrf inputs.
+	t.Run("GET sets no CSRF cookie or hidden input", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "https://ao.example.com/sessions", nil)
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		if cookies := rec.Result().Cookies(); len(cookies) != 0 {
+			t.Errorf("unexpected cookies on GET /sessions: %+v", cookies)
+		}
+		if strings.Contains(rec.Body.String(), `name="csrf"`) {
+			t.Errorf("rendered page unexpectedly contains hidden csrf input")
+		}
 	})
-
-	client := &http.Client{Jar: jar}
-	resp, err := client.Get(ts.URL + "/sessions")
-	if err != nil {
-		t.Fatalf("GET /sessions: %v", err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-
-	wantHidden := fmt.Sprintf(`<input type="hidden" name="csrf" value="%s">`, expectedCSRF)
-	if !strings.Contains(string(body), wantHidden) {
-		t.Errorf("expected rendered page to contain %q, got body:\n%s", wantHidden, string(body))
-	}
 }
 
 func TestCreateSessionForm(t *testing.T) {
 	ts, _ := setupTestWebServer(t, nil)
 
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		t.Fatalf("cookiejar.New: %v", err)
-	}
 	client := &http.Client{
-		Jar: jar,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
 
-	// Get cookie
-	resp, err := client.Get(ts.URL + "/")
-	if err != nil {
-		t.Fatalf("GET /: %v", err)
-	}
-	_ = resp.Body.Close()
-
 	// Post new session form
 	postResp, err := client.PostForm(ts.URL+"/sessions", url.Values{
 		"name":    {"createdsess"},
 		"toolset": {"basic"},
-		"csrf":    {testCSRFToken(t, client, ts.URL)},
 	})
 	if err != nil {
 		t.Fatalf("POST /sessions: %v", err)
@@ -1288,24 +1205,22 @@ func TestRunAgain(t *testing.T) {
 		t.Fatalf("createHeroRun failed: %v", err)
 	}
 
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		t.Fatalf("cookiejar.New: %v", err)
-	}
 	client := &http.Client{
-		Jar: jar,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
 
-	post := func(c *http.Client, path string, token string) (*http.Response, string) {
+	post := func(c *http.Client, path string, secFetchSite string) (*http.Response, string) {
 		t.Helper()
-		var body io.Reader
-		if token != "" {
-			body = strings.NewReader(url.Values{"csrf": {token}}.Encode())
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+path, nil)
+		if err != nil {
+			t.Fatalf("NewRequest POST %s: %v", path, err)
 		}
-		resp, err := c.Post(ts.URL+path, "application/x-www-form-urlencoded", body)
+		if secFetchSite != "" {
+			req.Header.Set("Sec-Fetch-Site", secFetchSite)
+		}
+		resp, err := c.Do(req)
 		if err != nil {
 			t.Fatalf("POST %s: %v", path, err)
 		}
@@ -1314,12 +1229,12 @@ func TestRunAgain(t *testing.T) {
 		return resp, string(b)
 	}
 
-	// 1. Refuses without a valid CSRF token
-	if resp, _ := post(&http.Client{}, "/runs/"+failedRunID+"/rerun", ""); resp.StatusCode != http.StatusForbidden {
+	// 1. Refuses cross-origin POST
+	if resp, _ := post(client, "/runs/"+failedRunID+"/rerun", "cross-site"); resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403 Forbidden", resp.StatusCode)
 	}
 
-	// 2. Establish CSRF cookie via GET /runs/<runID> and check "Run again" button
+	// 2. GET /runs/<runID> renders "Run again" button
 	getResp, err := client.Get(ts.URL + "/runs/" + failedRunID)
 	if err != nil {
 		t.Fatalf("GET /runs: %v", err)
@@ -1335,15 +1250,14 @@ func TestRunAgain(t *testing.T) {
 	if !strings.Contains(string(getBody), "Run again") {
 		t.Errorf("expected finished run page to contain 'Run again' button, got:\n%s", string(getBody))
 	}
-	tok := testCSRFToken(t, client, ts.URL)
 
 	// 3. POST to the run's own URL /runs/<id> is not accepted (returns 404)
-	if resp, _ := post(client, "/runs/"+failedRunID, tok); resp.StatusCode != http.StatusNotFound {
+	if resp, _ := post(client, "/runs/"+failedRunID, "same-origin"); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("POST /runs/<id> status = %d, want 404 Not Found", resp.StatusCode)
 	}
 
 	// 4. Successfully starts a run for the failed goal
-	postResp, _ := post(client, "/runs/"+failedRunID+"/rerun", tok)
+	postResp, _ := post(client, "/runs/"+failedRunID+"/rerun", "same-origin")
 	if postResp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("POST /runs/<id>/rerun status = %d, want 303 See Other", postResp.StatusCode)
 	}
@@ -1373,7 +1287,7 @@ func TestRunAgain(t *testing.T) {
 	}
 
 	// 5. Refuses while run is in progress
-	activeResp, activeBody := post(client, "/runs/"+newRunID+"/rerun", tok)
+	activeResp, activeBody := post(client, "/runs/"+newRunID+"/rerun", "same-origin")
 	if activeResp.StatusCode != http.StatusConflict {
 		t.Fatalf("POST active run status = %d, want 409 Conflict", activeResp.StatusCode)
 	}
@@ -1409,7 +1323,7 @@ func TestRunAgain(t *testing.T) {
 	if err := createHeroRun(ctx, fakeClient, missingRun, repo.URL); err != nil {
 		t.Fatalf("createHeroRun failed: %v", err)
 	}
-	missingResp, missingBody := post(client, "/runs/"+missingGoalRunID+"/rerun", tok)
+	missingResp, missingBody := post(client, "/runs/"+missingGoalRunID+"/rerun", "same-origin")
 	if missingResp.StatusCode != http.StatusConflict {
 		t.Fatalf("POST missing goal status = %d, want 409 Conflict", missingResp.StatusCode)
 	}
@@ -1427,9 +1341,7 @@ func TestRunAgain(t *testing.T) {
 	}
 	tsErr := httptest.NewServer(errServer)
 	t.Cleanup(tsErr.Close)
-	errClient := tsErr.Client()
-	errClient.Jar = jar
-	errResp, err := errClient.Post(tsErr.URL+"/runs/"+failedRunID+"/rerun", "application/x-www-form-urlencoded", strings.NewReader(url.Values{"csrf": {tok}}.Encode()))
+	errResp, err := tsErr.Client().Post(tsErr.URL+"/runs/"+failedRunID+"/rerun", "application/x-www-form-urlencoded", nil)
 	if err != nil {
 		t.Fatalf("POST with error starter: %v", err)
 	}
@@ -1507,9 +1419,7 @@ func TestRunAgain_Actor(t *testing.T) {
 	}
 
 	// 1. Signed-in user passes authenticated login
-	req := httptest.NewRequest(http.MethodPost, "/runs/"+runID+"/rerun", strings.NewReader(url.Values{"csrf": {"valid-csrf"}}.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.AddCookie(&http.Cookie{Name: csrfCookieName, Value: "valid-csrf"})
+	req := httptest.NewRequest(http.MethodPost, "/runs/"+runID+"/rerun", nil)
 	req = req.WithContext(auth.WithUser(req.Context(), "octocat"))
 	rec := httptest.NewRecorder()
 
@@ -1526,9 +1436,7 @@ func TestRunAgain_Actor(t *testing.T) {
 	}
 
 	// 2. Unauthenticated user passes anonymous
-	reqAnon := httptest.NewRequest(http.MethodPost, "/runs/"+runID+"/rerun", strings.NewReader(url.Values{"csrf": {"valid-csrf"}}.Encode()))
-	reqAnon.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	reqAnon.AddCookie(&http.Cookie{Name: csrfCookieName, Value: "valid-csrf"})
+	reqAnon := httptest.NewRequest(http.MethodPost, "/runs/"+runID+"/rerun", nil)
 	recAnon := httptest.NewRecorder()
 
 	srv.ServeHTTP(recAnon, reqAnon)
@@ -1574,15 +1482,10 @@ func TestTriggerGoalRun(t *testing.T) {
 	}
 
 	goalPath := "/repos/github.com/gke-labs/auto-optimizer/goals/fresh-goal/run"
-	post := func(path, csrf, user string) *httptest.ResponseRecorder {
-		var body io.Reader
-		if csrf != "" {
-			body = strings.NewReader(url.Values{"csrf": {csrf}}.Encode())
-		}
-		req := httptest.NewRequest(http.MethodPost, path, body)
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		if csrf != "" {
-			req.AddCookie(&http.Cookie{Name: csrfCookieName, Value: csrf})
+	post := func(path, secFetchSite, user string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		if secFetchSite != "" {
+			req.Header.Set("Sec-Fetch-Site", secFetchSite)
 		}
 		if user != "" {
 			req = req.WithContext(auth.WithUser(req.Context(), user))
@@ -1592,13 +1495,13 @@ func TestTriggerGoalRun(t *testing.T) {
 		return rec
 	}
 
-	// Missing CSRF returns 403
-	if rec := post(goalPath, "", ""); rec.Code != http.StatusForbidden {
-		t.Fatalf("missing CSRF status = %d, want 403", rec.Code)
+	// Cross-origin POST returns 403
+	if rec := post(goalPath, "cross-site", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin status = %d, want 403", rec.Code)
 	}
 
 	// Valid POST triggers run and redirects 303 to the new run page
-	rec := post(goalPath, "valid-csrf", "octocat")
+	rec := post(goalPath, "same-origin", "octocat")
 	if rec.Code != http.StatusSeeOther {
 		t.Fatalf("POST goal run status = %d, want 303", rec.Code)
 	}
@@ -1612,7 +1515,7 @@ func TestTriggerGoalRun(t *testing.T) {
 	// Conflict errors re-render repo page with 409 Conflict and ActionError banner
 	for _, conflictErr := range []error{run.ErrActiveRun, run.ErrOpenPullRequest, run.ErrGoalNotFound} {
 		starter.err = conflictErr
-		rec := post(goalPath, "valid-csrf", "")
+		rec := post(goalPath, "same-origin", "")
 		if rec.Code != http.StatusConflict {
 			t.Fatalf("conflict (%v) status = %d, want 409", conflictErr, rec.Code)
 		}
@@ -1624,13 +1527,13 @@ func TestTriggerGoalRun(t *testing.T) {
 
 	// Non-conflict error returns 500
 	starter.err = errors.New("boom")
-	if rec := post(goalPath, "valid-csrf", ""); rec.Code != http.StatusInternalServerError {
+	if rec := post(goalPath, "same-origin", ""); rec.Code != http.StatusInternalServerError {
 		t.Fatalf("internal error status = %d, want 500", rec.Code)
 	}
 
 	// Unknown repo returns 404
 	starter.err = nil
-	if rec := post("/repos/github.com/missing/repo/goals/fresh-goal/run", "valid-csrf", ""); rec.Code != http.StatusNotFound {
+	if rec := post("/repos/github.com/missing/repo/goals/fresh-goal/run", "same-origin", ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("missing repo status = %d, want 404", rec.Code)
 	}
 }
@@ -1638,7 +1541,6 @@ func TestTriggerGoalRun(t *testing.T) {
 func TestNewServer_Validation(t *testing.T) {
 	fakeSvc := &fakeSessionService{}
 	fakeClient := setupFakeKubeClient(t)
-	validKey := []byte("12345678901234567890123456789012") // 32 bytes
 
 	if _, err := NewServer(fakeSvc, nil, nil, ServerOptions{Namespace: session.DefaultNamespace}); err == nil {
 		t.Error("expected error when KubeClient is missing")
@@ -1646,163 +1548,9 @@ func TestNewServer_Validation(t *testing.T) {
 	if _, err := NewServer(fakeSvc, nil, nil, ServerOptions{KubeClient: fakeClient}); err == nil {
 		t.Error("expected error when Namespace is missing")
 	}
-	if _, err := NewServer(fakeSvc, nil, nil, ServerOptions{KubeClient: fakeClient, Namespace: session.DefaultNamespace, RequireSignIn: true}); err == nil {
-		t.Error("expected error when RequireSignIn is true and SessionKey is missing")
+	if _, err := NewServer(fakeSvc, nil, nil, ServerOptions{KubeClient: fakeClient, Namespace: session.DefaultNamespace}); err != nil {
+		t.Errorf("unexpected error with valid options: %v", err)
 	}
-	if _, err := NewServer(fakeSvc, nil, nil, ServerOptions{KubeClient: fakeClient, Namespace: session.DefaultNamespace, RequireSignIn: true, SessionKey: []byte("too-short")}); err == nil {
-		t.Error("expected error when RequireSignIn is true and SessionKey is shorter than MinKeyLength")
-	}
-	if _, err := NewServer(fakeSvc, nil, nil, ServerOptions{KubeClient: fakeClient, Namespace: session.DefaultNamespace, RequireSignIn: true, SessionKey: validKey}); err != nil {
-		t.Errorf("unexpected error with valid key: %v", err)
-	}
-	if _, err := NewServer(fakeSvc, nil, nil, ServerOptions{KubeClient: fakeClient, Namespace: session.DefaultNamespace, RequireSignIn: false}); err != nil {
-		t.Errorf("unexpected error when RequireSignIn is false: %v", err)
-	}
-	if _, err := NewServer(fakeSvc, nil, nil, ServerOptions{KubeClient: fakeClient, Namespace: session.DefaultNamespace, RequireSignIn: false, SessionKey: []byte("short")}); err != nil {
-		t.Errorf("unexpected error when RequireSignIn is false with short key: %v", err)
-	}
-}
-
-func TestCSRFValidation(t *testing.T) {
-	t.Run("insecure_no_auth", func(t *testing.T) {
-		ts, _ := setupTestWebServer(t, nil)
-		jar, _ := cookiejar.New(nil)
-		client := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-
-		getResp, err := client.Get(ts.URL + "/sessions")
-		if err != nil {
-			t.Fatalf("GET /sessions: %v", err)
-		}
-		body, _ := io.ReadAll(getResp.Body)
-		_ = getResp.Body.Close()
-
-		tok := testCSRFToken(t, client, ts.URL)
-		if want := fmt.Sprintf(`<input type="hidden" name="csrf" value="%s">`, tok); !strings.Contains(string(body), want) {
-			t.Errorf("expected page to render %q, got:\n%s", want, string(body))
-		}
-
-		post := func(csrf string) int {
-			vals := url.Values{"name": {"sess1"}, "toolset": {"basic"}}
-			if csrf != "" {
-				vals.Set("csrf", csrf)
-			}
-			resp, err := client.PostForm(ts.URL+"/sessions", vals)
-			if err != nil {
-				t.Fatalf("POST /sessions: %v", err)
-			}
-			_ = resp.Body.Close()
-			return resp.StatusCode
-		}
-
-		if got := post(""); got != http.StatusForbidden {
-			t.Errorf("POST with no csrf status = %d, want 403", got)
-		}
-		if got := post("wrong-token"); got != http.StatusForbidden {
-			t.Errorf("POST with wrong csrf status = %d, want 403", got)
-		}
-		if got := post(tok); got != http.StatusSeeOther {
-			t.Errorf("POST with correct csrf status = %d, want 303", got)
-		}
-	})
-
-	t.Run("sign_in_on", func(t *testing.T) {
-		key := []byte("secret-session-signing-key-32b!!")
-		webServer, err := NewServer(&fakeSessionService{}, nil, nil, ServerOptions{
-			RequireSignIn: true,
-			SessionKey:    key,
-			KubeClient:    setupFakeKubeClient(t),
-			Namespace:     session.DefaultNamespace,
-		})
-		if err != nil {
-			t.Fatalf("NewServer: %v", err)
-		}
-		ts := httptest.NewServer(webServer)
-		t.Cleanup(ts.Close)
-
-		sess := auth.Session{Login: "alice", Expires: time.Now().Add(time.Hour)}
-		sessVal, err := sess.Encode(key)
-		if err != nil {
-			t.Fatalf("Encode: %v", err)
-		}
-		correctCSRF := auth.CSRFToken(sessVal, key)
-
-		jar, _ := cookiejar.New(nil)
-		u, _ := url.Parse(ts.URL)
-		jar.SetCookies(u, []*http.Cookie{{Name: auth.CookieName, Value: sessVal, Path: "/"}})
-		client := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-
-		post := func(csrf string) int {
-			vals := url.Values{"name": {"sess2"}, "toolset": {"basic"}}
-			if csrf != "" {
-				vals.Set("csrf", csrf)
-			}
-			resp, err := client.PostForm(ts.URL+"/sessions", vals)
-			if err != nil {
-				t.Fatalf("POST /sessions: %v", err)
-			}
-			_ = resp.Body.Close()
-			return resp.StatusCode
-		}
-
-		if got := post(""); got != http.StatusForbidden {
-			t.Errorf("POST with no csrf status = %d, want 403", got)
-		}
-		if got := post("wrong-token"); got != http.StatusForbidden {
-			t.Errorf("POST with wrong csrf status = %d, want 403", got)
-		}
-		if got := post(correctCSRF); got != http.StatusSeeOther {
-			t.Errorf("POST with correct csrf status = %d, want 303", got)
-		}
-	})
-
-	t.Run("sign_in_off_with_session_key", func(t *testing.T) {
-		key := []byte("secret-session-signing-key-32b!!")
-		webServer, err := NewServer(&fakeSessionService{}, nil, nil, ServerOptions{
-			RequireSignIn: false,
-			SessionKey:    key,
-			KubeClient:    setupFakeKubeClient(t),
-			Namespace:     session.DefaultNamespace,
-		})
-		if err != nil {
-			t.Fatalf("NewServer: %v", err)
-		}
-		ts := httptest.NewServer(webServer)
-		t.Cleanup(ts.Close)
-
-		jar, _ := cookiejar.New(nil)
-		client := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-
-		resp, err := client.Get(ts.URL + "/")
-		if err != nil {
-			t.Fatalf("GET /: %v", err)
-		}
-		_ = resp.Body.Close()
-
-		browserTok := testCSRFToken(t, client, ts.URL)
-
-		sess := auth.Session{Login: "alice", Expires: time.Now().Add(time.Hour)}
-		sessVal, _ := sess.Encode(key)
-		signInCSRF := auth.CSRFToken(sessVal, key)
-
-		u, _ := url.Parse(ts.URL)
-		jar.SetCookies(u, []*http.Cookie{{Name: auth.CookieName, Value: sessVal, Path: "/"}})
-
-		post := func(csrf string) int {
-			resp, err := client.PostForm(ts.URL+"/sessions", url.Values{"name": {"sess3"}, "toolset": {"basic"}, "csrf": {csrf}})
-			if err != nil {
-				t.Fatalf("POST /sessions: %v", err)
-			}
-			_ = resp.Body.Close()
-			return resp.StatusCode
-		}
-
-		if got := post(signInCSRF); got != http.StatusForbidden {
-			t.Errorf("POST with sign-in CSRF token when sign-in is off status = %d, want 403", got)
-		}
-		if got := post(browserTok); got != http.StatusSeeOther {
-			t.Errorf("POST with browser cookie token status = %d, want 303", got)
-		}
-	})
 }
 
 func TestPostMessage_AppendsEvent(t *testing.T) {
@@ -1852,9 +1600,8 @@ func TestPostMessage_AppendsEvent(t *testing.T) {
 
 	secretBody := "super secret instruction that must not leak"
 	post := func(user, sess, text string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/sessions/"+sess+"/messages", strings.NewReader(url.Values{"text": {text}, "csrf": {"csrf-val"}}.Encode()))
+		req := httptest.NewRequest(http.MethodPost, "/sessions/"+sess+"/messages", strings.NewReader(url.Values{"text": {text}}.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.AddCookie(&http.Cookie{Name: csrfCookieName, Value: "csrf-val"})
 		if user != "" {
 			req = req.WithContext(auth.WithUser(req.Context(), user))
 		}
@@ -1958,9 +1705,8 @@ func TestPostMessage_RunNotWorking_Returns409Conflict(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/sessions/"+sessionID+"/messages", strings.NewReader(url.Values{"text": {"please optimize this"}, "csrf": {"csrf-val"}}.Encode()))
+	req := httptest.NewRequest(http.MethodPost, "/sessions/"+sessionID+"/messages", strings.NewReader(url.Values{"text": {"please optimize this"}}.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.AddCookie(&http.Cookie{Name: csrfCookieName, Value: "csrf-val"})
 	rec := httptest.NewRecorder()
 	webServer.ServeHTTP(rec, req)
 
@@ -1982,9 +1728,8 @@ func TestPostMessage_GetSessionDetailError_Returns500(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/sessions/"+sessionID+"/messages", strings.NewReader(url.Values{"text": {"hello"}, "csrf": {"csrf-val"}}.Encode()))
+	req := httptest.NewRequest(http.MethodPost, "/sessions/"+sessionID+"/messages", strings.NewReader(url.Values{"text": {"hello"}}.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.AddCookie(&http.Cookie{Name: csrfCookieName, Value: "csrf-val"})
 	rec := httptest.NewRecorder()
 	webServer.ServeHTTP(rec, req)
 
@@ -2055,9 +1800,8 @@ func TestPostMessage_RunSession_DeliversThroughOrchestrator(t *testing.T) {
 	}
 
 	// Post message to the run's session
-	req := httptest.NewRequest(http.MethodPost, "/sessions/"+sessionID+"/messages", strings.NewReader(url.Values{"text": {"please optimize this"}, "csrf": {"csrf-val"}}.Encode()))
+	req := httptest.NewRequest(http.MethodPost, "/sessions/"+sessionID+"/messages", strings.NewReader(url.Values{"text": {"please optimize this"}}.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.AddCookie(&http.Cookie{Name: csrfCookieName, Value: "csrf-val"})
 	rec := httptest.NewRecorder()
 	webServer.ServeHTTP(rec, req)
 

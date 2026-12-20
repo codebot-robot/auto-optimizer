@@ -148,26 +148,6 @@ func Decode(key []byte, value string, now time.Time) (Session, error) {
 	return sess, nil
 }
 
-// CSRFToken derives a hex-encoded anti-forgery token from sessionValue and key.
-// It returns an empty string when sessionValue or key is empty.
-//
-// CSRFToken computes an HMAC-SHA256 over a domain-separation prefix and
-// sessionValue using key. This OWASP signed double-submit pattern lets the
-// server verify form submissions without storing per-session token state.
-// Cross-site pages cannot read the [CookieName] cookie or learn key, so they
-// cannot forge a valid token.
-// Because HMAC is one-way and incorporates sessionValue, a token neither
-// reveals key nor transfers to another session.
-func CSRFToken(sessionValue string, key []byte) string {
-	if sessionValue == "" || len(key) == 0 {
-		return ""
-	}
-	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte("csrf\x00"))
-	mac.Write([]byte(sessionValue))
-	return hex.EncodeToString(mac.Sum(nil))
-}
-
 // UserFromContext extracts the authenticated user's login name stored in ctx by
 // [WithUser].
 // It reports false when ctx is nil or holds no non-empty login.

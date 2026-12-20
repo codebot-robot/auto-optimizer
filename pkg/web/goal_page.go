@@ -70,5 +70,5 @@ func RenderGoalPage(ctx context.Context, w http.ResponseWriter, data GoalPageDat
 	}
 	populateUser(ctx, &data.User)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	return executePageTemplate(ctx, goalPageTmpl(), w, data)
+	return goalPageTmpl().Execute(w, data)
 }
