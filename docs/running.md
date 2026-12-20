@@ -204,10 +204,13 @@ Sign in with an authorized GitHub account.
 The web UI requires GitHub OAuth authentication and limits sign-in to users listed in `AO_GITHUB_ALLOWED_USERS`.
 Local kind clusters run with `--insecure-no-auth`.
 The run page displays run details, the session tree, the phase timeline of state events, and the frozen goal definition.
+Verification events in the phase timeline show an expandable output tail and a **Full log** link.
+The control plane saves combined verification stdout and stderr up to 10 MiB under the run state directory and serves it from that link.
 Follow any session link from the run page to inspect its transcript and tool executions.
 
 You will see several event kinds in the run event log:
 
+- `verify_passed`: the candidate passed the verification command.
 - `verify_failed`: the candidate failed the verification command or the command timed out. During `Selecting`, this ends the run in `VerifyFailed`. During `Working`, inline verification returns the error to the agent so it can fix and retry.
 - `no_changes`: the agent made no git commits against the base commit.
 - `refused`: the agent modified forbidden files under `.goals/`.
@@ -234,5 +237,5 @@ Keep current system limits in mind when running goals.
 - Without a Service Portal Controller configured, sandboxes have the cluster's default network egress and hold no credentials. When `--portal-controller-addr` is configured, sandboxes are intercepted by service-portals in per-node NRI mode and bound to an egress allowlist before execution begins. Configure allowed egress with `--sandbox-egress-hosts`, which accepts bare host names (for HTTPS on port 443) or `http://name` / `http://name:port` for cleartext HTTP (such as an in-cluster git server). Each entry must be a valid DNS name pattern; IP addresses are not accepted.
 - The harness records `budget.maxCostUSD` in run records, but it does not enforce monetary limits yet. Enforce bounds by setting `--max-turns` on the server and `budget.maxDuration` in each goal.
 - Sandboxes default to an `emptyDir` volume for the workspace, so deleting the Sandbox removes the workspace. Set `--workspace-storage-class` or `AO_WORKSPACE_STORAGE_CLASS` to a StorageClass such as `objectfs-exclusive-local` from gke-labs/in-cluster-storage to enable persistent workspaces. Use `--workspace-size` or `AO_WORKSPACE_SIZE` to change the `10Gi` default claim size. With persistent workspaces enabled, the orchestrator provisions one PersistentVolumeClaim per goal and reuses it across runs so workspace files outside `/workspace/repo` survive sandbox deletion.
-- `kube-apiserver` stores `HeroRun`, `Session`, and `SessionMessage` custom resources. Bulk state such as repository metadata, transcripts, and event logs lives on the ReadWriteOnce PersistentVolumeClaim named `ao-state`, which is bound to one zone.
+- `kube-apiserver` stores `HeroRun`, `Session`, and `SessionMessage` custom resources. Bulk state such as repository metadata, transcripts, verification logs, and event logs lives on the ReadWriteOnce PersistentVolumeClaim named `ao-state`, which is bound to one zone.
 - The deployment runs exactly one replica. Shared storage such as ObjectFS (epic #33) is what allows more than one replica.
