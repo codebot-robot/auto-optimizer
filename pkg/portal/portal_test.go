@@ -23,6 +23,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"os"
@@ -35,8 +36,10 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/spf13/pflag"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"k8s.io/apimachinery/pkg/types"
 
 	portalsv1 "github.com/gke-labs/service-portals/pkg/portals/v1"
@@ -74,17 +77,22 @@ func generateTestCertificate(t *testing.T, ip net.IP) (certPEM, keyPEM []byte) {
 
 type fakeBindServer struct {
 	portalsv1.UnimplementedPodBindServiceServer
-	mu         sync.Mutex
-	lastPodUID string
-	lastToken  string
-	lastWait   bool
-	resp       *portalsv1.BindResponse
-	err        error
+	mu           sync.Mutex
+	calls        int
+	lastPodUID   string
+	lastToken    string
+	lastWait     bool
+	hasDeadline  bool
+	lastDeadline time.Time
+	resp         *portalsv1.BindResponse
+	err          error
+	enteredCh    chan struct{}
+	blockCh      chan struct{}
 }
 
 func (s *fakeBindServer) Bind(ctx context.Context, req *portalsv1.PodPolicy) (*portalsv1.BindResponse, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.calls++
 	if md, ok := metadata.FromIncomingContext(ctx); ok {
 		if auth := md.Get("authorization"); len(auth) > 0 {
 			s.lastToken = auth[0]
@@ -92,10 +100,28 @@ func (s *fakeBindServer) Bind(ctx context.Context, req *portalsv1.PodPolicy) (*p
 	}
 	s.lastPodUID = req.GetPodUid()
 	s.lastWait = req.GetWait()
-	if s.err != nil {
-		return nil, s.err
+	s.lastDeadline, s.hasDeadline = ctx.Deadline()
+	enteredCh, blockCh, resp, err := s.enteredCh, s.blockCh, s.resp, s.err
+	s.mu.Unlock()
+
+	if enteredCh != nil {
+		select {
+		case <-enteredCh:
+		default:
+			close(enteredCh)
+		}
 	}
-	return s.resp, nil
+	if blockCh != nil {
+		select {
+		case <-blockCh:
+		case <-ctx.Done():
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
 func TestOptions_Defaults(t *testing.T) {
@@ -656,6 +682,108 @@ func TestBinder_GRPC(t *testing.T) {
 		err = badTokenClient.Bind(context.Background(), testPodUID, policy)
 		if err == nil {
 			t.Fatal("expected error for missing token file, got nil")
+		}
+	})
+
+	t.Run("enforces default timeout and preserves earlier caller deadline", func(t *testing.T) {
+		fakeServer.mu.Lock()
+		fakeServer.resp = &portalsv1.BindResponse{
+			PodUid: string(testPodUID),
+			Bound:  true,
+			Status: portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_ACCEPTED,
+		}
+		fakeServer.err = nil
+		fakeServer.mu.Unlock()
+
+		for _, tc := range []struct {
+			name          string
+			callerTimeout time.Duration
+			wantTimeout   time.Duration
+		}{
+			{"no caller deadline", 0, DefaultBindTimeout},
+			{"longer caller deadline capped", 2 * DefaultBindTimeout, DefaultBindTimeout},
+			{"shorter caller deadline preserved", 5 * time.Second, 5 * time.Second},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				if tc.callerTimeout > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.callerTimeout)
+					defer cancel()
+				}
+				before := time.Now()
+				if err := client.Bind(ctx, testPodUID, policy); err != nil {
+					t.Fatalf("Bind: %v", err)
+				}
+				fakeServer.mu.Lock()
+				hasDeadline, deadline := fakeServer.hasDeadline, fakeServer.lastDeadline
+				fakeServer.mu.Unlock()
+				if !hasDeadline {
+					t.Fatal("server observed no deadline")
+				}
+				if d := deadline.Sub(before); d <= tc.wantTimeout-2*time.Second || d > tc.wantTimeout+time.Second {
+					t.Errorf("server deadline offset = %v, want near %v", d, tc.wantTimeout)
+				}
+			})
+		}
+	})
+
+	t.Run("stalled server honors caller cancellation and deadline", func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		defer close(release)
+
+		fakeServer.mu.Lock()
+		fakeServer.enteredCh, fakeServer.blockCh, fakeServer.err = entered, release, nil
+		fakeServer.mu.Unlock()
+		defer func() {
+			fakeServer.mu.Lock()
+			fakeServer.enteredCh, fakeServer.blockCh = nil, nil
+			fakeServer.mu.Unlock()
+		}()
+
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() { errCh <- client.Bind(cancelCtx, testPodUID, policy) }()
+		<-entered
+		cancel()
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Errorf("Bind after cancel = %v, want context.Canceled", err)
+		}
+
+		timeoutCtx, timeoutCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer timeoutCancel()
+		if err := client.Bind(timeoutCtx, testPodUID, policy); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Bind after deadline = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("fails fast on canceled context and wraps server DeadlineExceeded", func(t *testing.T) {
+		fakeServer.mu.Lock()
+		callsBefore := fakeServer.calls
+		fakeServer.mu.Unlock()
+
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := client.Bind(canceledCtx, testPodUID, policy); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Bind with canceled ctx = %v, want context.Canceled", err)
+		}
+
+		fakeServer.mu.Lock()
+		callsAfter := fakeServer.calls
+		fakeServer.err = status.Error(codes.DeadlineExceeded, "node agent timed out")
+		fakeServer.mu.Unlock()
+		defer func() {
+			fakeServer.mu.Lock()
+			fakeServer.err = nil
+			fakeServer.mu.Unlock()
+		}()
+		if callsAfter != callsBefore {
+			t.Errorf("server called %d times for pre-canceled context, want 0", callsAfter-callsBefore)
+		}
+
+		err := client.Bind(t.Context(), testPodUID, policy)
+		if !errors.Is(err, context.DeadlineExceeded) || status.Code(err) != codes.DeadlineExceeded {
+			t.Errorf("Bind for server DeadlineExceeded = %v (code %v), want DeadlineExceeded", err, status.Code(err))
 		}
 	})
 }
