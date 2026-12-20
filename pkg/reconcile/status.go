@@ -29,123 +29,116 @@ import (
 // DefaultDetachedTimeout bounds UpdateStatusDetached when timeout <= 0.
 const DefaultDetachedTimeout = 10 * time.Second
 
-// UpdateStatus fetches obj from c, applies mutate, and updates the status
-// subresource when mutate returns true and obj changed. It retries on
-// optimistic concurrency conflicts and skips the write when mutate returns false.
-func UpdateStatus[T client.Object](ctx context.Context, c client.Client, obj T, mutate func(T) bool) error {
+func clone[T client.Object](obj T) T { return obj.DeepCopyObject().(T) }
+
+// UpdateStatus fetches a fresh copy of obj, runs mutate, and writes status when
+// mutate returns true and the whole object changed. It retries on conflicts,
+// never mutates obj, and returns the resulting copy.
+func UpdateStatus[T client.Object](ctx context.Context, c client.Client, obj T, mutate func(T) bool) (res T, err error) {
 	if mutate == nil {
-		return nil
+		return clone(obj), nil
 	}
 	key := client.ObjectKeyFromObject(obj)
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := c.Get(ctx, key, obj); err != nil {
+		cur := clone(obj)
+		if err := c.Get(ctx, key, cur); err != nil {
 			return err
 		}
-		before := obj.DeepCopyObject()
-		if !mutate(obj) || equality.Semantic.DeepEqual(before, obj) {
+		before := clone(cur)
+		if !mutate(cur) || equality.Semantic.DeepEqual(before, cur) {
+			res = before
 			return nil
 		}
-		return c.Status().Update(ctx, obj)
+		if err := c.Status().Update(ctx, cur); err != nil {
+			return err
+		}
+		res = cur
+		return nil
 	})
+	return res, err
 }
 
-// UpdateStatusDetached runs UpdateStatus with a context detached from caller
-// cancellation and bounded by timeout.
-func UpdateStatusDetached[T client.Object](ctx context.Context, c client.Client, obj T, timeout time.Duration, mutate func(T) bool) error {
+// UpdateStatusDetached runs UpdateStatus detached from caller cancellation and
+// bounded by timeout.
+func UpdateStatusDetached[T client.Object](ctx context.Context, c client.Client, obj T, timeout time.Duration, mutate func(T) bool) (T, error) {
 	if timeout <= 0 {
 		timeout = DefaultDetachedTimeout
 	}
-	detachedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	detached, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
-	return UpdateStatus(detachedCtx, c, obj, mutate)
+	return UpdateStatus(detached, c, obj, mutate)
 }
 
-// StatusOp accumulates best-effort status mutations during a reconcile and
-// persists them in a single Status().Update call on Flush.
+// StatusOp accumulates status mutations during a reconcile and writes them in
+// one Status().Update call on Flush.
 type StatusOp[T client.Object] struct {
-	client          client.Client
-	obj             T
-	persisted       T
-	mutations       []func(T)
-	guard           func(T) bool
-	beforeWrite     func(T)
-	noConflictRetry bool
+	Guard           func(T) bool // Precondition checked against the last persisted object.
+	BeforeWrite     func(T)      // Hook run on a candidate copy before write when the object changed.
+	NoConflictRetry bool         // Disables conflict retries on Flush.
+
+	client         client.Client
+	obj, persisted T
+	mutations      []func(T)
 }
 
-// NewStatusOp creates a StatusOp tracking status changes relative to obj.
+// NewStatusOp creates a StatusOp working on deep copies of obj.
 func NewStatusOp[T client.Object](c client.Client, obj T) *StatusOp[T] {
-	return &StatusOp[T]{client: c, obj: obj, persisted: obj.DeepCopyObject().(T)}
+	return &StatusOp[T]{client: c, obj: clone(obj), persisted: clone(obj)}
 }
 
-// Object returns the working object tracked by op.
+// Object returns the working copy tracked by op. Flush only replays and retries
+// changes recorded with Mutate, not direct edits to Object().
 func (op *StatusOp[T]) Object() T { return op.obj }
 
-// WithGuard sets a precondition checked against the last persisted object
-// before mutating or writing status.
-func (op *StatusOp[T]) WithGuard(fn func(T) bool) *StatusOp[T] { op.guard = fn; return op }
-
-// WithBeforeWrite sets a hook run right before Status().Update only after op
-// confirms that status changed, such as bumping ObservedAt.
-func (op *StatusOp[T]) WithBeforeWrite(fn func(T)) *StatusOp[T] { op.beforeWrite = fn; return op }
-
-// WithoutConflictRetry disables conflict retries on Flush so stale objects
-// return Kubernetes conflict errors directly.
-func (op *StatusOp[T]) WithoutConflictRetry() *StatusOp[T] { op.noConflictRetry = true; return op }
-
-// Mutate applies fn to the working object and records it for replay on conflict.
+// Mutate applies fn to the working copy and records it for replay on conflict.
 func (op *StatusOp[T]) Mutate(fn func(T)) {
-	if fn == nil || (op.guard != nil && !op.guard(op.persisted)) {
-		return
+	if fn != nil && (op.Guard == nil || op.Guard(op.persisted)) {
+		fn(op.obj)
+		op.mutations = append(op.mutations, fn)
 	}
-	fn(op.obj)
-	op.mutations = append(op.mutations, fn)
 }
 
-// Flush writes pending status changes in one Status().Update call. It returns
-// true if it wrote an update and false when status was unchanged or the guard
-// rejected the write.
-func (op *StatusOp[T]) Flush(ctx context.Context) (bool, error) {
-	if equality.Semantic.DeepEqual(op.persisted, op.obj) || (op.guard != nil && !op.guard(op.persisted)) {
+// Flush writes pending changes in one Status().Update call, skipping writes
+// when the whole object equals the last persisted snapshot or Guard returns
+// false. On conflict, it replays Mutate calls unless NoConflictRetry is set.
+func (op *StatusOp[T]) Flush(ctx context.Context) (updated bool, err error) {
+	if equality.Semantic.DeepEqual(op.persisted, op.obj) || (op.Guard != nil && !op.Guard(op.persisted)) {
 		op.mutations = nil
 		return false, nil
 	}
-	key := client.ObjectKeyFromObject(op.obj)
-	attempt, updated := 0, false
-	shouldRetry := func(err error) bool {
-		return !op.noConflictRetry && len(op.mutations) > 0 && k8serrors.IsConflict(err)
-	}
-	err := retry.OnError(retry.DefaultRetry, shouldRetry, func() error {
+	key, attempt := client.ObjectKeyFromObject(op.obj), 0
+	canRetry := func(err error) bool { return !op.NoConflictRetry && len(op.mutations) > 0 && k8serrors.IsConflict(err) }
+	err = retry.OnError(retry.DefaultRetry, canRetry, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		cand := clone(op.obj)
 		if attempt > 0 {
-			if err := op.client.Get(ctx, key, op.obj); err != nil {
+			if err := op.client.Get(ctx, key, cand); err != nil {
 				return err
 			}
-			before := op.obj.DeepCopyObject().(T)
-			if op.guard != nil && !op.guard(op.obj) {
-				op.persisted, op.mutations = before, nil
-				return nil
+			before := clone(cand)
+			if op.Guard == nil || op.Guard(cand) {
+				for _, fn := range op.mutations {
+					fn(cand)
+				}
 			}
-			for _, fn := range op.mutations {
-				fn(op.obj)
-			}
-			if equality.Semantic.DeepEqual(before, op.obj) {
-				op.persisted, op.mutations = before, nil
+			if equality.Semantic.DeepEqual(before, cand) {
+				op.obj, op.persisted, op.mutations = before, clone(before), nil
 				return nil
 			}
 		}
 		attempt++
-		if op.beforeWrite != nil {
-			op.beforeWrite(op.obj)
+		if op.BeforeWrite != nil {
+			op.BeforeWrite(cand)
 		}
-		if err := op.client.Status().Update(ctx, op.obj); err != nil {
+		if err := op.client.Status().Update(ctx, cand); err != nil {
 			return err
 		}
-		op.persisted, op.mutations, updated = op.obj.DeepCopyObject().(T), nil, true
+		op.obj, op.persisted, op.mutations, updated = cand, clone(cand), nil, true
 		return nil
 	})
 	return updated, err

@@ -29,155 +29,113 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
-var podKey = client.ObjectKey{Namespace: "default", Name: "p1"}
-
-func newCountingClient(phase corev1.PodPhase, hooks interceptor.Funcs) (client.Client, *atomic.Int32) {
-	var updates atomic.Int32
-	orig := hooks.SubResourceUpdate
-	hooks.SubResourceUpdate = func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-		updates.Add(1)
-		if orig != nil {
-			return orig(ctx, c, sub, obj, opts...)
-		}
-		return c.SubResource(sub).Update(ctx, obj, opts...)
-	}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: podKey.Name, Namespace: podKey.Namespace}, Status: corev1.PodStatus{Phase: phase}}
-	return fake.NewClientBuilder().WithStatusSubresource(&corev1.Pod{}).WithObjects(pod).WithInterceptorFuncs(hooks).Build(), &updates
-}
-
-func getPod(t *testing.T, c client.Client) corev1.Pod {
+func newFake(t *testing.T, phase corev1.PodPhase) (client.Client, *atomic.Int32, *corev1.Pod) {
 	t.Helper()
-	var pod corev1.Pod
-	if err := c.Get(t.Context(), podKey, &pod); err != nil {
+	var writes atomic.Int32
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default"}, Status: corev1.PodStatus{Phase: phase}}
+	c := fake.NewClientBuilder().WithStatusSubresource(&corev1.Pod{}).WithObjects(pod).WithInterceptorFuncs(interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			writes.Add(1)
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	}).Build()
+	var loaded corev1.Pod
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(pod), &loaded); err != nil {
 		t.Fatal(err)
 	}
-	return pod
+	return c, &writes, &loaded
 }
 
-func TestStatusOpCoalesceMidFlushAndSkipUnchanged(t *testing.T) {
+func TestStatusOp(t *testing.T) {
 	ctx := t.Context()
-	c, updates := newCountingClient(corev1.PodPending, interceptor.Funcs{})
-	pod := getPod(t, c)
-
-	var beforeWrites int
-	op := NewStatusOp(c, &pod).WithBeforeWrite(func(p *corev1.Pod) {
-		beforeWrites++
-		now := metav1.NewTime(time.Unix(1700000000, 0).UTC())
-		p.Status.StartTime = &now
-	})
+	c, writes, pod := newFake(t, corev1.PodPending)
+	t1, t2 := metav1.NewTime(time.Unix(1700000000, 0).UTC()), metav1.NewTime(time.Unix(1700000060, 0).UTC())
+	op := NewStatusOp(c, pod)
+	op.BeforeWrite = func(p *corev1.Pod) { p.Status.StartTime = &t1 }
 
 	op.Mutate(func(p *corev1.Pod) { p.Status.Phase = corev1.PodPending })
-	if updated, err := op.Flush(ctx); err != nil || updated || updates.Load() != 0 || beforeWrites != 0 {
-		t.Fatalf("unchanged flush: updated=%v err=%v updates=%d beforeWrites=%d", updated, err, updates.Load(), beforeWrites)
+	if ok, err := op.Flush(ctx); err != nil || ok || writes.Load() != 0 || op.Object().Status.StartTime != nil {
+		t.Fatalf("unchanged: ok=%v err=%v writes=%d", ok, err, writes.Load())
 	}
-
 	op.Mutate(func(p *corev1.Pod) { p.Status.Phase = corev1.PodRunning })
-	if updated, err := op.Flush(ctx); err != nil || !updated || updates.Load() != 1 {
-		t.Fatalf("mid-reconcile flush: updated=%v err=%v updates=%d", updated, err, updates.Load())
+	if ok, err := op.Flush(ctx); err != nil || !ok || writes.Load() != 1 || pod.Status.Phase != corev1.PodPending {
+		t.Fatalf("mid flush: ok=%v err=%v writes=%d", ok, err, writes.Load())
 	}
-
 	op.Mutate(func(p *corev1.Pod) { p.Status.Reason = "Done" })
-	op.Mutate(func(p *corev1.Pod) { p.Status.Message = "finished" })
-	if updates.Load() != 1 {
-		t.Fatalf("expected no write before flush, got %d", updates.Load())
+	op.Mutate(func(p *corev1.Pod) { p.Status.Message = "ok" })
+	if ok, err := op.Flush(ctx); err != nil || !ok || writes.Load() != 2 {
+		t.Fatalf("coalesce: ok=%v err=%v writes=%d", ok, err, writes.Load())
 	}
-	if updated, err := op.Flush(ctx); err != nil || !updated || updates.Load() != 2 {
-		t.Fatalf("final flush: updated=%v err=%v updates=%d", updated, err, updates.Load())
+	if ok, err := op.Flush(ctx); err != nil || ok || writes.Load() != 2 {
+		t.Fatalf("repeat: ok=%v err=%v writes=%d", ok, err, writes.Load())
 	}
-	if updated, err := op.Flush(ctx); err != nil || updated || updates.Load() != 2 {
-		t.Fatalf("repeat flush should skip: updated=%v err=%v updates=%d", updated, err, updates.Load())
-	}
-	if stored := getPod(t, c); stored.Status.Phase != corev1.PodRunning || stored.Status.Reason != "Done" || stored.Status.Message != "finished" || stored.Status.StartTime == nil {
-		t.Fatalf("unexpected persisted status: %+v", stored.Status)
-	}
-}
 
-func TestStatusOpConflictRetryAndGuard(t *testing.T) {
-	ctx := t.Context()
-	c, updates := newCountingClient(corev1.PodRunning, interceptor.Funcs{})
-	stale, concurrent := getPod(t, c), getPod(t, c)
-	concurrent.Status.HostIP = "10.0.0.1"
-	if err := c.Status().Update(ctx, &concurrent); err != nil {
+	stale := op.Object()
+	if _, err := UpdateStatus(ctx, c, stale, func(p *corev1.Pod) bool { p.Status.HostIP = "10.0.0.1"; return true }); err != nil {
 		t.Fatal(err)
 	}
-	updates.Store(0)
-
+	writes.Store(0)
 	notDone := func(p *corev1.Pod) bool { return p.Status.Phase != corev1.PodSucceeded }
-	op := NewStatusOp(c, &stale).WithGuard(notDone)
+	op = NewStatusOp(c, stale)
+	op.Guard = notDone
 	op.Mutate(func(p *corev1.Pod) { p.Status.Message = "retried" })
-	if updated, err := op.Flush(ctx); err != nil || !updated || updates.Load() != 2 || stale.Status.HostIP != "10.0.0.1" || stale.Status.Message != "retried" {
-		t.Fatalf("conflict retry: updated=%v err=%v updates=%d status=%+v", updated, err, updates.Load(), stale.Status)
+	if ok, err := op.Flush(ctx); err != nil || !ok || writes.Load() != 2 || op.Object().Status.HostIP != "10.0.0.1" || op.Object().Status.Message != "retried" {
+		t.Fatalf("retry: ok=%v err=%v writes=%d status=%+v", ok, err, writes.Load(), op.Object().Status)
 	}
 
-	stale2, concurrent := getPod(t, c), getPod(t, c)
-	concurrent.Status.Phase = corev1.PodSucceeded
-	if err := c.Status().Update(ctx, &concurrent); err != nil {
+	stale = op.Object()
+	if _, err := UpdateStatus(ctx, c, stale, func(p *corev1.Pod) bool { p.Status.Phase = corev1.PodSucceeded; return true }); err != nil {
 		t.Fatal(err)
 	}
-
-	noRetry := NewStatusOp(c, stale2.DeepCopy()).WithoutConflictRetry()
+	noRetry := NewStatusOp(c, stale)
+	noRetry.NoConflictRetry, noRetry.BeforeWrite = true, func(p *corev1.Pod) { p.Status.StartTime = &t2 }
 	noRetry.Mutate(func(p *corev1.Pod) { p.Status.Message = "stale" })
-	if _, err := noRetry.Flush(ctx); !k8serrors.IsConflict(err) {
-		t.Fatalf("expected conflict without retry, got %v", err)
+	if _, err := noRetry.Flush(ctx); !k8serrors.IsConflict(err) || !noRetry.Object().Status.StartTime.Equal(&t1) {
+		t.Fatalf("no-retry: err=%v start=%v", err, noRetry.Object().Status.StartTime)
 	}
-
-	guarded := NewStatusOp(c, &stale2).WithGuard(notDone)
+	guarded := NewStatusOp(c, stale)
+	guarded.Guard = notDone
 	guarded.Mutate(func(p *corev1.Pod) { p.Status.Message = "skip" })
-	if updated, err := guarded.Flush(ctx); err != nil || updated || stale2.Status.Phase != corev1.PodSucceeded || stale2.Status.Message == "skip" {
-		t.Fatalf("guarded conflict skip: updated=%v err=%v status=%+v", updated, err, stale2.Status)
+	if ok, err := guarded.Flush(ctx); err != nil || ok || guarded.Object().Status.Phase != corev1.PodSucceeded || guarded.Object().Status.Message == "skip" {
+		t.Fatalf("guarded: ok=%v err=%v status=%+v", ok, err, guarded.Object().Status)
 	}
 }
 
-func TestUpdateStatusCheckpointConflictAndDetachedTimeout(t *testing.T) {
-	c, updates := newCountingClient(corev1.PodRunning, interceptor.Funcs{})
-	target := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: podKey.Name, Namespace: podKey.Namespace}}
-
-	if err := UpdateStatus(t.Context(), c, target, func(*corev1.Pod) bool { return false }); err != nil || updates.Load() != 0 {
-		t.Fatalf("precondition skip: err=%v updates=%d", err, updates.Load())
+func TestUpdateStatus(t *testing.T) {
+	ctx := t.Context()
+	c, writes, in := newFake(t, corev1.PodRunning)
+	if _, err := UpdateStatus(ctx, c, in, func(*corev1.Pod) bool { return false }); err != nil || writes.Load() != 0 {
+		t.Fatalf("skip: err=%v writes=%d", err, writes.Load())
 	}
-
-	// Simulate a concurrent write on the first attempt to exercise conflict retry.
 	var injected bool
-	if err := UpdateStatus(t.Context(), c, target, func(p *corev1.Pod) bool {
+	got, err := UpdateStatus(ctx, c, in, func(p *corev1.Pod) bool {
 		if !injected {
 			injected = true
-			other := getPod(t, c)
+			other := clone(p)
 			other.Status.HostIP = "10.0.0.2"
-			if err := c.Status().Update(t.Context(), &other); err != nil {
+			if err := c.Status().Update(ctx, other); err != nil {
 				t.Fatal(err)
 			}
 		}
 		p.Status.Reason = "Checkpointed"
 		return true
-	}); err != nil || target.Status.HostIP != "10.0.0.2" || target.Status.Reason != "Checkpointed" {
-		t.Fatalf("UpdateStatus conflict retry: err=%v status=%+v", err, target.Status)
-	}
-
-	canceledCtx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if err := UpdateStatus(canceledCtx, c, target, func(p *corev1.Pod) bool {
-		p.Status.Message = "canceled"
-		return true
-	}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected Canceled on UpdateStatus, got %v", err)
-	}
-	if err := UpdateStatusDetached(canceledCtx, c, target, time.Second, func(p *corev1.Pod) bool {
-		p.Status.Message = "detached"
-		return true
-	}); err != nil || target.Status.Message != "detached" {
-		t.Fatalf("UpdateStatusDetached on canceled ctx: err=%v status=%+v", err, target.Status)
-	}
-
-	slowClient, _ := newCountingClient(corev1.PodRunning, interceptor.Funcs{
-		Get: func(ctx context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
-			<-ctx.Done()
-			return ctx.Err()
-		},
 	})
-	if err := UpdateStatusDetached(canceledCtx, slowClient, target, 20*time.Millisecond, func(p *corev1.Pod) bool {
-		p.Status.Message = "late"
-		return true
-	}); !errors.Is(err, context.DeadlineExceeded) {
+	if err != nil || got.Status.HostIP != "10.0.0.2" || got.Status.Reason != "Checkpointed" || in.Status.Reason != "" {
+		t.Fatalf("retry: err=%v got=%+v in=%+v", err, got.Status, in.Status)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := UpdateStatus(canceled, c, in, func(p *corev1.Pod) bool { p.Status.Message = "x"; return true }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected Canceled, got %v", err)
+	}
+	if got, err = UpdateStatusDetached(canceled, c, in, time.Second, func(p *corev1.Pod) bool { p.Status.Message = "detached"; return true }); err != nil || got.Status.Message != "detached" || in.Status.Message != "" {
+		t.Fatalf("detached: err=%v got=%+v in=%+v", err, got.Status, in.Status)
+	}
+	slow := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}}).Build()
+	if _, err := UpdateStatusDetached(canceled, slow, in, 20*time.Millisecond, func(*corev1.Pod) bool { return true }); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded, got %v", err)
 	}
 }
