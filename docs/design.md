@@ -187,13 +187,16 @@ Tools split across the sandbox boundary:
   requests, pausing a session with `wait`, ending a session with `finish`, and
   managing child sessions.
 
-Run-scoped sessions manage pull requests through four control-plane tools:
+Run-scoped sessions manage pull requests through five control-plane tools:
 
 - **`open_pull_request`** runs inline in the control plane. It verifies the
   candidate, exports committed changes from the sandbox while rejecting
   disallowed edits under `.goals/`, pushes the run branch, opens or reuses the
   pull request, and returns the pull request number and URL without ending the
   session.
+- **`list_pull_requests`** lists recent pull requests in the repository as
+  compact summaries with state and merged status, optionally filtered by state,
+  head branch prefix, and limit.
 - **`get_pull_request`** reads pull request metadata, top-level comments,
   inline review comments, reviews, and CI check runs.
 - **`update_pull_request`** verifies follow-up commits, exports them from the
