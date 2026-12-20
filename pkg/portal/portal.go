@@ -29,15 +29,23 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/pflag"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"k8s.io/apimachinery/pkg/types"
 
 	portalsv1 "github.com/gke-labs/service-portals/pkg/portals/v1"
 )
+
+// DefaultBindTimeout bounds how long a single [Client.Bind] RPC waits for the
+// Service Portal Controller when the caller's context carries no earlier
+// deadline.
+const DefaultBindTimeout = 30 * time.Second
 
 // DefaultEgressHosts lists the default hostnames that sandbox pods can reach
 // over HTTPS when an operator does not specify custom egress hosts.
@@ -188,17 +196,25 @@ func (c *Client) Close() error {
 }
 
 // Bind applies policy to the sandbox pod with the given podUID and waits for
-// the Service Portal Controller to accept it. It reads [Options.TokenFile] on
-// every call so projected service account token rotations take effect without
-// recreating the client. Bind returns an error when the controller refuses the
-// policy or leaves the bind pending.
+// the Service Portal Controller to accept it. It bounds each RPC with
+// [DefaultBindTimeout] while honoring any earlier deadline or cancellation on
+// ctx. It reads [Options.TokenFile] on every call so projected service account
+// token rotations take effect without recreating the client. Bind returns an
+// error when the controller refuses the policy or leaves the bind pending.
 func (c *Client) Bind(ctx context.Context, podUID types.UID, policy *portalsv1.EgressPolicy) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("bind aborted before RPC: %w", err)
+	}
+
 	tokenBytes, err := os.ReadFile(c.tokenFile)
 	if err != nil {
 		return fmt.Errorf("reading token file: %w", err)
 	}
 	token := strings.TrimSpace(string(tokenBytes))
-	callCtx := metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
+
+	callCtx, cancel := context.WithTimeout(ctx, DefaultBindTimeout)
+	defer cancel()
+	callCtx = metadata.AppendToOutgoingContext(callCtx, "authorization", "Bearer "+token)
 
 	resp, err := c.client.Bind(callCtx, &portalsv1.PodPolicy{
 		PodUid: string(podUID),
@@ -206,6 +222,12 @@ func (c *Client) Bind(ctx context.Context, podUID types.UID, policy *portalsv1.E
 		Wait:   true,
 	})
 	if err != nil {
+		if ctxErr := callCtx.Err(); ctxErr != nil {
+			return fmt.Errorf("bind RPC failed: %w: %w", ctxErr, err)
+		}
+		if status.Code(err) == codes.DeadlineExceeded {
+			return fmt.Errorf("bind RPC failed: %w: %w", context.DeadlineExceeded, err)
+		}
 		return fmt.Errorf("bind RPC failed: %w", err)
 	}
 	if resp == nil {
