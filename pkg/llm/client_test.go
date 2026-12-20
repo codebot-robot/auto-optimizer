@@ -22,10 +22,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gke-labs/auto-optimizer/pkg/scoped"
+	"github.com/go-logr/logr/funcr"
 	"golang.org/x/oauth2"
 )
 
@@ -47,6 +51,133 @@ func (f *fakeTokenSource) Token() (*oauth2.Token, error) {
 		AccessToken: f.tokens[idx],
 		Expiry:      time.Now().Add(time.Hour),
 	}, nil
+}
+
+func contextWithLogCapture(t *testing.T) (context.Context, func() string) {
+	t.Helper()
+	var mu sync.Mutex
+	var buf strings.Builder
+	logger := funcr.New(func(_, args string) {
+		mu.Lock()
+		buf.WriteString(args)
+		mu.Unlock()
+	}, funcr.Options{Verbosity: 2})
+	return scoped.WithLog(t.Context(), logger), func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.String()
+	}
+}
+
+func TestNewClientBaseURLValidation(t *testing.T) {
+	secrets := []string{"urluser", "urlsecret", "tokonly"}
+	badURLs := []string{
+		"https://urluser:urlsecret@api.example.com/v1",
+		"https://tokonly@api.example.com/v1",
+		"https://@api.example.com/v1",
+		"https:urluser:urlsecret@api.example.com/v1",
+		"http://urluser:urlsecret@api.example.com:badport/v1",
+		"https://api.example.com/v1?key=urlsecret",
+		"https://api.example.com/v1#urlsecret",
+		"ftp://api.example.com/v1",
+		"https:///v1",
+	}
+	for _, raw := range badURLs {
+		_, err := NewClient(raw, "test-key")
+		if err == nil {
+			t.Errorf("NewClient(%q) expected error, got nil", raw)
+			continue
+		}
+		for _, secret := range secrets {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("NewClient(%q) error leaked secret %q: %v", raw, secret, err)
+			}
+		}
+	}
+
+	for _, tc := range []struct{ raw, want string }{
+		{"", "https://generativelanguage.googleapis.com/v1beta/openai"},
+		{"http://localhost:8080/v1/", "http://localhost:8080/v1"},
+		{"http://llm-proxy.default.svc.cluster.local:8000/openai", "http://llm-proxy.default.svc.cluster.local:8000/openai"},
+	} {
+		c, err := NewClient(tc.raw, "test-key")
+		if err != nil {
+			t.Fatalf("NewClient(%q): %v", tc.raw, err)
+		}
+		if c.baseURL != tc.want {
+			t.Errorf("NewClient(%q).baseURL = %q, want %q", tc.raw, c.baseURL, tc.want)
+		}
+	}
+}
+
+func TestClientFormattingAndLogging(t *testing.T) {
+	const (
+		apiKeySecret = "sk-super-secret-api-key"
+		oauthSecret  = "ya29-super-secret-oauth-token"
+		cleanURL     = "https://api.example.com/v1"
+	)
+
+	apiKeyClient, err := NewClient(cleanURL, apiKeySecret)
+	if err != nil {
+		t.Fatalf("NewClient(apiKey): %v", err)
+	}
+	tokenClient, err := NewClient(cleanURL, "", WithTokenSource(&fakeTokenSource{tokens: []string{oauthSecret}}))
+	if err != nil {
+		t.Fatalf("NewClient(tokenSource): %v", err)
+	}
+
+	secrets := []string{apiKeySecret, oauthSecret}
+	for _, client := range []*Client{apiKeyClient, tokenClient} {
+		jsonBytes, err := json.Marshal(client)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		ctx, readLogs := contextWithLogCapture(t)
+		scoped.Log(ctx).Info("configured llm client", "client", client)
+
+		for label, got := range map[string]string{
+			"String":     client.String(),
+			"GoString":   client.GoString(),
+			"%s":         fmt.Sprintf("%s", client),
+			"%v":         fmt.Sprintf("%v", client),
+			"%+v":        fmt.Sprintf("%+v", client),
+			"%#v":        fmt.Sprintf("%#v", client),
+			"json":       string(jsonBytes),
+			"MarshalLog": fmt.Sprint(client.MarshalLog()),
+			"log":        readLogs(),
+		} {
+			for _, secret := range secrets {
+				if strings.Contains(got, secret) {
+					t.Errorf("%s leaked secret %q: %s", label, secret, got)
+				}
+			}
+			if label != "json" && !strings.Contains(got, cleanURL) {
+				t.Errorf("%s = %q, missing clean URL %q", label, got, cleanURL)
+			}
+		}
+	}
+
+	var nilClient *Client
+	if got := nilClient.String(); got != "<nil>" {
+		t.Errorf("String() = %q, want %q", got, "<nil>")
+	}
+	if got := nilClient.GoString(); got != "(*llm.Client)(nil)" {
+		t.Errorf("GoString() = %q, want %q", got, "(*llm.Client)(nil)")
+	}
+	if got := nilClient.MarshalLog(); got != nil {
+		t.Errorf("MarshalLog() = %#v, want nil", got)
+	}
+	if got := fmt.Sprintf("%s %v %+v %#v", nilClient, nilClient, nilClient, nilClient); got != "<nil> <nil> <nil> (*llm.Client)(nil)" {
+		t.Errorf("fmt.Sprintf(nil) = %q", got)
+	}
+	if jsonBytes, err := json.Marshal(nilClient); err != nil || string(jsonBytes) != "null" {
+		t.Errorf("json.Marshal(nil) = (%q, %v), want (null, nil)", string(jsonBytes), err)
+	}
+	ctx, readLogs := contextWithLogCapture(t)
+	scoped.Log(ctx).Info("nil llm client", "client", nilClient)
+	if got := readLogs(); strings.Contains(got, "PANIC") {
+		t.Errorf("logging nil client panicked: %s", got)
+	}
 }
 
 func TestVertexBaseURL(t *testing.T) {
