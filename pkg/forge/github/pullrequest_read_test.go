@@ -308,3 +308,58 @@ func TestGetPullRequest_CheckRunAnnotationsStatusHandling(t *testing.T) {
 		})
 	}
 }
+
+func TestListCheckRuns(t *testing.T) {
+	var annotationRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-RateLimit-Remaining", "4900")
+		if strings.Contains(r.URL.Path, "/annotations") {
+			annotationRequests.Add(1)
+		}
+		switch r.URL.RequestURI() {
+		case "/repos/testowner/testrepo/commits/deadbeef/check-runs?per_page=100":
+			fmt.Fprintln(w, `{"check_runs": [
+				{"id": 1, "name": "ap-lint", "status": "completed", "conclusion": "success", "html_url": "https://github.com/testowner/testrepo/runs/1", "output": {"annotations_count": 3}}
+			]}`)
+		case "/repos/testowner/testrepo/commits/forbidden/check-runs?per_page=100":
+			http.Error(w, "forbidden", http.StatusForbidden)
+		case "/repos/testowner/testrepo/commits/missing/check-runs?per_page=100":
+			http.Error(w, "not found", http.StatusNotFound)
+		case "/repos/testowner/testrepo/commits/servererr/check-runs?per_page=100":
+			http.Error(w, "boom", http.StatusInternalServerError)
+		default:
+			http.Error(w, "unexpected URI: "+r.URL.RequestURI(), http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()))
+	got, err := client.ListCheckRuns(t.Context(), "https://github.com/testowner/testrepo", "deadbeef")
+	if err != nil {
+		t.Fatalf("ListCheckRuns: %v", err)
+	}
+	want := []forge.CheckRun{{
+		Name:            "ap-lint",
+		Status:          "completed",
+		Conclusion:      "success",
+		DetailsURL:      "https://github.com/testowner/testrepo/runs/1",
+		AnnotationCount: 3,
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ListCheckRuns = %+v, want %+v", got, want)
+	}
+	if annotationRequests.Load() != 0 {
+		t.Errorf("ListCheckRuns made %d annotation requests, want 0", annotationRequests.Load())
+	}
+
+	for _, sha := range []string{"", "forbidden", "missing"} {
+		checks, err := client.ListCheckRuns(t.Context(), "https://github.com/testowner/testrepo", sha)
+		if err != nil || len(checks) != 0 {
+			t.Errorf("ListCheckRuns(%q) = (%+v, %v), want empty slice and nil error", sha, checks, err)
+		}
+	}
+	if _, err := client.ListCheckRuns(t.Context(), "https://github.com/testowner/testrepo", "servererr"); err == nil {
+		t.Error("ListCheckRuns(servererr) succeeded, want error")
+	}
+}

@@ -35,6 +35,7 @@ type FakeForge struct {
 	openPullRequestError          error
 	listPullRequestsError         error
 	getPullRequestError           error
+	listCheckRunsError            error
 	createPullRequestCommentError error
 	updatePullRequestError        error
 }

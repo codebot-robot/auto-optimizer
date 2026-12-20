@@ -28,6 +28,7 @@ import (
 )
 
 var _ forge.PullRequestReader = (*Forge)(nil)
+var _ forge.CheckRunLister = (*Forge)(nil)
 
 func (f *Forge) getJSON(ctx context.Context, repoURL, endpoint string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -137,41 +138,75 @@ func (f *Forge) GetPullRequest(ctx context.Context, repoURL string, number int) 
 	}
 
 	if ghPR.Head.SHA != "" {
-		var ghChecks githubCheckRunsResponse
-		checksURL := fmt.Sprintf("%s/commits/%s/check-runs?per_page=100", base, url.PathEscape(ghPR.Head.SHA))
-		if err := f.getJSON(ctx, repoURL, checksURL, &ghChecks); err != nil {
-			var statusErr *httpStatusError
-			if errors.As(err, &statusErr) && (statusErr.statusCode == http.StatusForbidden || statusErr.statusCode == http.StatusNotFound) {
-				scoped.Log(ctx).V(1).Info("skipping pull request check runs",
-					"repo", repoURL, "number", number, "status", statusErr.statusCode)
-			} else {
-				return nil, err
+		ghChecks, err := f.fetchCheckRuns(ctx, repoURL, base, ghPR.Head.SHA)
+		if err != nil {
+			return nil, err
+		}
+		for _, cr := range ghChecks {
+			check := checkRunFromGitHub(cr)
+			if cr.Output.AnnotationsCount > 0 && cr.ID > 0 {
+				annotations, err := f.fetchCheckRunAnnotations(ctx, repoURL, base, number, cr.ID)
+				if err != nil {
+					return nil, err
+				}
+				check.Annotations = annotations
 			}
-		} else {
-			for _, cr := range ghChecks.CheckRuns {
-				detailsURL := cr.DetailsURL
-				if detailsURL == "" {
-					detailsURL = cr.HTMLURL
-				}
-				check := forge.CheckRun{
-					Name:       cr.Name,
-					Status:     cr.Status,
-					Conclusion: cr.Conclusion,
-					DetailsURL: detailsURL,
-				}
-				if cr.Output.AnnotationsCount > 0 && cr.ID > 0 {
-					annotations, err := f.fetchCheckRunAnnotations(ctx, repoURL, base, number, cr.ID)
-					if err != nil {
-						return nil, err
-					}
-					check.Annotations = annotations
-				}
-				details.Checks = append(details.Checks, check)
-			}
+			details.Checks = append(details.Checks, check)
 		}
 	}
 
 	return details, nil
+}
+
+// ListCheckRuns lists CI check run summaries for commitSHA on GitHub without
+// fetching individual annotation bodies.
+func (f *Forge) ListCheckRuns(ctx context.Context, repoURL, commitSHA string) ([]forge.CheckRun, error) {
+	if commitSHA == "" {
+		return nil, nil
+	}
+	owner, name, err := parseRepo(repoURL)
+	if err != nil {
+		return nil, err
+	}
+	base := f.baseURL + repoPath(owner, name)
+	ghChecks, err := f.fetchCheckRuns(ctx, repoURL, base, commitSHA)
+	if err != nil {
+		return nil, err
+	}
+	checks := make([]forge.CheckRun, 0, len(ghChecks))
+	for _, cr := range ghChecks {
+		checks = append(checks, checkRunFromGitHub(cr))
+	}
+	return checks, nil
+}
+
+func (f *Forge) fetchCheckRuns(ctx context.Context, repoURL, base, commitSHA string) ([]githubCheckRun, error) {
+	var ghChecks githubCheckRunsResponse
+	checksURL := fmt.Sprintf("%s/commits/%s/check-runs?per_page=100", base, url.PathEscape(commitSHA))
+	if err := f.getJSON(ctx, repoURL, checksURL, &ghChecks); err != nil {
+		var statusErr *httpStatusError
+		if errors.As(err, &statusErr) && (statusErr.statusCode == http.StatusForbidden || statusErr.statusCode == http.StatusNotFound) {
+			scoped.Log(ctx).V(1).Info("skipping commit check runs",
+				"repo", repoURL, "sha", commitSHA, "status", statusErr.statusCode)
+			return nil, nil
+		}
+		return nil, err
+	}
+	return ghChecks.CheckRuns, nil
+}
+
+func checkRunFromGitHub(cr githubCheckRun) forge.CheckRun {
+	detailsURL := cr.DetailsURL
+	if detailsURL == "" {
+		detailsURL = cr.HTMLURL
+	}
+	return forge.CheckRun{
+		Name:            cr.Name,
+		Status:          cr.Status,
+		Conclusion:      cr.Conclusion,
+		DetailsURL:      detailsURL,
+		AnnotationCount: cr.Output.AnnotationsCount,
+	}
 }
 
 func (f *Forge) fetchCheckRunAnnotations(ctx context.Context, repoURL, base string, number int, checkRunID int64) ([]forge.CheckRunAnnotation, error) {
@@ -239,18 +274,20 @@ type githubReview struct {
 	SubmittedAt time.Time  `json:"submitted_at"`
 }
 
+type githubCheckRun struct {
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	DetailsURL string `json:"details_url"`
+	HTMLURL    string `json:"html_url"`
+	Output     struct {
+		AnnotationsCount int `json:"annotations_count"`
+	} `json:"output"`
+}
+
 type githubCheckRunsResponse struct {
-	CheckRuns []struct {
-		ID         int64  `json:"id"`
-		Name       string `json:"name"`
-		Status     string `json:"status"`
-		Conclusion string `json:"conclusion"`
-		DetailsURL string `json:"details_url"`
-		HTMLURL    string `json:"html_url"`
-		Output     struct {
-			AnnotationsCount int `json:"annotations_count"`
-		} `json:"output"`
-	} `json:"check_runs"`
+	CheckRuns []githubCheckRun `json:"check_runs"`
 }
 
 type githubCheckRunAnnotation struct {
