@@ -40,9 +40,10 @@ const (
 )
 
 var (
-	// ErrDisallowedRedirect indicates that a redirect targets a scheme other
-	// than http or https.
-	ErrDisallowedRedirect = errors.New("disallowed redirect scheme")
+	// ErrDisallowedRedirect indicates that a redirect targets a non-HTTP(S)
+	// scheme or replays a non-GET/HEAD request across origins or on an
+	// HTTPS-to-HTTP downgrade.
+	ErrDisallowedRedirect = errors.New("disallowed redirect")
 
 	// ErrResponseTooLarge indicates that a response body exceeded the allowed
 	// byte limit.
@@ -99,11 +100,12 @@ func ReadBody(r io.Reader, maxBytes int64) ([]byte, error) {
 }
 
 // CheckRedirect validates HTTP redirect chains. It rejects chains of 10 or
-// more redirects and rejects targets whose scheme is not http or https. It
-// strips Authorization, Proxy-Authorization, and Cookie headers whenever any
-// hop changes scheme, host, or effective port or downgrades from HTTPS to
-// HTTP. It keeps those headers stripped on later hops so bounce redirects
-// cannot re-attach them.
+// more redirects and rejects targets whose scheme is not http or https. When
+// any hop changes scheme, host, or effective port or downgrades from HTTPS to
+// HTTP, it rejects non-GET/HEAD requests with [ErrDisallowedRedirect] to
+// prevent request-body replay and strips Authorization, Proxy-Authorization,
+// and Cookie headers from GET and HEAD requests. It keeps those headers
+// stripped on later hops so bounce redirects cannot re-attach them.
 func CheckRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= maxRedirects {
 		return fmt.Errorf("stopped after %d redirects", maxRedirects)
@@ -113,7 +115,7 @@ func CheckRedirect(req *http.Request, via []*http.Request) error {
 	}
 	scheme := strings.ToLower(req.URL.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("%w %q", ErrDisallowedRedirect, req.URL.Scheme)
+		return fmt.Errorf("%w: scheme %q", ErrDisallowedRedirect, req.URL.Scheme)
 	}
 	if len(via) == 0 {
 		return nil
@@ -130,6 +132,9 @@ func CheckRedirect(req *http.Request, via []*http.Request) error {
 		}
 	}
 	if !originOK {
+		if req.Method != "" && req.Method != http.MethodGet && req.Method != http.MethodHead {
+			return fmt.Errorf("%w: %s across origin or downgrade", ErrDisallowedRedirect, req.Method)
+		}
 		req.Header.Del("Authorization")
 		req.Header.Del("Proxy-Authorization")
 		req.Header.Del("Cookie")
