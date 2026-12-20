@@ -199,7 +199,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Validate CSRF on POST requests
 	if r.Method == http.MethodPost {
-		if err := s.validateCSRF(r); err != nil {
+		if err := s.validateCSRF(w, r); err != nil {
 			s.writeFormError(r.Context(), w, err)
 			return
 		}
@@ -487,7 +487,7 @@ func (s *Server) handleGetGoal(w http.ResponseWriter, r *http.Request, host, own
 
 func (s *Server) handlePostGoalRun(w http.ResponseWriter, r *http.Request, host, owner, name, goalName string) {
 	var form struct{}
-	if err := s.parseForm(r, &form); err != nil {
+	if err := s.parseForm(w, r, &form); err != nil {
 		s.writeFormError(r.Context(), w, err)
 		return
 	}
@@ -643,7 +643,7 @@ func isConflict(err error) bool {
 
 func (s *Server) handlePostRun(w http.ResponseWriter, r *http.Request, runID string) {
 	var form struct{}
-	if err := s.parseForm(r, &form); err != nil {
+	if err := s.parseForm(w, r, &form); err != nil {
 		s.writeFormError(r.Context(), w, err)
 		return
 	}
@@ -742,7 +742,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Name    string `form:"name"`
 		Toolset string `form:"toolset"`
 	}
-	if err := s.parseForm(r, &form); err != nil {
+	if err := s.parseForm(w, r, &form); err != nil {
 		s.writeFormError(r.Context(), w, err)
 		return
 	}
@@ -779,7 +779,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request, name 
 	var form struct {
 		Text string `form:"text"`
 	}
-	if err := s.parseForm(r, &form); err != nil {
+	if err := s.parseForm(w, r, &form); err != nil {
 		s.writeFormError(r.Context(), w, err)
 		return
 	}
