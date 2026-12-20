@@ -14,6 +14,14 @@ Keep this main session context clean by launching focused child sessions with st
 
 Child sessions share /workspace and can pass context through workspace files.
 
+## Manage Context Size
+
+The harness sends context-size notifications at milestones and rotates eternal sessions when prompt tokens reach the configured ceiling. Call `get_context_size` anytime to check the current session's prompt tokens, cumulative token usage, and rotation ceiling. Call `list_sessions` to monitor context growth across the root session and its child sessions.
+
+Delegate focused workstreams to child sessions with `start_session`. Keeping heavy implementation and exploration out of the root session keeps its context small and avoids forced rotation mid-workstream.
+
+When context usage is growing, rotate voluntarily at a natural stopping point. Save durable lessons to `/workspace/MEMORY.md`, update current state and next steps in `/workspace/PLAN.md`, and call `finish` so the scheduler can start a fresh session. Rotate between workstreams when no pull request is waiting on review, because an open pull request blocks the scheduler from starting the replacement run until the pull request merges or closes.
+
 ## Pull Request Workflow
 
 Follow these steps when opening and iterating on a pull request:

@@ -74,23 +74,24 @@ const (
 
 // Options configures a Session Reconciler.
 type Options struct {
-	Client          client.Client
-	SessionStore    session.Store
-	StateStore      state.Store
-	HarnessFactory  func(toolset string) (*session.Harness, error)
-	SandboxOwnerFor func(ctx context.Context, obj *herorunv1alpha1.Session) (*session.SandboxOwner, error)
-	OpenPullRequest func(ctx context.Context, obj *herorunv1alpha1.Session, req ao.OpenPullRequestRequest) (*ao.OpenPullRequestResult, error)
-	ForgeFor        func(repoURL string) (forge.Forge, error)
-	PRPoller        *forge.PRPoller
-	PRPollInterval  time.Duration
-	DefaultToolset  string
-	DefaultMaxTurns int
-	DefaultMaxDepth int
-	MaxConcurrent   int
-	GitAuthor       string
-	VerifyTimeout   time.Duration
-	Clock           func() time.Time
-	EstimateCost    func(model string, messages []llm.Message) float64
+	Client                client.Client
+	SessionStore          session.Store
+	StateStore            state.Store
+	HarnessFactory        func(toolset string) (*session.Harness, error)
+	SandboxOwnerFor       func(ctx context.Context, obj *herorunv1alpha1.Session) (*session.SandboxOwner, error)
+	OpenPullRequest       func(ctx context.Context, obj *herorunv1alpha1.Session, req ao.OpenPullRequestRequest) (*ao.OpenPullRequestResult, error)
+	ForgeFor              func(repoURL string) (forge.Forge, error)
+	PRPoller              *forge.PRPoller
+	PRPollInterval        time.Duration
+	DefaultToolset        string
+	DefaultMaxTurns       int
+	DefaultMaxDepth       int
+	SessionRotationTokens int64
+	MaxConcurrent         int
+	GitAuthor             string
+	VerifyTimeout         time.Duration
+	Clock                 func() time.Time
+	EstimateCost          func(model string, messages []llm.Message) float64
 }
 
 type prWatchKey struct {
@@ -372,7 +373,12 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 	}
 
 	finishTool := ao.NewFinishTool()
-	extra := []tools.Tool{finishTool}
+	extra := []tools.Tool{
+		finishTool,
+		ao.NewGetContextSizeTool(func(context.Context) (ao.ContextSize, error) {
+			return r.contextSizeFor(sess), nil
+		}),
+	}
 	var prTool *ao.OpenPullRequestTool
 	if obj.Spec.AllowPullRequest {
 		prTool = ao.NewOpenPullRequestTool(ao.OpenPullRequestExpectation{Repository: obj.Spec.Repository, Branch: obj.Spec.Branch})
@@ -389,7 +395,7 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 				return r.startChildSession(toolCtx, obj, task)
 			}),
 			ao.NewListSessionsTool(func(toolCtx context.Context) ([]ao.SessionInfo, error) {
-				return r.listRunSessions(toolCtx, obj)
+				return r.listRunSessions(toolCtx, obj, sess)
 			}),
 			ao.NewSendMessageTool(func(toolCtx context.Context, recipient, message string) error {
 				return r.sendMessage(toolCtx, obj, recipient, message)
@@ -677,7 +683,20 @@ func (r *Reconciler) startChildSession(ctx context.Context, parent *herorunv1alp
 	return childName, nil
 }
 
-func (r *Reconciler) listRunSessions(ctx context.Context, obj *herorunv1alpha1.Session) ([]ao.SessionInfo, error) {
+func (r *Reconciler) contextSizeFor(sess *session.Session) ao.ContextSize {
+	usage := sess.TokenUsage()
+	info := ao.ContextSize{
+		PromptTokens:          usage.LastPromptTokens,
+		TotalPromptTokens:     usage.TotalPromptTokens,
+		TotalCompletionTokens: usage.TotalCompletionTokens,
+	}
+	if r.opts.SessionRotationTokens > 0 {
+		info.RotationTokens = r.opts.SessionRotationTokens
+	}
+	return info
+}
+
+func (r *Reconciler) listRunSessions(ctx context.Context, obj *herorunv1alpha1.Session, sess *session.Session) ([]ao.SessionInfo, error) {
 	if obj.Spec.RunID == "" {
 		return nil, errors.New("cannot call list_sessions: session belongs to no run")
 	}
@@ -701,7 +720,22 @@ func (r *Reconciler) listRunSessions(ctx context.Context, obj *herorunv1alpha1.S
 		if s.Status.Phase.IsTerminal() || s.DeletionTimestamp != nil {
 			st = "stopped"
 		}
-		result[i] = ao.SessionInfo{Name: s.Name, Parent: s.Spec.Parent, State: st}
+		promptTokens := s.Status.LastPromptTokens
+		if s.Name == obj.Name && sess != nil {
+			if live := sess.TokenUsage().LastPromptTokens; live > 0 {
+				promptTokens = live
+			}
+		}
+		info := ao.SessionInfo{
+			Name:         s.Name,
+			Parent:       s.Spec.Parent,
+			State:        st,
+			PromptTokens: promptTokens,
+		}
+		if r.opts.SessionRotationTokens > 0 {
+			info.RotationTokens = r.opts.SessionRotationTokens
+		}
+		result[i] = info
 	}
 	return result, nil
 }

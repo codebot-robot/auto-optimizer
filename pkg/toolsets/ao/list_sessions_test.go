@@ -71,8 +71,8 @@ func TestListSessionsTool_Run(t *testing.T) {
 	// 3. Successful lister returns sessions JSON
 	t.Run("successful list returns sessions JSON", func(t *testing.T) {
 		mockSessions := []SessionInfo{
-			{Name: "root-sess", Parent: "", State: "running"},
-			{Name: "child-sess", Parent: "root-sess", State: "stopped"},
+			{Name: "root-sess", Parent: "", State: "running", PromptTokens: 42000, RotationTokens: 200000},
+			{Name: "child-sess", Parent: "root-sess", State: "stopped", PromptTokens: 8500},
 		}
 		tool := NewListSessionsTool(func(_ context.Context) ([]SessionInfo, error) {
 			return mockSessions, nil
@@ -96,11 +96,14 @@ func TestListSessionsTool_Run(t *testing.T) {
 		if len(parsed) != 2 {
 			t.Fatalf("got %d sessions, want 2", len(parsed))
 		}
-		if parsed[0].Name != "root-sess" || parsed[0].Parent != "" || parsed[0].State != "running" {
-			t.Errorf("unexpected parsed[0]: %+v", parsed[0])
+		if parsed[0] != mockSessions[0] {
+			t.Errorf("unexpected parsed[0]: %+v, want %+v", parsed[0], mockSessions[0])
 		}
-		if parsed[1].Name != "child-sess" || parsed[1].Parent != "root-sess" || parsed[1].State != "stopped" {
-			t.Errorf("unexpected parsed[1]: %+v", parsed[1])
+		if parsed[1] != mockSessions[1] {
+			t.Errorf("unexpected parsed[1]: %+v, want %+v", parsed[1], mockSessions[1])
+		}
+		if strings.Count(*msg.Content, `"rotation_tokens"`) != 1 {
+			t.Errorf("expected rotation_tokens only for entry with ceiling, got %s", *msg.Content)
 		}
 	})
 
