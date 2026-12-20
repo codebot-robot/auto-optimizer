@@ -138,7 +138,7 @@ Open `http://127.0.0.1:8080/sessions` in a browser to:
 - View transcripts with tool calls and expandable tool results at `/sessions/{name}`.
 - Send messages directly to sessions from the browser form; pages auto-refresh while turns execute.
 
-The web server validates a hidden `csrf` field on POST forms against the signed session cookie when GitHub sign-in is enabled. When you run with `--insecure-no-auth`, the server validates that field against a `SameSite=Strict` cookie.
+The web server protects non-safe requests with Go's `http.CrossOriginProtection`, which rejects cross-origin browser requests using `Sec-Fetch-Site` and `Origin` headers without per-form CSRF tokens or cookies.
 
 ### Real-Model Path with Gemini
 

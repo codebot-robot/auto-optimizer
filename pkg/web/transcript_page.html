@@ -65,7 +65,6 @@
 <div class="card message-form-section">
   <h2>Send Message</h2>
   <form action="/sessions/{{.Summary.Name}}/messages" method="POST" class="message-form">
-    <input type="hidden" name="csrf" value="{{csrfToken}}">
     <div class="form-group">
       <label for="message-text">Message</label>
       <textarea id="message-text" name="text" rows="3" required placeholder="Type a message to the agent..."></textarea>

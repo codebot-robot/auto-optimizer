@@ -17,9 +17,7 @@ package web
 
 import (
 	"context"
-	"crypto/rand"
 	"embed"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -45,8 +43,6 @@ import (
 
 //go:embed static/*
 var staticFS embed.FS
-
-const csrfCookieName = "csrf_token"
 
 // contentSecurityPolicy restricts web UI pages to same-origin scripts, styles,
 // images, and fetch requests while blocking framing and base-URL hijacking.
@@ -81,25 +77,22 @@ type GoalStatusReader interface {
 
 // ServerOptions configures optional settings for Server.
 type ServerOptions struct {
-	RequireSignIn bool
-	SessionKey    []byte
-	Orchestrator  Orchestrator
-	GoalStatus    GoalStatusReader
-	KubeClient    client.Client
-	Namespace     string
+	Orchestrator Orchestrator
+	GoalStatus   GoalStatusReader
+	KubeClient   client.Client
+	Namespace    string
 }
 
 // Server handles HTTP requests for the web UI.
 type Server struct {
-	service       SessionService
-	stateStore    state.Store
-	starter       RunStarter
-	orchestrator  Orchestrator
-	goalStatus    GoalStatusReader
-	kubeClient    client.Client
-	namespace     string
-	requireSignIn bool
-	sessionKey    []byte
+	service      SessionService
+	stateStore   state.Store
+	starter      RunStarter
+	orchestrator Orchestrator
+	goalStatus   GoalStatusReader
+	kubeClient   client.Client
+	namespace    string
+	handler      http.Handler
 }
 
 // NewServer creates a new web Server backed by the given SessionService, state.Store, RunStarter, and ServerOptions.
@@ -113,21 +106,18 @@ func NewServer(service SessionService, stateStore state.Store, starter RunStarte
 	if opts.Namespace == "" {
 		return nil, errors.New("Namespace is required")
 	}
-	if opts.RequireSignIn && len(opts.SessionKey) < auth.MinKeyLength {
-		return nil, fmt.Errorf("session key must be at least %d bytes when sign-in is enabled: %w", auth.MinKeyLength, auth.ErrKeyTooShort)
-	}
 
-	return &Server{
-		service:       service,
-		stateStore:    stateStore,
-		starter:       starter,
-		orchestrator:  opts.Orchestrator,
-		goalStatus:    opts.GoalStatus,
-		kubeClient:    opts.KubeClient,
-		namespace:     opts.Namespace,
-		requireSignIn: opts.RequireSignIn,
-		sessionKey:    opts.SessionKey,
-	}, nil
+	s := &Server{
+		service:      service,
+		stateStore:   stateStore,
+		starter:      starter,
+		orchestrator: opts.Orchestrator,
+		goalStatus:   opts.GoalStatus,
+		kubeClient:   opts.KubeClient,
+		namespace:    opts.Namespace,
+	}
+	s.handler = WithSecurityHeaders(http.NewCrossOriginProtection().Handler(http.HandlerFunc(s.serveRoutes)))
+	return s, nil
 }
 
 // WithSecurityHeaders wraps next so every HTTP response carries the web UI's
@@ -158,8 +148,10 @@ func (s *Server) writeInternalError(ctx context.Context, w http.ResponseWriter, 
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	setSecurityHeaders(w)
+	s.handler.ServeHTTP(w, r)
+}
 
+func (s *Server) serveRoutes(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/healthz" && r.Method == http.MethodGet {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
@@ -177,32 +169,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		http.StripPrefix("/static/", http.FileServer(http.FS(sub))).ServeHTTP(w, r)
 		return
-	}
-
-	if s.requireSignIn {
-		if c, err := r.Cookie(auth.CookieName); err == nil && c.Value != "" {
-			// Derive the anti-forgery token; see auth.CSRFToken for safety rationale.
-			token := auth.CSRFToken(c.Value, s.sessionKey)
-			r = r.WithContext(WithCSRFToken(r.Context(), token))
-		}
-	} else {
-		var token string
-		if r.Method == http.MethodGet {
-			token = s.ensureCSRFCookie(w, r)
-		} else if c, err := r.Cookie(csrfCookieName); err == nil && c.Value != "" {
-			token = c.Value
-		}
-		if token != "" {
-			r = r.WithContext(WithCSRFToken(r.Context(), token))
-		}
-	}
-
-	// Validate CSRF on POST requests
-	if r.Method == http.MethodPost {
-		if err := s.validateCSRF(w, r); err != nil {
-			s.writeFormError(r.Context(), w, err)
-			return
-		}
 	}
 
 	switch {
@@ -259,24 +225,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		s.render404(w, r, "Page not found")
 	}
-}
-
-func (s *Server) ensureCSRFCookie(w http.ResponseWriter, r *http.Request) string {
-	if c, err := r.Cookie(csrfCookieName); err == nil && c.Value != "" {
-		return c.Value
-	}
-	tokenBytes := make([]byte, 16)
-	_, _ = rand.Read(tokenBytes)
-	token := hex.EncodeToString(tokenBytes)
-
-	http.SetCookie(w, &http.Cookie{
-		Name:     csrfCookieName,
-		Value:    token,
-		Path:     "/",
-		SameSite: http.SameSiteStrictMode,
-		HttpOnly: true,
-	})
-	return token
 }
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
@@ -486,12 +434,6 @@ func (s *Server) handleGetGoal(w http.ResponseWriter, r *http.Request, host, own
 }
 
 func (s *Server) handlePostGoalRun(w http.ResponseWriter, r *http.Request, host, owner, name, goalName string) {
-	var form struct{}
-	if err := s.parseForm(w, r, &form); err != nil {
-		s.writeFormError(r.Context(), w, err)
-		return
-	}
-
 	repo, ok := s.lookupRepo(w, r, host, owner, name)
 	if !ok {
 		return
@@ -642,12 +584,6 @@ func isConflict(err error) bool {
 }
 
 func (s *Server) handlePostRun(w http.ResponseWriter, r *http.Request, runID string) {
-	var form struct{}
-	if err := s.parseForm(w, r, &form); err != nil {
-		s.writeFormError(r.Context(), w, err)
-		return
-	}
-
 	if err := state.ValidateRunID(runID); err != nil {
 		s.render404(w, r, fmt.Sprintf("Invalid run ID %q: %v", runID, err))
 		return
@@ -742,8 +678,8 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Name    string `form:"name"`
 		Toolset string `form:"toolset"`
 	}
-	if err := s.parseForm(w, r, &form); err != nil {
-		s.writeFormError(r.Context(), w, err)
+	if err := parseForm(w, r, &form); err != nil {
+		writeFormError(r.Context(), w, err)
 		return
 	}
 
@@ -779,8 +715,8 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request, name 
 	var form struct {
 		Text string `form:"text"`
 	}
-	if err := s.parseForm(w, r, &form); err != nil {
-		s.writeFormError(r.Context(), w, err)
+	if err := parseForm(w, r, &form); err != nil {
+		writeFormError(r.Context(), w, err)
 		return
 	}
 

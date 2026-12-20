@@ -475,23 +475,18 @@ func runServe(ctx context.Context, opts serveOptions) error {
 	var httpListener net.Listener
 	var httpServer *http.Server
 	if opts.http != "" {
-		var sessionKey []byte
-		if opts.github.ClientID != "" {
-			sessionKey = []byte(os.Getenv("AO_SESSION_KEY"))
-		}
 		webHandler, err := web.NewServer(srv, stateStore, scheduler, web.ServerOptions{
-			RequireSignIn: opts.github.ClientID != "",
-			SessionKey:    sessionKey,
-			Orchestrator:  orchestrator,
-			GoalStatus:    scheduler,
-			KubeClient:    mgr.GetClient(),
-			Namespace:     opts.sandbox.Namespace,
+			Orchestrator: orchestrator,
+			GoalStatus:   scheduler,
+			KubeClient:   mgr.GetClient(),
+			Namespace:    opts.sandbox.Namespace,
 		})
 		if err != nil {
 			return fmt.Errorf("initializing web server: %w", err)
 		}
 		var handler http.Handler = webHandler
 		if opts.github.ClientID != "" {
+			sessionKey := []byte(os.Getenv("AO_SESSION_KEY"))
 			h, err := auth.NewGitHubHandler(opts.github, sessionKey, time.Now, webHandler)
 			if err != nil {
 				return fmt.Errorf("initializing auth handler: %w", err)

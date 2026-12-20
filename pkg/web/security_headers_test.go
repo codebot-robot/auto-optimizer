@@ -96,7 +96,7 @@ func TestServer_SecurityHeaders(t *testing.T) {
 		svc          *fakeSessionService
 		method       string
 		path         string
-		withCSRF     bool
+		secFetchSite string
 		form         url.Values
 		wantStatus   int
 		wantBodyPart string
@@ -108,8 +108,8 @@ func TestServer_SecurityHeaders(t *testing.T) {
 		{name: "static js", svc: &fakeSessionService{}, method: http.MethodGet, path: "/static/ui.js", wantStatus: http.StatusOK},
 		{name: "healthz", svc: &fakeSessionService{}, method: http.MethodGet, path: "/healthz", wantStatus: http.StatusOK},
 		{name: "not found", svc: &fakeSessionService{}, method: http.MethodGet, path: "/does-not-exist", wantStatus: http.StatusNotFound, checkHTML: true},
-		{name: "csrf rejected", svc: &fakeSessionService{}, method: http.MethodPost, path: "/sessions", form: url.Values{"name": {"alpha"}}, wantStatus: http.StatusForbidden},
-		{name: "post redirect", svc: &fakeSessionService{}, method: http.MethodPost, path: "/sessions", withCSRF: true, form: url.Values{"name": {"alpha"}}, wantStatus: http.StatusSeeOther},
+		{name: "cross-origin rejected", svc: &fakeSessionService{}, method: http.MethodPost, path: "/sessions", secFetchSite: "cross-site", form: url.Values{"name": {"alpha"}}, wantStatus: http.StatusForbidden},
+		{name: "post redirect", svc: &fakeSessionService{}, method: http.MethodPost, path: "/sessions", secFetchSite: "same-origin", form: url.Values{"name": {"alpha"}}, wantStatus: http.StatusSeeOther},
 		{name: "internal error", svc: &fakeSessionService{listErr: errors.New("backend failure")}, method: http.MethodGet, path: "/sessions", wantStatus: http.StatusInternalServerError},
 	}
 
@@ -125,17 +125,10 @@ func TestServer_SecurityHeaders(t *testing.T) {
 
 			var req *http.Request
 			if tc.method == http.MethodPost {
-				form := url.Values{}
-				for k, v := range tc.form {
-					form[k] = v
-				}
-				if tc.withCSRF {
-					form.Set(csrfFormField, "valid-csrf")
-				}
-				req = httptest.NewRequest(tc.method, tc.path, strings.NewReader(form.Encode()))
+				req = httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.form.Encode()))
 				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-				if tc.withCSRF {
-					req.AddCookie(&http.Cookie{Name: csrfCookieName, Value: "valid-csrf"})
+				if tc.secFetchSite != "" {
+					req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
 				}
 			} else {
 				req = httptest.NewRequest(tc.method, tc.path, nil)
@@ -185,10 +178,8 @@ func TestWithSecurityHeaders_AuthResponses(t *testing.T) {
 	defer fakeGitHub.Close()
 
 	srv, err := NewServer(&fakeSessionService{}, state.NewFileStore(t.TempDir()), nil, ServerOptions{
-		RequireSignIn: true,
-		SessionKey:    sessionKey,
-		KubeClient:    setupFakeKubeClient(t),
-		Namespace:     session.DefaultNamespace,
+		KubeClient: setupFakeKubeClient(t),
+		Namespace:  session.DefaultNamespace,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
