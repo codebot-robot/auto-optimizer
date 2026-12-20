@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -331,6 +332,138 @@ func TestConditionalRequests_304ReturnsCachedBody(t *testing.T) {
 	}
 }
 
+func TestETagCache_LRUPromotionAndEviction(t *testing.T) {
+	type repoState struct {
+		etag string
+		num  int
+	}
+	var mu sync.Mutex
+	repos := map[string]repoState{
+		"/repos/owner/r1/pulls": {etag: `"e1"`, num: 1},
+		"/repos/owner/r2/pulls": {etag: `"e2"`, num: 2},
+		"/repos/owner/r3/pulls": {etag: `"e3"`, num: 3},
+		"/repos/owner/r4/pulls": {etag: `"e4"`, num: 4},
+		"/repos/owner/r5/pulls": {etag: `"e5"`, num: 5},
+	}
+	lastINM := make(map[string]string)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		st := repos[r.URL.Path]
+		inm := r.Header.Get("If-None-Match")
+		lastINM[r.URL.Path] = inm
+		mu.Unlock()
+
+		if inm != "" && inm == st.etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", st.etag)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `[{"number": %d, "head": {"ref": "ao/g/1"}, "base": {"ref": "main"}}]`, st.num)
+	}))
+	defer server.Close()
+
+	const limit = 3
+	client := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()), WithCacheSize(limit))
+	ctx := t.Context()
+
+	fetch := func(repo string, wantNum int, wantINM string) {
+		t.Helper()
+		prs, err := client.ListPullRequests(ctx, "https://github.com/owner/"+repo, "")
+		if err != nil {
+			t.Fatalf("ListPullRequests(%s) failed: %v", repo, err)
+		}
+		if len(prs) != 1 || prs[0].Number != wantNum {
+			t.Fatalf("ListPullRequests(%s) = %v; want PR #%d", repo, prs, wantNum)
+		}
+		mu.Lock()
+		gotINM := lastINM["/repos/owner/"+repo+"/pulls"]
+		mu.Unlock()
+		if gotINM != wantINM {
+			t.Fatalf("If-None-Match for %s = %q; want %q", repo, gotINM, wantINM)
+		}
+		if got := len(client.cache.entries); got > limit || got != client.cache.order.Len() {
+			t.Fatalf("cache size = %d (list=%d); want <= %d and matching", got, client.cache.order.Len(), limit)
+		}
+	}
+
+	// Fill the cache with r1, r2, and r3.
+	fetch("r1", 1, "")
+	fetch("r2", 2, "")
+	fetch("r3", 3, "")
+
+	// Promote r1 via 304 Not Modified so r2 becomes least recently used.
+	fetch("r1", 1, `"e1"`)
+
+	// Insert r4 to evict untouched r2 while promoted r1 survives.
+	fetch("r4", 4, "")
+	fetch("r1", 1, `"e1"`)
+	fetch("r2", 2, "")
+
+	// Refresh r4 via 200 OK with a new ETag so r4 moves ahead of r1.
+	mu.Lock()
+	repos["/repos/owner/r4/pulls"] = repoState{etag: `"e4-v2"`, num: 40}
+	mu.Unlock()
+	fetch("r4", 40, `"e4"`)
+
+	// Insert r5 to evict r1 while refreshed r4 survives.
+	fetch("r5", 5, "")
+	fetch("r4", 40, `"e4-v2"`)
+	fetch("r1", 1, "")
+}
+
+func TestETagCache_SizeBoundAndDisabledCap(t *testing.T) {
+	if got := New("token").cache.maxEntries; got != defaultCacheEntries {
+		t.Fatalf("default cache cap = %d; want %d", got, defaultCacheEntries)
+	}
+
+	var calls atomic.Int32
+	var lastINM atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inm := r.Header.Get("If-None-Match")
+		lastINM.Store(inm)
+		etag := fmt.Sprintf(`"e-%s-%d"`, r.URL.Path, calls.Add(1)%2)
+		if inm != "" && inm == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `[]`)
+	}))
+	defer server.Close()
+
+	const limit = 4
+	client := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()), WithCacheSize(limit))
+	ctx := t.Context()
+
+	for i := range 20 {
+		repo := fmt.Sprintf("https://github.com/owner/repo-%d", i%7)
+		if _, err := client.ListPullRequests(ctx, repo, ""); err != nil {
+			t.Fatalf("request %d failed: %v", i, err)
+		}
+		if got := len(client.cache.entries); got > limit || got != client.cache.order.Len() {
+			t.Fatalf("after request %d: cache len=%d list=%d; want <= %d", i, got, client.cache.order.Len(), limit)
+		}
+	}
+
+	for _, capVal := range []int{0, -1} {
+		disabled := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()), WithCacheSize(capVal))
+		for range 2 {
+			if _, err := disabled.ListPullRequests(ctx, "https://github.com/owner/disabled", ""); err != nil {
+				t.Fatalf("disabled cache (%d) read failed: %v", capVal, err)
+			}
+		}
+		if got := len(disabled.cache.entries); got != 0 {
+			t.Errorf("disabled cache (%d) len = %d; want 0", capVal, got)
+		}
+		if got, _ := lastINM.Load().(string); got != "" {
+			t.Errorf("disabled cache (%d) sent If-None-Match = %q; want empty", capVal, got)
+		}
+	}
+}
+
 func TestRateLimitFloor_StopsReads(t *testing.T) {
 	var serverRequests int32
 
@@ -387,6 +520,147 @@ func TestRateLimitFloor_StopsReads(t *testing.T) {
 	if atomic.LoadInt32(&serverRequests) != 1 {
 		t.Errorf("server received %d requests; expected rate-limit floor to stop reads at 1", serverRequests)
 	}
+}
+
+func TestRateLimitFloor_ResumesAfterReset(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	reset1, reset2 := now.Add(time.Hour), now.Add(2*time.Hour)
+
+	var serverRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := serverRequests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			w.Header().Set("X-RateLimit-Remaining", "50")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset1.Unix(), 10))
+			fmt.Fprintln(w, `[]`)
+		case 2:
+			w.Header().Set("X-RateLimit-Remaining", "40")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset2.Unix(), 10))
+			fmt.Fprintln(w, `[{"number": 7, "title": "After reset 1", "head": {"ref": "ao/g/1"}, "base": {"ref": "main"}}]`)
+		default:
+			w.Header().Set("X-RateLimit-Remaining", "5000")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset2.Add(time.Hour).Unix(), 10))
+			fmt.Fprintln(w, `[{"number": 8, "title": "After reset 2", "head": {"ref": "ao/g/2"}, "base": {"ref": "main"}}]`)
+		}
+	}))
+	defer server.Close()
+
+	client := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()), WithRateLimitFloor(100), WithClock(func() time.Time { return now }))
+	ctx, repoURL := t.Context(), "https://github.com/owner/repo"
+
+	if _, err := client.ListPullRequests(ctx, repoURL, ""); err != nil {
+		t.Fatalf("initial read failed: %v", err)
+	}
+
+	// Reads before reset1 remain blocked with RateLimitFloorError.
+	now = reset1.Add(-time.Second)
+	var floorErr *forge.RateLimitFloorError
+	if _, err := client.ListPullRequests(ctx, repoURL, ""); !errors.As(err, &floorErr) || floorErr.Remaining != 50 || floorErr.Floor != 100 {
+		t.Fatalf("before reset1: err = %v; want *forge.RateLimitFloorError{50, 100}", err)
+	}
+	if got := serverRequests.Load(); got != 1 {
+		t.Fatalf("server received %d requests before reset1; want 1", got)
+	}
+
+	// Reaching reset1 clears the block and allows the next read through.
+	now = reset1
+	if prs, err := client.ListPullRequests(ctx, repoURL, ""); err != nil || len(prs) != 1 || prs[0].Number != 7 {
+		t.Fatalf("read at reset1 = (%v, %v); want PR #7", prs, err)
+	}
+
+	// Second floor hit blocks again until reset2.
+	floorErr = nil
+	if _, err := client.ListPullRequests(ctx, repoURL, ""); !errors.As(err, &floorErr) || floorErr.Remaining != 40 || floorErr.Floor != 100 {
+		t.Fatalf("before reset2: err = %v; want *forge.RateLimitFloorError{40, 100}", err)
+	}
+
+	// Advancing past reset2 resumes reads and fresh quota keeps subsequent reads open.
+	now = reset2.Add(time.Second)
+	if prs, err := client.ListPullRequests(ctx, repoURL, ""); err != nil || len(prs) != 1 || prs[0].Number != 8 {
+		t.Fatalf("read after reset2 = (%v, %v); want PR #8", prs, err)
+	}
+	if _, err := client.ListPullRequests(ctx, repoURL, ""); err != nil {
+		t.Fatalf("follow-up read with fresh quota failed: %v", err)
+	}
+	if got := serverRequests.Load(); got != 4 {
+		t.Fatalf("server received %d requests; want 4", got)
+	}
+}
+
+func TestRateLimitFloor_MissingOrMalformedResetStaysBlocked(t *testing.T) {
+	for _, tc := range []struct{ name, resetHeader string }{
+		{"missing", ""},
+		{"non-numeric", "not-a-timestamp"},
+		{"rfc3339", "2026-12-20T13:00:00Z"},
+		{"zero", "0"},
+		{"negative", "-100"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+			var serverRequests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				serverRequests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-RateLimit-Remaining", "50")
+				if tc.resetHeader != "" {
+					w.Header().Set("X-RateLimit-Reset", tc.resetHeader)
+				}
+				fmt.Fprintln(w, `[]`)
+			}))
+			defer server.Close()
+
+			client := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()), WithRateLimitFloor(100), WithClock(func() time.Time { return now }))
+			ctx, repoURL := t.Context(), "https://github.com/owner/repo"
+			if _, err := client.ListPullRequests(ctx, repoURL, ""); err != nil {
+				t.Fatalf("initial read failed: %v", err)
+			}
+
+			now = now.Add(24 * time.Hour)
+			if _, err := client.ListPullRequests(ctx, repoURL, ""); !errors.Is(err, forge.ErrRateLimitExceeded) {
+				t.Fatalf("read after 24h: err = %v; want ErrRateLimitExceeded", err)
+			}
+			if got := serverRequests.Load(); got != 1 {
+				t.Fatalf("server received %d requests; want 1", got)
+			}
+		})
+	}
+
+	t.Run("stale reset cleared when later response omits reset", func(t *testing.T) {
+		now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+		oldReset := now.Add(10 * time.Minute)
+		var serverRequests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if serverRequests.Add(1) == 1 {
+				w.Header().Set("X-RateLimit-Remaining", "500")
+				w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(oldReset.Unix(), 10))
+			} else {
+				w.Header().Set("X-RateLimit-Remaining", "50")
+			}
+			fmt.Fprintln(w, `[]`)
+		}))
+		defer server.Close()
+
+		client := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()), WithRateLimitFloor(100), WithClock(func() time.Time { return now }))
+		ctx, repoURL := t.Context(), "https://github.com/owner/repo"
+		if _, err := client.ListPullRequests(ctx, repoURL, ""); err != nil {
+			t.Fatalf("first read failed: %v", err)
+		}
+
+		// Advance past oldReset, then hit the floor without a reset header.
+		now = oldReset.Add(10 * time.Minute)
+		if _, err := client.ListPullRequests(ctx, repoURL, ""); err != nil {
+			t.Fatalf("second read failed: %v", err)
+		}
+		if _, err := client.ListPullRequests(ctx, repoURL, ""); !errors.Is(err, forge.ErrRateLimitExceeded) {
+			t.Fatalf("third read: err = %v; want ErrRateLimitExceeded", err)
+		}
+		if got := serverRequests.Load(); got != 2 {
+			t.Fatalf("server received %d requests; want 2", got)
+		}
+	})
 }
 
 func TestPushCredentials(t *testing.T) {
