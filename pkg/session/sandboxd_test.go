@@ -21,6 +21,7 @@ import (
 	cryptorand "crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net"
 	"strings"
 	"sync"
@@ -58,9 +59,28 @@ type fakeProcessServer struct {
 	startedCh       chan struct{}
 	startBlockedCh  chan struct{}
 	startBlockCh    chan struct{}
+	startReturnedCh chan struct{}
 	stdinReceivedCh chan struct{}
+	stdinStartedCh  chan struct{}
+	stdinCanceledCh chan struct{}
+	signalStartedCh chan struct{}
+	signalReleaseCh chan struct{}
+	signalDoneCh    chan struct{}
 
 	capturedMD metadata.MD
+}
+
+func (f *fakeProcessServer) closeCh(ch chan struct{}) {
+	if ch == nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	select {
+	case <-ch:
+	default:
+		close(ch)
+	}
 }
 
 func (f *fakeProcessServer) Execute(ctx context.Context, req *processv1.ExecuteRequest) (*processv1.ExecuteResponse, error) {
@@ -106,8 +126,11 @@ func (f *fakeProcessServer) Start(req *processv1.StartRequest, stream processv1.
 	streamErr := f.startStreamErr
 	blockedCh := f.startBlockedCh
 	blockCh := f.startBlockCh
+	returnedCh := f.startReturnedCh
 	stdinCh := f.stdinReceivedCh
 	f.mu.Unlock()
+
+	defer f.closeCh(returnedCh)
 
 	// 1. Send InitEvent
 	if err := stream.Send(&processv1.StartResponse{
@@ -169,29 +192,36 @@ func (f *fakeProcessServer) Start(req *processv1.StartRequest, stream processv1.
 
 func (f *fakeProcessServer) WriteStdin(ctx context.Context, req *processv1.WriteStdinRequest) (*processv1.WriteStdinResponse, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.stdinCalls = append(f.stdinCalls, req)
-	if f.stdinReceivedCh != nil {
-		select {
-		case <-f.stdinReceivedCh:
-		default:
-			close(f.stdinReceivedCh)
-		}
+	receivedCh, startedCh, canceledCh := f.stdinReceivedCh, f.stdinStartedCh, f.stdinCanceledCh
+	f.mu.Unlock()
+
+	f.closeCh(startedCh)
+	if canceledCh != nil {
+		<-ctx.Done()
+		f.closeCh(canceledCh)
+		return nil, ctx.Err()
 	}
+	f.closeCh(receivedCh)
 	return &processv1.WriteStdinResponse{}, nil
 }
 
 func (f *fakeProcessServer) SendSignal(ctx context.Context, req *processv1.SendSignalRequest) (*processv1.SendSignalResponse, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.signalCalls = append(f.signalCalls, req)
-	if f.startBlockCh != nil {
+	blockCh, startedCh, releaseCh, doneCh := f.startBlockCh, f.signalStartedCh, f.signalReleaseCh, f.signalDoneCh
+	f.mu.Unlock()
+
+	f.closeCh(startedCh)
+	f.closeCh(blockCh)
+	if releaseCh != nil {
 		select {
-		case <-f.startBlockCh:
-		default:
-			close(f.startBlockCh)
+		case <-releaseCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 	}
+	f.closeCh(doneCh)
 	return &processv1.SendSignalResponse{}, nil
 }
 
@@ -495,16 +525,31 @@ func TestExecCommand_Start_WithStdin(t *testing.T) {
 	}
 }
 
+func waitCh(t *testing.T, ch <-chan struct{}, desc string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
+
 func TestExecCommand_Start_ContextCancellationDeliversSignal(t *testing.T) {
-	startedCh := make(chan struct{})
 	srv := &fakeProcessServer{
-		startPID:     9999,
-		startedCh:    startedCh,
-		startBlockCh: make(chan struct{}),
-		startExit:    137, // SIGKILL
+		startPID:        9999,
+		startedCh:       make(chan struct{}),
+		startBlockCh:    make(chan struct{}),
+		startReturnedCh: make(chan struct{}),
+		signalStartedCh: make(chan struct{}),
+		signalReleaseCh: make(chan struct{}),
+		signalDoneCh:    make(chan struct{}),
+		startExit:       137, // SIGKILL
 	}
 	sb, cleanup := setupTestProcessClient(t, srv, nil, "")
-	defer cleanup()
+	defer func() {
+		srv.closeCh(srv.signalReleaseCh)
+		cleanup()
+	}()
 
 	ctx, cancel := context.WithCancel(t.Context())
 
@@ -517,46 +562,108 @@ func TestExecCommand_Start_ContextCancellationDeliversSignal(t *testing.T) {
 		errCh <- err
 	}()
 
-	// Wait for process to start and receive InitEvent
-	select {
-	case <-startedCh:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for process to start")
-	}
-
-	// Cancel context
+	waitCh(t, srv.startedCh, "process to start")
 	cancel()
+	waitCh(t, srv.signalStartedCh, "SendSignal to start")
+	waitCh(t, srv.startReturnedCh, "Start stream to end")
 
 	select {
 	case err := <-errCh:
-		if err == nil {
-			t.Fatal("expected error on context cancellation, got nil")
+		t.Fatalf("ExecCommand returned %v before SendSignal finished", err)
+	default:
+	}
+
+	srv.closeCh(srv.signalReleaseCh)
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ExecCommand() error = %v, want context.Canceled", err)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for ExecCommand to abort on cancellation")
 	}
 
-	// Verify SendSignal was called with process ID 9999 and SIGKILL
-	var signalCalls []*processv1.SendSignalRequest
-	for range 100 {
-		srv.mu.Lock()
-		signalCalls = srv.signalCalls
-		srv.mu.Unlock()
-		if len(signalCalls) > 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-srv.signalDoneCh:
+	default:
+		t.Fatal("SendSignal did not finish before ExecCommand returned")
 	}
 
-	if len(signalCalls) != 1 {
-		t.Fatalf("SendSignal calls = %d, want 1", len(signalCalls))
+	srv.mu.Lock()
+	signalCalls := append([]*processv1.SendSignalRequest(nil), srv.signalCalls...)
+	srv.mu.Unlock()
+	if len(signalCalls) != 1 || signalCalls[0].GetProcessId() != 9999 || signalCalls[0].GetSignal() != processv1.Signal_SIGNAL_SIGKILL {
+		t.Fatalf("signalCalls = %v, want single SIGKILL for PID 9999", signalCalls)
 	}
-	if signalCalls[0].GetProcessId() != 9999 {
-		t.Errorf("SendSignal ProcessId = %d, want 9999", signalCalls[0].GetProcessId())
+}
+
+func TestExecCommand_Start_CancelAfterNormalExitDoesNotSignal(t *testing.T) {
+	srv := &fakeProcessServer{
+		startPID:    8888,
+		startStdout: [][]byte{[]byte("ok\n")},
+		startExit:   0,
 	}
-	if signalCalls[0].GetSignal() != processv1.Signal_SIGNAL_SIGKILL {
-		t.Errorf("SendSignal Signal = %v, want SIGKILL", signalCalls[0].GetSignal())
+	sb, cleanup := setupTestProcessClient(t, srv, nil, "")
+	defer cleanup()
+
+	for i := range 50 {
+		ctx, cancel := context.WithCancel(t.Context())
+		res, err := sb.ExecCommand(ctx, tools.ExecCommandOptions{
+			Command: []string{"echo", "ok"},
+			Stream:  true,
+		})
+		cancel()
+		if err != nil || res.ExitCode != 0 {
+			t.Fatalf("iteration %d: ExecCommand() = (%+v, %v), want exit 0", i, res, err)
+		}
 	}
+
+	if _, err := sb.ExecCommand(t.Context(), tools.ExecCommandOptions{Command: []string{"true"}}); err != nil {
+		t.Fatalf("barrier ExecCommand() error = %v", err)
+	}
+
+	srv.mu.Lock()
+	signalCalls := len(srv.signalCalls)
+	srv.mu.Unlock()
+	if signalCalls != 0 {
+		t.Errorf("SendSignal calls after normal exits = %d, want 0", signalCalls)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (fn writerFunc) Write(p []byte) (int, error) { return fn(p) }
+
+func TestExecCommand_Start_EarlyReturnCancelsStreamAndStdin(t *testing.T) {
+	srv := &fakeProcessServer{
+		startPID:        7777,
+		startStdout:     [][]byte{[]byte("chunk\n")},
+		startBlockCh:    make(chan struct{}),
+		startReturnedCh: make(chan struct{}),
+		stdinStartedCh:  make(chan struct{}),
+		stdinCanceledCh: make(chan struct{}),
+	}
+	sb, cleanup := setupTestProcessClient(t, srv, nil, "")
+	defer func() {
+		srv.closeCh(srv.startBlockCh)
+		cleanup()
+	}()
+
+	writeErr := errors.New("stdout writer failed")
+	_, err := sb.ExecCommand(t.Context(), tools.ExecCommandOptions{
+		Command: []string{"cat"},
+		Stdin:   strings.NewReader("payload"),
+		Stdout: writerFunc(func(_ []byte) (int, error) {
+			waitCh(t, srv.stdinStartedCh, "WriteStdin to start")
+			return 0, writeErr
+		}),
+	})
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("ExecCommand() error = %v, want %v", err, writeErr)
+	}
+
+	waitCh(t, srv.startReturnedCh, "Start stream cancellation on early return")
+	waitCh(t, srv.stdinCanceledCh, "WriteStdin cancellation on early return")
 }
 
 func TestExecCommand_Start_CancelledWhileSandboxClosing(t *testing.T) {

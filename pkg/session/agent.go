@@ -963,7 +963,10 @@ func (s *Sandbox) execStart(ctx context.Context, opts tools.ExecCommandOptions) 
 		return nil, fmt.Errorf("sandbox is closed")
 	}
 
-	stream, err := client.Start(ctx, &processv1.StartRequest{
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+
+	stream, err := client.Start(streamCtx, &processv1.StartRequest{
 		Config: &processv1.ProcessConfig{
 			Command: opts.Command,
 		},
@@ -990,24 +993,29 @@ func (s *Sandbox) execStart(ctx context.Context, opts tools.ExecCommandOptions) 
 	}
 	pid := initEvent.GetProcessId()
 
-	doneCh := make(chan struct{})
-	defer close(doneCh)
-
-	// Watch for context cancellation / tool timeout and signal the process group.
-	go func() {
-		select {
-		case <-ctx.Done():
-		case <-doneCh:
+	// Deliver SIGKILL to the remote process group when ctx ends during execution.
+	// Unregistering the callback before return prevents a caller's deferred cancel from signaling an exited process.
+	// Waiting on sigDone ensures any in-flight signal finishes before execStart returns.
+	sendKill := func() {
+		sigCtx, sigCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer sigCancel()
+		if _, sigErr := client.SendSignal(sigCtx, &processv1.SendSignalRequest{
+			ProcessId: pid,
+			Signal:    processv1.Signal_SIGNAL_SIGKILL,
+		}); sigErr != nil {
+			scoped.Log(ctx).V(2).Info("failed to deliver cancellation signal to sandboxd", "error", sigErr)
 		}
-		if ctx.Err() != nil {
-			sigCtx, sigCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer sigCancel()
-			if _, sigErr := client.SendSignal(sigCtx, &processv1.SendSignalRequest{
-				ProcessId: pid,
-				Signal:    processv1.Signal_SIGNAL_SIGKILL,
-			}); sigErr != nil {
-				scoped.Log(ctx).V(2).Info("failed to deliver cancellation signal to sandboxd", "error", sigErr)
-			}
+	}
+	sigDone := make(chan struct{})
+	stopSig := context.AfterFunc(ctx, func() {
+		defer close(sigDone)
+		sendKill()
+	})
+	defer func() {
+		if !stopSig() {
+			<-sigDone
+		} else if ctx.Err() != nil {
+			sendKill()
 		}
 	}()
 
@@ -1016,37 +1024,30 @@ func (s *Sandbox) execStart(ctx context.Context, opts tools.ExecCommandOptions) 
 		go func() {
 			buf := make([]byte, 4096)
 			for {
-				if ctx.Err() != nil {
+				if streamCtx.Err() != nil {
 					return
-				}
-
-				select {
-				case <-doneCh:
-					return
-				default:
 				}
 
 				n, readErr := opts.Stdin.Read(buf)
 				if n > 0 {
-					_, wErr := client.WriteStdin(ctx, &processv1.WriteStdinRequest{
+					if _, wErr := client.WriteStdin(streamCtx, &processv1.WriteStdinRequest{
 						ProcessId: pid,
 						Payload: &processv1.WriteStdinRequest_Input{
 							Input: buf[:n],
 						},
-					})
-					if wErr != nil {
+					}); wErr != nil {
 						return
 					}
 				}
 				if readErr != nil {
-					if errors.Is(readErr, io.EOF) {
-						if _, eofErr := client.WriteStdin(ctx, &processv1.WriteStdinRequest{
+					if errors.Is(readErr, io.EOF) && streamCtx.Err() == nil {
+						if _, eofErr := client.WriteStdin(streamCtx, &processv1.WriteStdinRequest{
 							ProcessId: pid,
 							Payload: &processv1.WriteStdinRequest_Eof{
 								Eof: &emptypb.Empty{},
 							},
-						}); eofErr != nil {
-							scoped.Log(ctx).V(2).Info("failed to send eof to sandboxd stdin", "error", eofErr)
+						}); eofErr != nil && streamCtx.Err() == nil {
+							scoped.Log(streamCtx).V(2).Info("failed to send eof to sandboxd stdin", "error", eofErr)
 						}
 					}
 					return
