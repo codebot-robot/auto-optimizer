@@ -21,11 +21,49 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/auto-optimizer/pkg/goals"
 	"github.com/gke-labs/auto-optimizer/pkg/session"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
+	"github.com/gke-labs/auto-optimizer/pkg/web/auth"
 )
+
+var wantCSPDirectives = []string{
+	"default-src 'none'",
+	"script-src 'self'",
+	"style-src 'self'",
+	"img-src 'self'",
+	"connect-src 'self'",
+	"base-uri 'none'",
+	"frame-ancestors 'none'",
+}
+
+func assertSecurityHeaders(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	for name, want := range map[string]string{
+		"X-Content-Type-Options": "nosniff",
+		"X-Frame-Options":        "DENY",
+		"Referrer-Policy":        "no-referrer",
+	} {
+		if vals := rec.Header().Values(name); len(vals) != 1 || vals[0] != want {
+			t.Errorf("%s = %q, want single value %q", name, vals, want)
+		}
+	}
+	cspVals := rec.Header().Values("Content-Security-Policy")
+	if len(cspVals) != 1 {
+		t.Fatalf("Content-Security-Policy = %q, want single header value", cspVals)
+	}
+	csp := cspVals[0]
+	if strings.Contains(csp, "'unsafe-inline'") || strings.Contains(csp, "'unsafe-eval'") {
+		t.Errorf("Content-Security-Policy must not allow unsafe-inline or unsafe-eval: %q", csp)
+	}
+	for _, dir := range wantCSPDirectives {
+		if !strings.Contains(csp, dir) {
+			t.Errorf("Content-Security-Policy %q missing directive %q", csp, dir)
+		}
+	}
+}
 
 func TestServer_SecurityHeaders(t *testing.T) {
 	repoKey := state.RepoKey{Host: "github.com", Owner: "gke-labs", Name: "auto-optimizer"}
@@ -75,16 +113,6 @@ func TestServer_SecurityHeaders(t *testing.T) {
 		{name: "internal error", svc: &fakeSessionService{listErr: errors.New("backend failure")}, method: http.MethodGet, path: "/sessions", wantStatus: http.StatusInternalServerError},
 	}
 
-	wantDirectives := []string{
-		"default-src 'none'",
-		"script-src 'self'",
-		"style-src 'self'",
-		"img-src 'self'",
-		"connect-src 'self'",
-		"base-uri 'none'",
-		"frame-ancestors 'none'",
-	}
-
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, err := NewServer(tc.svc, store, nil, ServerOptions{
@@ -120,25 +148,7 @@ func TestServer_SecurityHeaders(t *testing.T) {
 				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, tc.wantStatus, rec.Body.String())
 			}
 
-			if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
-				t.Errorf("X-Content-Type-Options = %q, want %q", got, "nosniff")
-			}
-			if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
-				t.Errorf("X-Frame-Options = %q, want %q", got, "DENY")
-			}
-			if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
-				t.Errorf("Referrer-Policy = %q, want %q", got, "no-referrer")
-			}
-
-			csp := rec.Header().Get("Content-Security-Policy")
-			if strings.Contains(csp, "'unsafe-inline'") || strings.Contains(csp, "'unsafe-eval'") {
-				t.Errorf("Content-Security-Policy must not allow unsafe-inline or unsafe-eval: %q", csp)
-			}
-			for _, dir := range wantDirectives {
-				if !strings.Contains(csp, dir) {
-					t.Errorf("Content-Security-Policy %q missing directive %q", csp, dir)
-				}
-			}
+			assertSecurityHeaders(t, rec)
 
 			body := rec.Body.String()
 			if tc.wantBodyPart != "" && !strings.Contains(body, tc.wantBodyPart) {
@@ -154,4 +164,107 @@ func TestServer_SecurityHeaders(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWithSecurityHeaders_AuthResponses(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	fixedNow := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	fakeGitHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/login/oauth/access_token":
+			_, _ = w.Write([]byte(`{"access_token":"tok-` + r.FormValue("code") + `"}`))
+		case "/user":
+			login := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer tok-")
+			_, _ = w.Write([]byte(`{"login":"` + login + `"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer fakeGitHub.Close()
+
+	srv, err := NewServer(&fakeSessionService{}, state.NewFileStore(t.TempDir()), nil, ServerOptions{
+		RequireSignIn: true,
+		SessionKey:    sessionKey,
+		KubeClient:    setupFakeKubeClient(t),
+		Namespace:     session.DefaultNamespace,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	authHandler, err := auth.NewGitHubHandler(auth.GitHubOptions{
+		ClientID:     "client-id",
+		ClientSecret: "client-secret",
+		PublicURL:    "https://ao.example.com",
+		AllowedUsers: []string{"octocat"},
+		BaseURL:      fakeGitHub.URL,
+		APIURL:       fakeGitHub.URL,
+	}, sessionKey, func() time.Time { return fixedNow }, srv)
+	if err != nil {
+		t.Fatalf("NewGitHubHandler: %v", err)
+	}
+	handler := WithSecurityHeaders(authHandler)
+
+	sessionVal, err := auth.Session{Login: "octocat", Expires: fixedNow.Add(time.Hour)}.Encode(sessionKey)
+	if err != nil {
+		t.Fatalf("Session.Encode: %v", err)
+	}
+	reqWith := func(method, target, body, accept string, cookies ...*http.Cookie) *http.Request {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		return req
+	}
+
+	stateCookie := &http.Cookie{Name: auth.OAuthStateCookieName, Value: "s1"}
+	sessionCookie := &http.Cookie{Name: auth.CookieName, Value: sessionVal}
+	logoutForm := url.Values{"csrf": {auth.CSRFToken(sessionVal, sessionKey)}}.Encode()
+
+	for _, tc := range []struct {
+		name       string
+		req        *http.Request
+		wantStatus int
+		checkHTML  bool
+	}{
+		{"login redirect", reqWith(http.MethodGet, "/login", "", ""), http.StatusFound, false},
+		{"callback missing state", reqWith(http.MethodGet, "/auth/github/callback?code=octocat&state=s1", "", ""), http.StatusBadRequest, false},
+		{"callback forbidden html", reqWith(http.MethodGet, "/auth/github/callback?code=intruder&state=s1", "", "", stateCookie), http.StatusForbidden, true},
+		{"callback allowed redirect", reqWith(http.MethodGet, "/auth/github/callback?code=octocat&state=s1", "", "", stateCookie), http.StatusSeeOther, false},
+		{"logout csrf rejected", reqWith(http.MethodPost, "/logout", "", ""), http.StatusForbidden, false},
+		{"logout redirect", reqWith(http.MethodPost, "/logout", logoutForm, "", sessionCookie), http.StatusSeeOther, false},
+		{"unauthenticated html redirect", reqWith(http.MethodGet, "/", "", "text/html"), http.StatusSeeOther, false},
+		{"unauthenticated api request", reqWith(http.MethodPost, "/sessions", "", ""), http.StatusUnauthorized, false},
+		{"authenticated page single headers", reqWith(http.MethodGet, "/", "", "", sessionCookie), http.StatusOK, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, tc.req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			assertSecurityHeaders(t, rec)
+			if tc.checkHTML {
+				if body := rec.Body.String(); strings.Contains(body, "style=") || strings.Contains(body, "<script>") {
+					t.Errorf("rendered HTML contains inline style or script:\n%s", body)
+				}
+			}
+		})
+	}
+
+	t.Run("nil handler falls back to 404 with security headers", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		WithSecurityHeaders(nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusNotFound)
+		}
+		assertSecurityHeaders(t, rec)
+	})
 }

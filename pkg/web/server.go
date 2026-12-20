@@ -130,6 +130,20 @@ func NewServer(service SessionService, stateStore state.Store, starter RunStarte
 	}, nil
 }
 
+// WithSecurityHeaders wraps next so every HTTP response carries the web UI's
+// security headers. Wrap outer authentication handlers with WithSecurityHeaders
+// so responses written before reaching [Server] also include those headers.
+// When next is nil, WithSecurityHeaders delegates to [http.NotFoundHandler].
+func WithSecurityHeaders(next http.Handler) http.Handler {
+	if next == nil {
+		next = http.NotFoundHandler()
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w)
+		next.ServeHTTP(w, r)
+	})
+}
+
 func setSecurityHeaders(w http.ResponseWriter) {
 	h := w.Header()
 	h.Set("Content-Security-Policy", contentSecurityPolicy)

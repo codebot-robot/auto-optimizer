@@ -498,6 +498,7 @@ func runServe(ctx context.Context, opts serveOptions) error {
 			}
 			handler = h
 		}
+		handler = web.WithSecurityHeaders(handler)
 		httpListener, err = net.Listen("tcp", opts.http)
 		if err != nil {
 			return fmt.Errorf("failed to listen on HTTP %s: %w", opts.http, err)
