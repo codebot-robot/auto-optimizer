@@ -353,6 +353,9 @@ type Sandbox struct {
 	id  types.NamespacedName
 	uid types.UID
 
+	// podMu guards podName and podIP. It is a leaf lock so pod metadata
+	// reads and updates never block on or deadlock with grpcMu.
+	podMu   sync.RWMutex
 	podName string
 	podIP   string
 
@@ -380,11 +383,18 @@ func (s *Sandbox) SandboxName() string {
 	return s.id.Name
 }
 
+func (s *Sandbox) podInfo() (string, string) {
+	s.podMu.RLock()
+	defer s.podMu.RUnlock()
+	return s.podName, s.podIP
+}
+
 // PodNamespacedName returns the namespace and name of the underlying Pod.
 func (s *Sandbox) PodNamespacedName() types.NamespacedName {
+	podName, _ := s.podInfo()
 	return types.NamespacedName{
 		Namespace: s.id.Namespace,
-		Name:      s.podName,
+		Name:      podName,
 	}
 }
 
@@ -550,10 +560,11 @@ func (s *Sandbox) WaitForReady(ctx context.Context) error {
 			}
 		}
 		if ready {
-			s.podName = latest.Name
+			podIP := ""
 			if len(latest.Status.PodIPs) > 0 {
-				s.podIP = latest.Status.PodIPs[0]
+				podIP = latest.Status.PodIPs[0]
 			}
+			s.SetPodInfo(latest.Name, podIP)
 			return true, nil
 		}
 		if err := s.checkPodImagePullStatus(ctx); err != nil {
@@ -594,8 +605,8 @@ readyLoop:
 
 // SetPodInfo sets the podName and podIP on the Sandbox.
 func (s *Sandbox) SetPodInfo(podName, podIP string) {
-	s.grpcMu.Lock()
-	defer s.grpcMu.Unlock()
+	s.podMu.Lock()
+	defer s.podMu.Unlock()
 	if podName != "" {
 		s.podName = podName
 	}
@@ -788,16 +799,15 @@ func (s *Sandbox) resolveTarget(ctx context.Context) (string, func(), error) {
 		connMode = s.client.connectivity
 	}
 
-	podIP := s.podIP
+	podName, podIP := s.podInfo()
 	if podIP == "" && s.coreClient() != nil {
-		podName := s.PodNamespacedName().Name
 		if podName == "" {
 			podName = s.id.Name
 		}
 		pod, err := s.coreClient().Pods(s.id.Namespace).Get(ctx, podName, metav1.GetOptions{})
-		if err == nil && pod != nil {
+		if err == nil && pod != nil && pod.Status.PodIP != "" {
 			podIP = pod.Status.PodIP
-			s.podIP = podIP
+			s.SetPodInfo("", podIP)
 		}
 	}
 

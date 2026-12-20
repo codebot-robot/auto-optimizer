@@ -27,6 +27,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2120,4 +2121,155 @@ func TestSession_Claim_NoSnapshotAtTurnBoundary(t *testing.T) {
 	if latestBackup != "" {
 		t.Errorf("expected no snapshot backup file for session with workspace claim, got %q", latestBackup)
 	}
+}
+
+func TestSandbox_PodInfoConcurrency(t *testing.T) {
+	const (
+		ns     = "test-ns"
+		sbName = "sb-race"
+	)
+
+	t.Run("concurrent updates and reads", func(t *testing.T) {
+		ctx := t.Context()
+
+		sbObj := &sandboxv1beta1.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ns,
+				Name:      sbName,
+			},
+			Status: sandboxv1beta1.SandboxStatus{
+				PodIPs: []string{"10.0.0.2"},
+				Conditions: []metav1.Condition{
+					{
+						Type:   string(sandboxv1beta1.SandboxConditionReady),
+						Status: metav1.ConditionTrue,
+					},
+				},
+			},
+		}
+		podObj := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ns,
+				Name:      sbName,
+				UID:       types.UID("pod-uid-race"),
+			},
+			Status: corev1.PodStatus{
+				PodIP: "10.0.0.3",
+			},
+		}
+
+		agentsCS := fakeagents.NewSimpleClientset()
+		if _, err := agentsCS.AgentsV1beta1().Sandboxes(ns).Create(ctx, sbObj, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("create fake sandbox: %v", err)
+		}
+		coreCS := fakek8s.NewSimpleClientset(podObj)
+		client := &SandboxClient{
+			agentsClient: agentsCS,
+			coreClient:   coreCS.CoreV1(),
+			connectivity: "pod-ip",
+		}
+
+		const rounds = 20
+		for range rounds {
+			sb := &Sandbox{
+				client: client,
+				id:     types.NamespacedName{Namespace: ns, Name: sbName},
+			}
+
+			start := make(chan struct{})
+			errCh := make(chan error, 5)
+			var wg sync.WaitGroup
+
+			wg.Add(5)
+			go func() {
+				defer wg.Done()
+				<-start
+				sb.SetPodInfo(sbName, "10.0.0.1")
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				if err := sb.WaitForReady(ctx); err != nil {
+					errCh <- fmt.Errorf("WaitForReady: %w", err)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				got := sb.PodNamespacedName()
+				if got.Namespace != ns || (got.Name != "" && got.Name != sbName) {
+					errCh <- fmt.Errorf("unexpected PodNamespacedName: %v", got)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				uid, err := sb.PodUID(ctx)
+				if err != nil {
+					errCh <- fmt.Errorf("PodUID: %w", err)
+					return
+				}
+				if uid != "pod-uid-race" {
+					errCh <- fmt.Errorf("PodUID = %q, want %q", uid, "pod-uid-race")
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				if err := sb.ensureClient(ctx); err != nil {
+					errCh <- fmt.Errorf("ensureClient: %w", err)
+					return
+				}
+				if err := sb.Close(); err != nil {
+					errCh <- fmt.Errorf("Close: %w", err)
+				}
+			}()
+
+			close(start)
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				t.Error(err)
+			}
+		}
+	})
+
+	t.Run("pod info access does not block on grpcMu", func(t *testing.T) {
+		ctx := t.Context()
+
+		inFactory := make(chan struct{})
+		releaseFactory := make(chan struct{})
+
+		client := &SandboxClient{}
+		client.SetProcessClientFactory(func(ctx context.Context, sb *Sandbox) (processv1.ProcessServiceClient, func(), error) {
+			close(inFactory)
+			<-releaseFactory
+			return nil, nil, nil
+		})
+		sb := &Sandbox{
+			client: client,
+			id:     types.NamespacedName{Namespace: ns, Name: sbName},
+		}
+
+		ensureErrCh := make(chan error, 1)
+		go func() {
+			ensureErrCh <- sb.ensureClient(ctx)
+		}()
+
+		<-inFactory
+		sb.SetPodInfo("pod-live", "10.0.0.9")
+		got := sb.PodNamespacedName()
+		close(releaseFactory)
+
+		if err := <-ensureErrCh; err != nil {
+			t.Fatalf("ensureClient: %v", err)
+		}
+		if got != (types.NamespacedName{Namespace: ns, Name: "pod-live"}) {
+			t.Errorf("PodNamespacedName() = %v, want %s/pod-live", got, ns)
+		}
+		_, gotIP := sb.podInfo()
+		if gotIP != "10.0.0.9" {
+			t.Errorf("podIP = %q, want %q", gotIP, "10.0.0.9")
+		}
+	})
 }
