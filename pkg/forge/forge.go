@@ -155,12 +155,23 @@ type PullRequestReview struct {
 	SubmittedAt time.Time `json:"submittedAt,omitempty"`
 }
 
+// CheckRunAnnotation represents a line-level annotation reported by a CI check run.
+type CheckRunAnnotation struct {
+	Path      string `json:"path,omitempty"`
+	StartLine int    `json:"startLine,omitempty"`
+	EndLine   int    `json:"endLine,omitempty"`
+	Level     string `json:"level,omitempty"`
+	Title     string `json:"title,omitempty"`
+	Message   string `json:"message"`
+}
+
 // CheckRun represents a CI check run for a pull request head commit.
 type CheckRun struct {
-	Name       string `json:"name"`
-	Status     string `json:"status"`
-	Conclusion string `json:"conclusion,omitempty"`
-	DetailsURL string `json:"detailsURL,omitempty"`
+	Name        string               `json:"name"`
+	Status      string               `json:"status"`
+	Conclusion  string               `json:"conclusion,omitempty"`
+	DetailsURL  string               `json:"detailsURL,omitempty"`
+	Annotations []CheckRunAnnotation `json:"annotations,omitempty"`
 }
 
 // PullRequestDetails holds pull request metadata alongside comments, reviews, and check runs.

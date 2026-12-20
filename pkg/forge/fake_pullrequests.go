@@ -171,11 +171,23 @@ func (f *FakeForge) GetPullRequest(ctx context.Context, repoURL string, number i
 			details.Comments = slices.Clone(d.comments)
 			details.ReviewComments = slices.Clone(d.reviewComments)
 			details.Reviews = slices.Clone(d.reviews)
-			details.Checks = slices.Clone(d.checks)
+			details.Checks = cloneCheckRuns(d.checks)
 		}
 		return details, nil
 	}
 	return nil, fmt.Errorf("pull request %d not found in %s", number, repoURL)
+}
+
+func cloneCheckRuns(checks []CheckRun) []CheckRun {
+	if checks == nil {
+		return nil
+	}
+	cpy := make([]CheckRun, len(checks))
+	for i, c := range checks {
+		c.Annotations = slices.Clone(c.Annotations)
+		cpy[i] = c
+	}
+	return cpy
 }
 
 func (f *FakeForge) ensurePRDetails(repoURL string, number int) *fakePRDetails {
@@ -216,7 +228,7 @@ func (f *FakeForge) SetPullRequestReviews(repoURL string, number int, reviews []
 func (f *FakeForge) SetPullRequestChecks(repoURL string, number int, checks []CheckRun) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.ensurePRDetails(repoURL, number).checks = slices.Clone(checks)
+	f.ensurePRDetails(repoURL, number).checks = cloneCheckRuns(checks)
 }
 
 // SetPullRequestMergeable sets the mergeable flag and state returned by GetPullRequest.

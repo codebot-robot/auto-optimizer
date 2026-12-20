@@ -153,17 +153,51 @@ func (f *Forge) GetPullRequest(ctx context.Context, repoURL string, number int) 
 				if detailsURL == "" {
 					detailsURL = cr.HTMLURL
 				}
-				details.Checks = append(details.Checks, forge.CheckRun{
+				check := forge.CheckRun{
 					Name:       cr.Name,
 					Status:     cr.Status,
 					Conclusion: cr.Conclusion,
 					DetailsURL: detailsURL,
-				})
+				}
+				if cr.Output.AnnotationsCount > 0 && cr.ID > 0 {
+					annotations, err := f.fetchCheckRunAnnotations(ctx, repoURL, base, number, cr.ID)
+					if err != nil {
+						return nil, err
+					}
+					check.Annotations = annotations
+				}
+				details.Checks = append(details.Checks, check)
 			}
 		}
 	}
 
 	return details, nil
+}
+
+func (f *Forge) fetchCheckRunAnnotations(ctx context.Context, repoURL, base string, number int, checkRunID int64) ([]forge.CheckRunAnnotation, error) {
+	var ghAnnotations []githubCheckRunAnnotation
+	annotationsURL := fmt.Sprintf("%s/check-runs/%d/annotations?per_page=50", base, checkRunID)
+	if err := f.getJSON(ctx, repoURL, annotationsURL, &ghAnnotations); err != nil {
+		var statusErr *httpStatusError
+		if errors.As(err, &statusErr) && (statusErr.statusCode == http.StatusForbidden || statusErr.statusCode == http.StatusNotFound) {
+			scoped.Log(ctx).V(1).Info("skipping check run annotations",
+				"repo", repoURL, "number", number, "checkRunID", checkRunID, "status", statusErr.statusCode)
+			return nil, nil
+		}
+		return nil, err
+	}
+	annotations := make([]forge.CheckRunAnnotation, 0, len(ghAnnotations))
+	for _, a := range ghAnnotations {
+		annotations = append(annotations, forge.CheckRunAnnotation{
+			Path:      a.Path,
+			StartLine: a.StartLine,
+			EndLine:   a.EndLine,
+			Level:     a.AnnotationLevel,
+			Title:     a.Title,
+			Message:   a.Message,
+		})
+	}
+	return annotations, nil
 }
 
 type githubUser struct {
@@ -207,10 +241,23 @@ type githubReview struct {
 
 type githubCheckRunsResponse struct {
 	CheckRuns []struct {
+		ID         int64  `json:"id"`
 		Name       string `json:"name"`
 		Status     string `json:"status"`
 		Conclusion string `json:"conclusion"`
 		DetailsURL string `json:"details_url"`
 		HTMLURL    string `json:"html_url"`
+		Output     struct {
+			AnnotationsCount int `json:"annotations_count"`
+		} `json:"output"`
 	} `json:"check_runs"`
+}
+
+type githubCheckRunAnnotation struct {
+	Path            string `json:"path"`
+	StartLine       int    `json:"start_line"`
+	EndLine         int    `json:"end_line"`
+	AnnotationLevel string `json:"annotation_level"`
+	Title           string `json:"title"`
+	Message         string `json:"message"`
 }

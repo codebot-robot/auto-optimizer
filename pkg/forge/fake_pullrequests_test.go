@@ -177,7 +177,21 @@ func TestFakeForge_GetPullRequest(t *testing.T) {
 	f.SetPullRequestComments(repoURL, 1, []PullRequestComment{{ID: 10, Author: "alice", Body: "hi"}})
 	f.SetPullRequestReviewComments(repoURL, 1, []PullRequestReviewComment{{ID: 20, Path: "a.go", Line: 5, Body: "nit"}})
 	f.SetPullRequestReviews(repoURL, 1, []PullRequestReview{{ID: 30, Author: "bob", State: "APPROVED"}})
-	f.SetPullRequestChecks(repoURL, 1, []CheckRun{{Name: "test", Status: "completed", Conclusion: "success"}})
+	checks := []CheckRun{{
+		Name:       "test",
+		Status:     "completed",
+		Conclusion: "success",
+		Annotations: []CheckRunAnnotation{{
+			Path:      "a.go",
+			StartLine: 10,
+			EndLine:   10,
+			Level:     "warning",
+			Title:     "lint",
+			Message:   "use t.Context()",
+		}},
+	}}
+	f.SetPullRequestChecks(repoURL, 1, checks)
+	checks[0].Annotations[0].Message = "mutated"
 
 	got, err := f.GetPullRequest(ctx, repoURL, 1)
 	if err != nil {
@@ -188,6 +202,9 @@ func TestFakeForge_GetPullRequest(t *testing.T) {
 	}
 	if len(got.Comments) != 1 || len(got.ReviewComments) != 1 || len(got.Reviews) != 1 || len(got.Checks) != 1 {
 		t.Errorf("expected 1 entry in each detail slice, got %+v", got)
+	}
+	if len(got.Checks[0].Annotations) != 1 || got.Checks[0].Annotations[0].Message != "use t.Context()" {
+		t.Errorf("expected cloned annotation preserved, got %+v", got.Checks[0].Annotations)
 	}
 
 	if _, err := f.GetPullRequest(ctx, repoURL, 999); err == nil {
