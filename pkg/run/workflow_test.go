@@ -36,6 +36,7 @@ import (
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	processv1 "sigs.k8s.io/agent-sandbox/packages/sandboxd/spec/process/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	herorunv1alpha1 "github.com/gke-labs/auto-optimizer/api/herorun/v1alpha1"
@@ -2140,7 +2141,14 @@ func newWorkingWorkflowFixture(t *testing.T, runID string, now time.Time, deadli
 	hr.Namespace = harness.Namespace()
 	hr.UID = types.UID("hr-uid-" + runID)
 	hr.Spec.Repository = repo.URL
-	fakeClient := newTestFakeClientBuilder(scheme).WithObjects(hr).Build()
+	fakeClient := newTestFakeClientBuilder(scheme).WithObjects(hr).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if obj.GetCreationTimestamp().Time.IsZero() {
+				obj.SetCreationTimestamp(metav1.NewTime(orchOpts.Clock().UTC()))
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	}).Build()
 	if orchOpts.KubeClient == nil {
 		orchOpts.KubeClient = fakeClient
 	}
@@ -3019,6 +3027,129 @@ func TestRunWorkflow_EternalSessionRotation(t *testing.T) {
 				}
 				if len(msgs.Items) != 0 {
 					t.Errorf("expected 0 rotation messages, got %d", len(msgs.Items))
+				}
+			})
+		}
+	})
+}
+
+func TestRunWorkflow_EternalContextSizeRotation(t *testing.T) {
+	started := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
+	const limit int64 = 200000
+
+	setup := func(t *testing.T, runID string, now *time.Time, wall time.Duration, tokenLimit int64, eternal bool, phase herorunv1alpha1.SessionPhase, tokens int64) (*workingWorkflowFixture, *herorunv1alpha1.Session) {
+		t.Helper()
+		f := newWorkingWorkflowFixture(t, runID, *now, nil, func(o *OrchestratorOptions, r *state.Run) {
+			o.Clock = func() time.Time { return *now }
+			o.SessionRotation, o.SessionRotationTokens, r.Goal.Eternal = wall, tokenLimit, eternal
+		})
+		sess := &herorunv1alpha1.Session{
+			ObjectMeta: metav1.ObjectMeta{Name: generateSessionID(runID), Namespace: f.harness.Namespace(), UID: "sess-uid"},
+			Spec:       herorunv1alpha1.SessionSpec{RunID: runID},
+			Status:     herorunv1alpha1.SessionStatus{Phase: phase, StartedAt: &metav1.Time{Time: started}, LastPromptTokens: tokens},
+		}
+		createTestSession(t, t.Context(), f.kubeClient, sess)
+		return f, sess
+	}
+
+	t.Run("posts idempotent 50% and 75% milestone messages and events", func(t *testing.T) {
+		ctx, now, runID := t.Context(), started.Add(time.Hour), "20261126T000000Z-ctxmile"
+		f, sess := setup(t, runID, &now, 24*time.Hour, limit, true, herorunv1alpha1.SessionPhaseRunning, 0)
+		wf := newRunWorkflow(f.orch, f.repo, f.run, f.hr)
+		for _, step := range []struct {
+			tokens   int64
+			wantMsgs int
+			wantName string
+			wantPct  string
+		}{
+			{99999, 0, "", ""},
+			{100000, 1, contextMilestoneMessageName(sess.Name, 50), "50%"},
+			{120000, 1, "", ""},
+			{150000, 2, contextMilestoneMessageName(sess.Name, 75), "75%"},
+			{180000, 2, "", ""},
+		} {
+			sess.Status.LastPromptTokens = step.tokens
+			if err := f.kubeClient.Status().Update(ctx, sess); err != nil {
+				t.Fatalf("Status.Update: %v", err)
+			}
+			if res, err := wf.Run(ctx); err != nil || !res.wait || res.done || res.requeueAfter != 23*time.Hour {
+				t.Fatalf("tokens=%d got res=%+v err=%v, want wait 23h", step.tokens, res, err)
+			}
+			var msgs herorunv1alpha1.SessionMessageList
+			if err := f.kubeClient.List(ctx, &msgs); err != nil || len(msgs.Items) != step.wantMsgs {
+				t.Fatalf("tokens=%d got %d messages (err=%v), want %d", step.tokens, len(msgs.Items), err, step.wantMsgs)
+			}
+			events, err := f.store.ReadEvents(ctx, f.repo.Key(), runID)
+			if err != nil || len(events) != step.wantMsgs {
+				t.Fatalf("tokens=%d got %d events (err=%v), want %d", step.tokens, len(events), err, step.wantMsgs)
+			}
+			if step.wantName != "" {
+				var msg herorunv1alpha1.SessionMessage
+				if err := f.kubeClient.Get(ctx, client.ObjectKey{Namespace: f.harness.Namespace(), Name: step.wantName}, &msg); err != nil {
+					t.Fatalf("Get %s: %v", step.wantName, err)
+				}
+				if !strings.Contains(msg.Spec.Text, step.wantPct) || !strings.Contains(msg.Spec.Text, "200000") {
+					t.Errorf("milestone message %q missing %s or ceiling", msg.Spec.Text, step.wantPct)
+				}
+				if events[len(events)-1].Kind != "session_context_milestone" {
+					t.Errorf("last event kind = %q, want session_context_milestone", events[len(events)-1].Kind)
+				}
+			}
+		}
+	})
+
+	t.Run("triggers graceful rotation at 100% and cancels after grace period", func(t *testing.T) {
+		ctx, now, runID := t.Context(), started.Add(time.Hour), "20261126T000000Z-ctxrot"
+		f, sess := setup(t, runID, &now, 24*time.Hour, limit, true, herorunv1alpha1.SessionPhaseRunning, limit)
+		wf := newRunWorkflow(f.orch, f.repo, f.run, f.hr)
+		if res, err := wf.Run(ctx); err != nil || !res.wait || res.done || res.requeueAfter != RotationGrace {
+			t.Fatalf("first res=%+v err=%v, want wait %v", res, err, RotationGrace)
+		}
+		now = now.Add(5 * time.Minute)
+		if res, err := wf.Run(ctx); err != nil || !res.wait || res.done || res.requeueAfter != RotationGrace-5*time.Minute {
+			t.Fatalf("mid-grace res=%+v err=%v, want wait %v", res, err, RotationGrace-5*time.Minute)
+		}
+		var msgs herorunv1alpha1.SessionMessageList
+		if err := f.kubeClient.List(ctx, &msgs); err != nil || len(msgs.Items) != 1 || msgs.Items[0].Name != rotationMessageName(sess.Name) {
+			t.Fatalf("got messages=%+v err=%v, want 1 rotation message", msgs.Items, err)
+		}
+		if events, err := f.store.ReadEvents(ctx, f.repo.Key(), runID); err != nil || len(events) != 1 || events[0].Kind != "session_rotation_requested" {
+			t.Fatalf("got events=%+v err=%v, want 1 session_rotation_requested", events, err)
+		}
+		now = now.Add(RotationGrace - 5*time.Minute)
+		if res, err := wf.Run(ctx); err != nil || !res.done || wf.run.Phase != state.PhaseNoImprovement {
+			t.Fatalf("post-grace res=%+v phase=%s err=%v, want done PhaseNoImprovement", res, wf.run.Phase, err)
+		}
+		var got herorunv1alpha1.Session
+		if err := f.kubeClient.Get(ctx, client.ObjectKey{Namespace: f.harness.Namespace(), Name: sess.Name}, &got); err != nil || got.Status.Phase != herorunv1alpha1.SessionPhaseCanceled {
+			t.Fatalf("Session phase=%q err=%v, want Canceled", got.Status.Phase, err)
+		}
+		f.run.Phase = state.PhaseWorking
+		if res, err := newRunWorkflow(f.orch, f.repo, f.run, f.hr).Run(ctx); err != nil || !res.done || f.run.Phase != state.PhaseNoImprovement {
+			t.Errorf("retry res=%+v phase=%s err=%v, want done PhaseNoImprovement", res, f.run.Phase, err)
+		}
+	})
+
+	t.Run("skips when disabled, non-eternal, or pending", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			eternal bool
+			limit   int64
+			phase   herorunv1alpha1.SessionPhase
+		}{
+			{"disabled", true, 0, herorunv1alpha1.SessionPhaseRunning},
+			{"non-eternal", false, limit, herorunv1alpha1.SessionPhaseRunning},
+			{"pending", true, limit, herorunv1alpha1.SessionPhasePending},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, now := t.Context(), started.Add(time.Hour)
+				f, _ := setup(t, "20261126T000000Z-ctxno", &now, 0, tc.limit, tc.eternal, tc.phase, 300000)
+				if res, err := newRunWorkflow(f.orch, f.repo, f.run, f.hr).Run(ctx); err != nil || !res.wait || res.done || res.requeueAfter != 0 {
+					t.Fatalf("got res=%+v err=%v, want wait 0", res, err)
+				}
+				var msgs herorunv1alpha1.SessionMessageList
+				if err := f.kubeClient.List(ctx, &msgs); err != nil || len(msgs.Items) != 0 {
+					t.Errorf("got %d messages (err=%v), want 0", len(msgs.Items), err)
 				}
 			})
 		}
