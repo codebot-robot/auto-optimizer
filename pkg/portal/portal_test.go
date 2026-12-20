@@ -580,7 +580,7 @@ func TestBinder_GRPC(t *testing.T) {
 			Status: portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_ACCEPTED,
 		}
 
-		if err := client.Bind(context.Background(), testPodUID, policy); err != nil {
+		if err := client.Bind(t.Context(), testPodUID, policy); err != nil {
 			t.Fatalf("expected nil error on accepted bind, got: %v", err)
 		}
 		if fakeServer.lastToken != "Bearer "+initialToken {
@@ -605,7 +605,7 @@ func TestBinder_GRPC(t *testing.T) {
 			Status: portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_ACCEPTED,
 		}
 
-		if err := client.Bind(context.Background(), testPodUID, policy); err != nil {
+		if err := client.Bind(t.Context(), testPodUID, policy); err != nil {
 			t.Fatalf("expected nil error on accepted bind, got: %v", err)
 		}
 		if fakeServer.lastToken != "Bearer "+rotatedToken {
@@ -620,7 +620,7 @@ func TestBinder_GRPC(t *testing.T) {
 			RefusalReason: "pod not found on node",
 		}
 
-		err := client.Bind(context.Background(), testPodUID, policy)
+		err := client.Bind(t.Context(), testPodUID, policy)
 		if err == nil {
 			t.Fatal("expected error on refused bind, got nil")
 		}
@@ -636,7 +636,7 @@ func TestBinder_GRPC(t *testing.T) {
 			RefusalReason: "waiting for node agent",
 		}
 
-		err := client.Bind(context.Background(), testPodUID, policy)
+		err := client.Bind(t.Context(), testPodUID, policy)
 		if err == nil {
 			t.Fatal("expected error on pending bind, got nil")
 		}
@@ -662,7 +662,7 @@ func TestBinder_GRPC(t *testing.T) {
 		}
 		defer wrongClient.Close()
 
-		err = wrongClient.Bind(context.Background(), testPodUID, policy)
+		err = wrongClient.Bind(t.Context(), testPodUID, policy)
 		if err == nil {
 			t.Fatal("expected error with wrong CA, got nil")
 		}
@@ -679,7 +679,7 @@ func TestBinder_GRPC(t *testing.T) {
 		}
 		defer badTokenClient.Close()
 
-		err = badTokenClient.Bind(context.Background(), testPodUID, policy)
+		err = badTokenClient.Bind(t.Context(), testPodUID, policy)
 		if err == nil {
 			t.Fatal("expected error for missing token file, got nil")
 		}
