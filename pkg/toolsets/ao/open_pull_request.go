@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package ao provides control-plane tools for auto-optimizer sessions.
 package ao
 
 import (
@@ -28,59 +27,85 @@ import (
 
 var _ tools.Tool = &OpenPullRequestTool{}
 
-// OpenPullRequestExpectation holds the expected repository URL and branch for a run.
+// OpenPullRequestExpectation specifies the expected repository URL and branch
+// for a run's pull request.
 type OpenPullRequestExpectation struct {
+	// Repository is the expected remote repository URL.
 	Repository string
-	Branch     string
-}
-
-// OpenPullRequestRequest holds the validated parameters for opening a pull request.
-type OpenPullRequestRequest struct {
-	Repository string
-	Branch     string
-	Title      string
-	Body       string
-}
-
-// OpenPullRequestResult holds the outcome of opening a pull request inline.
-type OpenPullRequestResult struct {
-	Number int
-	URL    string
+	// Branch is the expected git branch name.
 	Branch string
+}
+
+// OpenPullRequestRequest holds the validated parameters that
+// [OpenPullRequestTool] passes to an [OpenPullRequestFunc] for inline creation.
+type OpenPullRequestRequest struct {
+	// Repository is the target remote repository URL.
+	Repository string
+	// Branch is the target git branch name.
+	Branch string
+	// Title is the pull request title.
+	Title string
+	// Body is the pull request description.
+	Body string
+}
+
+// OpenPullRequestResult holds the outcome that an [OpenPullRequestFunc] returns
+// after pushing commits and opening or reusing a pull request inline.
+type OpenPullRequestResult struct {
+	// Number is the pull request number when the forge opened or reused one.
+	Number int
+	// URL is the web URL of the pull request. It is empty when the forge does
+	// not support pull requests.
+	URL string
+	// Branch is the git branch that the control plane pushed to the remote
+	// repository.
+	Branch string
+	// Reused reports whether the control plane reused an existing pull request
+	// instead of creating a new one.
 	Reused bool
 }
 
-// OpenPullRequestFunc executes pull request creation inline in the control plane.
+// OpenPullRequestFunc pushes commits and opens a pull request inline in the
+// control plane without ending the calling session.
 type OpenPullRequestFunc func(ctx context.Context, req OpenPullRequestRequest) (*OpenPullRequestResult, error)
 
-// OpenPullRequestTool is a run-scoped tool that opens a pull request inline when
-// configured with an OpenPullRequestFunc, or records the request and ends the
-// session with session.ErrPullRequestRequested when no callback is set.
+// OpenPullRequestTool validates a session's request to open a pull request.
+// When [OpenPullRequestTool.WithOpener] sets an [OpenPullRequestFunc], the tool
+// opens the pull request inline and keeps the session running. Otherwise it
+// records the request and returns [session.ErrPullRequestRequested] so the
+// control plane ends the session and pushes the commits.
 type OpenPullRequestTool struct {
 	expected OpenPullRequestExpectation
 	opener   OpenPullRequestFunc
 
+	// Repository is the target repository URL. Run defaults it when empty.
 	Repository string `json:"repository,omitempty"`
-	Branch     string `json:"branch,omitempty"`
-	Title      string `json:"title"`
-	Body       string `json:"body"`
+	// Branch is the target git branch name. Run defaults it when empty.
+	Branch string `json:"branch,omitempty"`
+	// Title is the pull request title.
+	Title string `json:"title"`
+	// Body is the pull request description.
+	Body string `json:"body"`
 }
 
-// NewOpenPullRequestTool returns a new OpenPullRequestTool instance.
+// NewOpenPullRequestTool returns an OpenPullRequestTool that validates calls
+// against expected.
 func NewOpenPullRequestTool(expected OpenPullRequestExpectation) *OpenPullRequestTool {
 	return &OpenPullRequestTool{
 		expected: expected,
 	}
 }
 
-// WithOpener configures an optional control-plane callback that opens the pull
-// request inline and keeps the session running.
+// WithOpener configures an optional [OpenPullRequestFunc] that opens the pull
+// request inline while keeping the session running. It returns t for chaining.
 func (t *OpenPullRequestTool) WithOpener(fn OpenPullRequestFunc) *OpenPullRequestTool {
 	t.opener = fn
 	return t
 }
 
-// Schema implements tools.Tool.
+// Schema returns the LLM tool definition for the open_pull_request tool. It
+// notes that the session ends after the call unless
+// [OpenPullRequestTool.WithOpener] sets an inline opener.
 func (t *OpenPullRequestTool) Schema() llm.Tool {
 	desc := "Call this tool to open a pull request. " +
 		"You must commit your changes with git before calling this tool: " +
@@ -120,12 +145,14 @@ func (t *OpenPullRequestTool) Schema() llm.Tool {
 	}
 }
 
-// Run implements tools.Tool. It defaults omitted repository and branch values
-// to the expected values, verifies any provided values match the expected values,
-// rejects an empty title with a tool error, and verifies the working tree is clean
-// via git status in the sandbox. When an OpenPullRequestFunc is configured, it
-// executes the callback inline and keeps the session running; otherwise it returns
-// session.ErrPullRequestRequested to signal the control plane to take over.
+// Run validates the pull request parameters and checks that the sandbox git
+// working tree has no uncommitted changes. It defaults empty Repository and
+// Branch fields to the expected values and rejects mismatched values or a
+// blank title. When [OpenPullRequestTool.WithOpener] sets a callback, Run
+// clears the input fields for reuse, invokes the callback inline, and keeps the
+// session running. Otherwise Run returns [session.ErrPullRequestRequested] so
+// the control plane ends the session, pushes commits, and opens the pull
+// request.
 func (t *OpenPullRequestTool) Run(ctx context.Context, sandbox tools.Sandbox) (llm.Message, error) {
 	repo, branch, title, body := t.Repository, t.Branch, t.Title, t.Body
 	if t.opener != nil {
