@@ -226,7 +226,10 @@ func TestWithSecurityHeaders_AuthResponses(t *testing.T) {
 
 	stateCookie := &http.Cookie{Name: auth.OAuthStateCookieName, Value: "s1"}
 	sessionCookie := &http.Cookie{Name: auth.CookieName, Value: sessionVal}
-	logoutForm := url.Values{"csrf": {auth.CSRFToken(sessionVal, sessionKey)}}.Encode()
+	crossSiteLogout := reqWith(http.MethodPost, "/logout", "", "", sessionCookie)
+	crossSiteLogout.Header.Set("Sec-Fetch-Site", "cross-site")
+	sameOriginLogout := reqWith(http.MethodPost, "/logout", "", "", sessionCookie)
+	sameOriginLogout.Header.Set("Sec-Fetch-Site", "same-origin")
 
 	for _, tc := range []struct {
 		name       string
@@ -238,8 +241,8 @@ func TestWithSecurityHeaders_AuthResponses(t *testing.T) {
 		{"callback missing state", reqWith(http.MethodGet, "/auth/github/callback?code=octocat&state=s1", "", ""), http.StatusBadRequest, false},
 		{"callback forbidden html", reqWith(http.MethodGet, "/auth/github/callback?code=intruder&state=s1", "", "", stateCookie), http.StatusForbidden, true},
 		{"callback allowed redirect", reqWith(http.MethodGet, "/auth/github/callback?code=octocat&state=s1", "", "", stateCookie), http.StatusSeeOther, false},
-		{"logout csrf rejected", reqWith(http.MethodPost, "/logout", "", ""), http.StatusForbidden, false},
-		{"logout redirect", reqWith(http.MethodPost, "/logout", logoutForm, "", sessionCookie), http.StatusSeeOther, false},
+		{"logout cross-origin rejected", crossSiteLogout, http.StatusForbidden, false},
+		{"logout redirect", sameOriginLogout, http.StatusSeeOther, false},
 		{"unauthenticated html redirect", reqWith(http.MethodGet, "/", "", "text/html"), http.StatusSeeOther, false},
 		{"unauthenticated api request", reqWith(http.MethodPost, "/sessions", "", ""), http.StatusUnauthorized, false},
 		{"authenticated page single headers", reqWith(http.MethodGet, "/", "", "", sessionCookie), http.StatusOK, true},

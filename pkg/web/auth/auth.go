@@ -292,10 +292,7 @@ func ClearSessionCookie(w http.ResponseWriter) {
 // issued by [NewGitHubHandler].
 const SessionDuration = 24 * time.Hour
 
-const (
-	maxOAuthResponseBytes = 1 << 20
-	maxLogoutBodyBytes    = 4 << 10
-)
+const maxOAuthResponseBytes = 1 << 20
 
 var errOAuthResponseTooLarge = errors.New("OAuth response body exceeded size limit")
 
@@ -442,13 +439,14 @@ func (o *GitHubOptions) Validate() error {
 // NewGitHubHandler returns an [http.Handler] that serves the GitHub OAuth
 // /login, /auth/github/callback, and /logout endpoints and delegates all other
 // requests to next wrapped in [NewMiddleware].
-// It validates opts and key before returning the handler.
+// It validates opts and key before returning the handler and protects non-safe
+// requests with [http.NewCrossOriginProtection].
 //
 // GET /login redirects the browser to GitHub with a random state cookie.
 // GET /auth/github/callback exchanges the authorization code, checks that the
 // GitHub login appears in opts.AllowedUsers, and sets a signed session cookie
-// valid for [SessionDuration]. POST /logout requires a valid [CSRFToken] in
-// the csrf form field before clearing the session cookie.
+// valid for [SessionDuration]. POST /logout clears the session cookie and
+// redirects to /login.
 func NewGitHubHandler(opts GitHubOptions, key []byte, now func() time.Time, next http.Handler) (http.Handler, error) {
 	if err := opts.Validate(); err != nil {
 		return nil, err
@@ -461,7 +459,7 @@ func NewGitHubHandler(opts GitHubOptions, key []byte, now func() time.Time, next
 		now = time.Now
 	}
 
-	return &gitHubHandler{
+	h := &gitHubHandler{
 		opts:   opts,
 		key:    key,
 		now:    now,
@@ -472,7 +470,8 @@ func NewGitHubHandler(opts GitHubOptions, key []byte, now func() time.Time, next
 				return http.ErrUseLastResponse
 			},
 		},
-	}, nil
+	}
+	return http.NewCrossOriginProtection().Handler(h), nil
 }
 
 type gitHubHandler struct {
@@ -498,39 +497,6 @@ func (h *gitHubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *gitHubHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	cookie, err := r.Cookie(CookieName)
-	if err != nil || cookie.Value == "" {
-		http.Error(w, "Forbidden: CSRF token missing or invalid", http.StatusForbidden)
-		return
-	}
-	if _, err := Decode(h.key, cookie.Value, h.now()); err != nil && !errors.Is(err, ErrExpiredSession) {
-		http.Error(w, "Forbidden: CSRF token missing or invalid", http.StatusForbidden)
-		return
-	}
-	if r.PostForm == nil && r.Body != nil {
-		r.Body = http.MaxBytesReader(w, r.Body, maxLogoutBodyBytes)
-	}
-	if err := r.ParseForm(); err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			scoped.Log(r.Context()).V(2).Info("rejected oversized logout request", "limit", maxBytesErr.Limit, "error", err)
-			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
-			return
-		}
-		scoped.Log(r.Context()).V(2).Info("rejected malformed logout request", "error", err)
-		http.Error(w, "invalid form data", http.StatusBadRequest)
-		return
-	}
-	formToken := r.PostForm.Get("csrf")
-	if formToken == "" {
-		http.Error(w, "Forbidden: CSRF token missing or invalid", http.StatusForbidden)
-		return
-	}
-	expected := CSRFToken(cookie.Value, h.key)
-	if expected == "" || !hmac.Equal([]byte(formToken), []byte(expected)) {
-		http.Error(w, "Forbidden: CSRF token missing or invalid", http.StatusForbidden)
-		return
-	}
 	ClearSessionCookie(w)
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
