@@ -12,7 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package github implements the Forge and ChangeRequestCreator interfaces for GitHub.
+// Package github implements [forge.Forge], [forge.ChangeRequestCreator],
+// [forge.PullRequestReader], [forge.CheckRunLister],
+// [forge.PullRequestCommenter], [forge.PullRequestUpdater], and
+// [forge.PushCredentialer] for GitHub repositories.
+//
+// Callers authenticate [Forge] with a personal access token through [New] or
+// with a GitHub App private key through [NewApp]. [Forge] caches read responses
+// by ETag to reduce API usage. It also stops read calls when the remaining
+// GitHub rate limit drops below a configurable floor.
 package github
 
 import (
@@ -62,7 +70,12 @@ type cachedResponse struct {
 	body []byte
 }
 
-// Forge implements forge.Forge, forge.ChangeRequestCreator, forge.PullRequestReader, forge.CheckRunLister, forge.PullRequestCommenter, forge.PullRequestUpdater, and forge.PushCredentialer for GitHub.
+// Forge talks to GitHub for git reads, pull request operations, and push
+// credentials. It implements [forge.Forge], [forge.ChangeRequestCreator],
+// [forge.PullRequestReader], [forge.CheckRunLister],
+// [forge.PullRequestCommenter], [forge.PullRequestUpdater], and
+// [forge.PushCredentialer]. Forge is safe for concurrent use by multiple
+// goroutines.
 type Forge struct {
 	token          string
 	app            *appAuth
@@ -82,20 +95,24 @@ var _ forge.Forge = (*Forge)(nil)
 var _ forge.ChangeRequestCreator = (*Forge)(nil)
 var _ forge.PushCredentialer = (*Forge)(nil)
 
-// Option configures Forge settings.
+// Option configures a [Forge] during construction with [New], [NewApp], or
+// [NewFromEnv].
 type Option func(*Forge)
 
-// WithBaseURL overrides the GitHub REST API base URL (useful for tests).
+// WithBaseURL overrides the GitHub REST API base URL. By default, [Forge] uses
+// https://api.github.com. WithBaseURL trims any trailing slash from baseURL.
 func WithBaseURL(baseURL string) Option {
 	return func(f *Forge) {
 		f.baseURL = strings.TrimRight(baseURL, "/")
 	}
 }
 
-// WithHTTPClient overrides the default HTTP client.
-// When client.CheckRedirect is nil, API requests apply [forge.CheckRedirect]
-// without mutating client.
-// It ignores a nil client so Forge retains its default client with a timeout.
+// WithHTTPClient sets the HTTP client that [Forge] uses for GitHub API requests
+// and GitHub App git remotes. By default, [Forge] uses a dedicated
+// [http.Client] with a 30-second timeout. When client.CheckRedirect is nil,
+// GitHub API requests apply [forge.CheckRedirect] on a shallow copy without
+// mutating client. WithHTTPClient ignores a nil client so [Forge] keeps its
+// default client.
 func WithHTTPClient(client *http.Client) Option {
 	return func(f *Forge) {
 		if client != nil {
@@ -104,14 +121,18 @@ func WithHTTPClient(client *http.Client) Option {
 	}
 }
 
-// WithRateLimitFloor sets the minimum rate limit floor before stopping read calls.
+// WithRateLimitFloor sets the minimum remaining GitHub API quota that [Forge]
+// requires before sending read requests. When remaining calls drop below floor,
+// read methods return a [forge.RateLimitFloorError] without contacting GitHub.
+// The default floor is 100.
 func WithRateLimitFloor(floor int) Option {
 	return func(f *Forge) {
 		f.rateLimitFloor = floor
 	}
 }
 
-// WithRemote overrides the underlying forge used for ListRefs and FetchTree.
+// WithRemote overrides the underlying [forge.Forge] that [Forge.ListRefs],
+// [Forge.FetchTree], and [Forge.DefaultBranch] delegate to.
 func WithRemote(remote forge.Forge) Option {
 	return func(f *Forge) {
 		f.remote = remote
@@ -146,7 +167,10 @@ func (f *Forge) apiClient() *http.Client {
 	return &cp
 }
 
-// New creates a new GitHub Forge authenticated with the given personal access token.
+// New returns a [Forge] that authenticates with the personal access token. When
+// token is non-empty and callers do not pass [WithRemote], New configures a git
+// remote that authenticates with x-access-token credentials. An empty token
+// leaves requests unauthenticated.
 func New(token string, opts ...Option) *Forge {
 	f := newForge(opts...)
 	f.token = token
@@ -160,10 +184,12 @@ func New(token string, opts ...Option) *Forge {
 	return f
 }
 
-// NewFromEnv creates a GitHub Forge from environment variables.
-// When GITHUB_APP_ID is set, it reads the private key from GITHUB_APP_PRIVATE_KEY
-// or GITHUB_APP_PRIVATE_KEY_FILE and fails if the key is missing or invalid.
-// Otherwise it falls back to GITHUB_TOKEN, returning (nil, nil) when unset.
+// NewFromEnv builds a [Forge] from process environment variables. When
+// GITHUB_APP_ID is non-empty, NewFromEnv reads the RSA private key from
+// GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_FILE and delegates to
+// [NewApp]. It returns an error if GITHUB_APP_ID has no valid key. Otherwise,
+// NewFromEnv uses GITHUB_TOKEN with [New]. If both GITHUB_APP_ID and
+// GITHUB_TOKEN are empty, NewFromEnv returns nil and a nil error.
 func NewFromEnv(opts ...Option) (*Forge, error) {
 	if appID := strings.TrimSpace(os.Getenv("GITHUB_APP_ID")); appID != "" {
 		keyPEM := []byte(os.Getenv("GITHUB_APP_PRIVATE_KEY"))
@@ -214,7 +240,12 @@ func (f *Forge) remoteFor(ctx context.Context, repoURL string) (forge.Forge, err
 	return forge.NewGitRemote(), nil
 }
 
-// PushCredentials returns HTTP basic auth credentials for a control-plane git push.
+// PushCredentials returns HTTP basic authentication credentials for a
+// control-plane git push to repoURL. For GitHub App authentication, it fetches
+// or reuses a cached installation token as the x-access-token password. For a
+// personal access token, it returns x-access-token and that token. It returns
+// empty strings when unauthenticated or when fetching an installation token
+// fails.
 func (f *Forge) PushCredentials(repoURL string) (username, password string) {
 	if f.app != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), pushTokenTimeout)
@@ -232,7 +263,8 @@ func (f *Forge) PushCredentials(repoURL string) (username, password string) {
 	return "x-access-token", f.token
 }
 
-// ListRefs queries references from the repository using the underlying gitremote forge.
+// ListRefs queries git references for repoURL through the underlying git remote
+// and returns a map from reference name to commit SHA.
 func (f *Forge) ListRefs(ctx context.Context, repoURL string) (map[string]string, error) {
 	r, err := f.remoteFor(ctx, repoURL)
 	if err != nil {
@@ -241,10 +273,10 @@ func (f *Forge) ListRefs(ctx context.Context, repoURL string) (map[string]string
 	return r.ListRefs(ctx, repoURL)
 }
 
-// FetchTree retrieves the file tree at the given commit using the underlying gitremote forge.
-// If prefix is non-empty, only files under that path prefix are read;
-// blobs outside the prefix are skipped without reading their contents.
-// If prefix is empty, all files in the tree are fetched.
+// FetchTree retrieves the file tree for repoURL at commit through the
+// underlying git remote. When prefix is non-empty, the remote reads only files
+// under that path prefix and skips all other blobs. When prefix is empty, the
+// remote reads every file in the tree.
 func (f *Forge) FetchTree(ctx context.Context, repoURL string, commit string, prefix string) (fs.FS, error) {
 	r, err := f.remoteFor(ctx, repoURL)
 	if err != nil {
@@ -253,7 +285,8 @@ func (f *Forge) FetchTree(ctx context.Context, repoURL string, commit string, pr
 	return r.FetchTree(ctx, repoURL, commit, prefix)
 }
 
-// DefaultBranch queries the repository's default branch using the underlying gitremote forge.
+// DefaultBranch queries the default branch name for repoURL through the
+// underlying git remote.
 func (f *Forge) DefaultBranch(ctx context.Context, repoURL string) (string, error) {
 	r, err := f.remoteFor(ctx, repoURL)
 	if err != nil {
@@ -389,7 +422,11 @@ func (e *httpStatusError) Error() string {
 	return fmt.Sprintf("github API %s %s returned %d: %s", e.method, e.path, e.statusCode, e.body)
 }
 
-// ListPullRequests lists pull requests for the repository URL, filtering by head branch prefix if provided.
+// ListPullRequests queries pull requests for repoURL across all states. When
+// headPrefix is non-empty, it returns only pull requests whose head branch
+// starts with headPrefix. ListPullRequests caches responses by ETag and fails
+// with a [forge.RateLimitFloorError] when the remaining rate limit drops below
+// the configured floor.
 func (f *Forge) ListPullRequests(ctx context.Context, repoURL, headPrefix string) ([]forge.PullRequest, error) {
 	owner, name, err := parseRepo(repoURL)
 	if err != nil {
@@ -443,7 +480,11 @@ func (f *Forge) ListPullRequests(ctx context.Context, repoURL, headPrefix string
 	return result, nil
 }
 
-// OpenPullRequest opens a new pull request on GitHub.
+// OpenPullRequest creates a pull request on GitHub from head into base for
+// repoURL with the given title and body. It updates rate-limit tracking from
+// the response headers. When GitHub rejects the request with HTTP 422 because a
+// pull request already exists for head and base, OpenPullRequest returns a
+// [forge.PullRequestExistsError].
 func (f *Forge) OpenPullRequest(ctx context.Context, repoURL, head, base, title, body string) (*forge.PullRequest, error) {
 	owner, name, err := parseRepo(repoURL)
 	if err != nil {
