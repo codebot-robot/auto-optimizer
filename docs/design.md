@@ -184,8 +184,8 @@ Tools split across the sandbox boundary:
 - **Sandbox tools** inspect files, edit code, and run shell commands inside the
   worker container.
 - **Control-plane tools** coordinate run-level actions such as managing pull
-  requests, pausing a session with `wait`, ending a session with `finish`, and
-  managing child sessions.
+  requests, inspecting context size with `get_context_size`, pausing a session
+  with `wait`, ending a session with `finish`, and managing child sessions.
 
 Run-scoped sessions manage pull requests through five control-plane tools:
 
@@ -198,7 +198,8 @@ Run-scoped sessions manage pull requests through five control-plane tools:
   compact summaries with state and merged status, optionally filtered by state,
   head branch prefix, and limit.
 - **`get_pull_request`** reads pull request metadata, top-level comments,
-  inline review comments, reviews, and CI check runs.
+  inline review comments, reviews, and CI check runs with their line-level
+  annotations.
 - **`update_pull_request`** verifies follow-up commits, exports them from the
   sandbox, pushes them with a lease onto an open `auto-optimizer/` pull request
   branch, and optionally updates the pull request title or body.
@@ -210,12 +211,21 @@ through the forge, so sandboxes hold no GitHub credentials.
 
 A top-level session can delegate work to child sessions up to a bounded tree
 depth. Child sessions share the parent's sandbox, workspace, deadline, and turn
-budget. They coordinate through workspace files and control-plane messages, and
-they can pause without spending model turns while waiting for messages, child
-completion, pull request updates, or scheduled wakeups. On a control-plane
-restart, the `Session` controller reconciles every non-terminal root and child
-`Session` resource from its durable transcript unless its parent session is
-already terminal.
+budget. They coordinate through workspace files and control-plane messages. They
+can pause without spending model turns while waiting for messages, child
+completion, pull request or CI check-run updates, or scheduled wakeups. On a
+control-plane restart, the `Session` controller reconciles every non-terminal
+root and child `Session` resource from its durable transcript unless its parent
+session is already terminal.
+
+The `Session` controller records each session's latest prompt token count and
+cumulative prompt and completion tokens on `Session` status. Sessions can check
+their own context usage with `get_context_size` and inspect token counts across
+the run's sessions with `list_sessions`. For eternal goals, the orchestrator
+sends context-size notifications to the root session at 50% and 75% of the
+configured prompt-token rotation ceiling. When a root session reaches either the
+wall-clock rotation interval or the prompt-token ceiling, the orchestrator
+requests rotation and cancels the session after a grace period.
 
 The control plane also exposes a gRPC session API for CLI and programmatic
 clients. It runs one active turn per session at a time, creates sandboxes lazily
