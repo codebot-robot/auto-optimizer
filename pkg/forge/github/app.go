@@ -174,7 +174,7 @@ func (f *Forge) installationTokenForRepo(ctx context.Context, repoURL string) (i
 		var inst struct {
 			ID int64 `json:"id"`
 		}
-		if err := f.appRequest(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/installation", owner, name), &inst); err != nil {
+		if err := f.appRequest(ctx, http.MethodGet, repoPath(owner, name)+"/installation", &inst); err != nil {
 			return installationToken{}, err
 		}
 		if inst.ID == 0 {

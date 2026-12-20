@@ -54,7 +54,7 @@ func (f *Forge) UpdatePullRequest(ctx context.Context, repoURL string, number in
 		return nil, fmt.Errorf("marshaling pull request update payload: %w", err)
 	}
 
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", f.baseURL, owner, name, number)
+	endpoint := fmt.Sprintf("%s%s/pulls/%d", f.baseURL, repoPath(owner, name), number)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint, bytes.NewReader(reqData))
 	if err != nil {
 		return nil, fmt.Errorf("creating pull request update request: %w", err)
