@@ -332,6 +332,138 @@ func TestConditionalRequests_304ReturnsCachedBody(t *testing.T) {
 	}
 }
 
+func TestETagCache_LRUPromotionAndEviction(t *testing.T) {
+	type repoState struct {
+		etag string
+		num  int
+	}
+	var mu sync.Mutex
+	repos := map[string]repoState{
+		"/repos/owner/r1/pulls": {etag: `"e1"`, num: 1},
+		"/repos/owner/r2/pulls": {etag: `"e2"`, num: 2},
+		"/repos/owner/r3/pulls": {etag: `"e3"`, num: 3},
+		"/repos/owner/r4/pulls": {etag: `"e4"`, num: 4},
+		"/repos/owner/r5/pulls": {etag: `"e5"`, num: 5},
+	}
+	lastINM := make(map[string]string)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		st := repos[r.URL.Path]
+		inm := r.Header.Get("If-None-Match")
+		lastINM[r.URL.Path] = inm
+		mu.Unlock()
+
+		if inm != "" && inm == st.etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", st.etag)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `[{"number": %d, "head": {"ref": "ao/g/1"}, "base": {"ref": "main"}}]`, st.num)
+	}))
+	defer server.Close()
+
+	const limit = 3
+	client := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()), WithCacheSize(limit))
+	ctx := t.Context()
+
+	fetch := func(repo string, wantNum int, wantINM string) {
+		t.Helper()
+		prs, err := client.ListPullRequests(ctx, "https://github.com/owner/"+repo, "")
+		if err != nil {
+			t.Fatalf("ListPullRequests(%s) failed: %v", repo, err)
+		}
+		if len(prs) != 1 || prs[0].Number != wantNum {
+			t.Fatalf("ListPullRequests(%s) = %v; want PR #%d", repo, prs, wantNum)
+		}
+		mu.Lock()
+		gotINM := lastINM["/repos/owner/"+repo+"/pulls"]
+		mu.Unlock()
+		if gotINM != wantINM {
+			t.Fatalf("If-None-Match for %s = %q; want %q", repo, gotINM, wantINM)
+		}
+		if got := len(client.cache.entries); got > limit || got != client.cache.order.Len() {
+			t.Fatalf("cache size = %d (list=%d); want <= %d and matching", got, client.cache.order.Len(), limit)
+		}
+	}
+
+	// Fill the cache with r1, r2, and r3.
+	fetch("r1", 1, "")
+	fetch("r2", 2, "")
+	fetch("r3", 3, "")
+
+	// Promote r1 via 304 Not Modified so r2 becomes least recently used.
+	fetch("r1", 1, `"e1"`)
+
+	// Insert r4 to evict untouched r2 while promoted r1 survives.
+	fetch("r4", 4, "")
+	fetch("r1", 1, `"e1"`)
+	fetch("r2", 2, "")
+
+	// Refresh r4 via 200 OK with a new ETag so r4 moves ahead of r1.
+	mu.Lock()
+	repos["/repos/owner/r4/pulls"] = repoState{etag: `"e4-v2"`, num: 40}
+	mu.Unlock()
+	fetch("r4", 40, `"e4"`)
+
+	// Insert r5 to evict r1 while refreshed r4 survives.
+	fetch("r5", 5, "")
+	fetch("r4", 40, `"e4-v2"`)
+	fetch("r1", 1, "")
+}
+
+func TestETagCache_SizeBoundAndDisabledCap(t *testing.T) {
+	if got := New("token").cache.maxEntries; got != defaultCacheEntries {
+		t.Fatalf("default cache cap = %d; want %d", got, defaultCacheEntries)
+	}
+
+	var calls atomic.Int32
+	var lastINM atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inm := r.Header.Get("If-None-Match")
+		lastINM.Store(inm)
+		etag := fmt.Sprintf(`"e-%s-%d"`, r.URL.Path, calls.Add(1)%2)
+		if inm != "" && inm == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `[]`)
+	}))
+	defer server.Close()
+
+	const limit = 4
+	client := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()), WithCacheSize(limit))
+	ctx := t.Context()
+
+	for i := range 20 {
+		repo := fmt.Sprintf("https://github.com/owner/repo-%d", i%7)
+		if _, err := client.ListPullRequests(ctx, repo, ""); err != nil {
+			t.Fatalf("request %d failed: %v", i, err)
+		}
+		if got := len(client.cache.entries); got > limit || got != client.cache.order.Len() {
+			t.Fatalf("after request %d: cache len=%d list=%d; want <= %d", i, got, client.cache.order.Len(), limit)
+		}
+	}
+
+	for _, capVal := range []int{0, -1} {
+		disabled := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()), WithCacheSize(capVal))
+		for range 2 {
+			if _, err := disabled.ListPullRequests(ctx, "https://github.com/owner/disabled", ""); err != nil {
+				t.Fatalf("disabled cache (%d) read failed: %v", capVal, err)
+			}
+		}
+		if got := len(disabled.cache.entries); got != 0 {
+			t.Errorf("disabled cache (%d) len = %d; want 0", capVal, got)
+		}
+		if got, _ := lastINM.Load().(string); got != "" {
+			t.Errorf("disabled cache (%d) sent If-None-Match = %q; want empty", capVal, got)
+		}
+	}
+}
+
 func TestRateLimitFloor_StopsReads(t *testing.T) {
 	var serverRequests int32
 

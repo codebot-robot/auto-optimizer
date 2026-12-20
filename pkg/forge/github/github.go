@@ -25,6 +25,7 @@ package github
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -48,6 +49,7 @@ const (
 	defaultBaseURL        = "https://api.github.com"
 	defaultRateLimitFloor = 100
 	defaultHTTPTimeout    = 30 * time.Second
+	defaultCacheEntries   = 512
 	maxResponseBytes      = 10 << 20
 	githubAPIVersion      = "2022-11-28"
 )
@@ -70,6 +72,72 @@ type cachedResponse struct {
 	body []byte
 }
 
+type cacheEntry struct {
+	key      string
+	response cachedResponse
+}
+
+// etagCache stores ETag responses with least-recently-used eviction.
+// Callers must hold Forge.mu when accessing an etagCache.
+type etagCache struct {
+	maxEntries int
+	entries    map[string]*list.Element
+	order      *list.List // Front holds the most recently used entry.
+}
+
+func newETagCache(maxEntries int) *etagCache {
+	if maxEntries <= 0 {
+		return &etagCache{}
+	}
+	return &etagCache{
+		maxEntries: maxEntries,
+		entries:    make(map[string]*list.Element),
+		order:      list.New(),
+	}
+}
+
+func (c *etagCache) peek(key string) (cachedResponse, bool) {
+	if c == nil || c.maxEntries <= 0 {
+		return cachedResponse{}, false
+	}
+	elem, ok := c.entries[key]
+	if !ok {
+		return cachedResponse{}, false
+	}
+	return elem.Value.(*cacheEntry).response, true
+}
+
+func (c *etagCache) touch(key string, resp cachedResponse) {
+	if c == nil || c.maxEntries <= 0 {
+		return
+	}
+	if elem, ok := c.entries[key]; ok {
+		c.order.MoveToFront(elem)
+		return
+	}
+	c.put(key, resp)
+}
+
+func (c *etagCache) put(key string, resp cachedResponse) {
+	if c == nil || c.maxEntries <= 0 {
+		return
+	}
+	if elem, ok := c.entries[key]; ok {
+		elem.Value.(*cacheEntry).response = resp
+		c.order.MoveToFront(elem)
+		return
+	}
+	for c.order.Len() >= c.maxEntries {
+		oldest := c.order.Back()
+		if oldest == nil {
+			break
+		}
+		c.order.Remove(oldest)
+		delete(c.entries, oldest.Value.(*cacheEntry).key)
+	}
+	c.entries[key] = c.order.PushFront(&cacheEntry{key: key, response: resp})
+}
+
 // Forge talks to GitHub for git reads, pull request operations, and push
 // credentials. It implements [forge.Forge], [forge.ChangeRequestCreator],
 // [forge.PullRequestReader], [forge.CheckRunLister],
@@ -86,7 +154,7 @@ type Forge struct {
 	now            func() time.Time
 
 	mu                 sync.Mutex
-	cache              map[string]cachedResponse
+	cache              *etagCache
 	rateLimitRemaining *int
 	rateLimitReset     time.Time
 	rateLimitLogged    bool
@@ -132,6 +200,14 @@ func WithRateLimitFloor(floor int) Option {
 	}
 }
 
+// WithCacheSize sets the maximum number of ETag responses kept in memory.
+// A non-positive value disables the response cache.
+func WithCacheSize(maxEntries int) Option {
+	return func(f *Forge) {
+		f.cache = newETagCache(maxEntries)
+	}
+}
+
 // WithRemote overrides the underlying [forge.Forge] that [Forge.ListRefs],
 // [Forge.FetchTree], and [Forge.DefaultBranch] delegate to.
 func WithRemote(remote forge.Forge) Option {
@@ -145,7 +221,7 @@ func newForge(opts ...Option) *Forge {
 		baseURL:        defaultBaseURL,
 		httpClient:     &http.Client{Timeout: defaultHTTPTimeout},
 		rateLimitFloor: defaultRateLimitFloor,
-		cache:          make(map[string]cachedResponse),
+		cache:          newETagCache(defaultCacheEntries),
 	}
 	for _, opt := range opts {
 		opt(f)
@@ -383,7 +459,7 @@ func (f *Forge) doRead(ctx context.Context, req *http.Request) ([]byte, error) {
 
 	cacheKey := req.URL.String()
 	f.mu.Lock()
-	cached, hasCached := f.cache[cacheKey]
+	cached, hasCached := f.cache.peek(cacheKey)
 	f.mu.Unlock()
 
 	if hasCached && cached.etag != "" {
@@ -404,6 +480,9 @@ func (f *Forge) doRead(ctx context.Context, req *http.Request) ([]byte, error) {
 
 	if resp.StatusCode == http.StatusNotModified {
 		if hasCached {
+			f.mu.Lock()
+			f.cache.touch(cacheKey, cached)
+			f.mu.Unlock()
 			return cached.body, nil
 		}
 		return nil, fmt.Errorf("received 304 Not Modified without cached body for %s", cacheKey)
@@ -426,10 +505,10 @@ func (f *Forge) doRead(ctx context.Context, req *http.Request) ([]byte, error) {
 	etag := resp.Header.Get("ETag")
 	if etag != "" {
 		f.mu.Lock()
-		f.cache[cacheKey] = cachedResponse{
+		f.cache.put(cacheKey, cachedResponse{
 			etag: etag,
 			body: body,
-		}
+		})
 		f.mu.Unlock()
 	}
 
