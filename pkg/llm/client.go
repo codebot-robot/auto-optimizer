@@ -197,10 +197,18 @@ type FunctionCall struct {
 	ThoughtSignature string `json:"thought_signature,omitempty"`
 }
 
+// TokenUsage represents token counts reported by the chat completions API.
+type TokenUsage struct {
+	PromptTokens     int64 `json:"prompt_tokens,omitempty"`
+	CompletionTokens int64 `json:"completion_tokens,omitempty"`
+	TotalTokens      int64 `json:"total_tokens,omitempty"`
+}
+
 // ChatCompletionResponse represents the response body from the chat completions API.
 type ChatCompletionResponse struct {
-	ID      string   `json:"id"`
-	Choices []Choice `json:"choices"`
+	ID      string      `json:"id"`
+	Choices []Choice    `json:"choices"`
+	Usage   *TokenUsage `json:"usage,omitempty"`
 }
 
 // Choice represents a single completion choice returned by the model.

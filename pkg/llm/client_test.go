@@ -525,6 +525,58 @@ func TestCreateChatCompletion_ResponseBodyLimit(t *testing.T) {
 	})
 }
 
+func TestCreateChatCompletion_TokenUsage(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want *TokenUsage
+	}{
+		{
+			name: "with usage",
+			body: `{"id":"r1","choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":340,"total_tokens":1540}}`,
+			want: &TokenUsage{PromptTokens: 1200, CompletionTokens: 340, TotalTokens: 1540},
+		},
+		{
+			name: "omitted usage",
+			body: `{"id":"r2","choices":[]}`,
+			want: nil,
+		},
+		{
+			name: "zero usage",
+			body: `{"id":"r3","choices":[],"usage":{}}`,
+			want: &TokenUsage{},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			c, err := NewClient(srv.URL, "test-key", WithHTTPClient(srv.Client()))
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			resp, err := c.CreateChatCompletion(t.Context(), ChatCompletionRequest{Model: "m"})
+			if err != nil {
+				t.Fatalf("CreateChatCompletion: %v", err)
+			}
+			if tc.want == nil {
+				if resp.Usage != nil {
+					t.Fatalf("Usage = %+v, want nil", resp.Usage)
+				}
+				return
+			}
+			if resp.Usage == nil || *resp.Usage != *tc.want {
+				t.Fatalf("Usage = %+v, want %+v", resp.Usage, tc.want)
+			}
+		})
+	}
+}
+
 func strPtr(s string) *string {
 	return &s
 }
