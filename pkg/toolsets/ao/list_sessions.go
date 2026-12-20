@@ -29,9 +29,11 @@ var _ tools.Tool = &ListSessionsTool{}
 
 // SessionInfo describes a session of a run.
 type SessionInfo struct {
-	Name   string `json:"name"`
-	Parent string `json:"parent,omitempty"`
-	State  string `json:"state"`
+	Name           string `json:"name"`
+	Parent         string `json:"parent,omitempty"`
+	State          string `json:"state"`
+	PromptTokens   int64  `json:"prompt_tokens"`
+	RotationTokens int64  `json:"rotation_tokens,omitempty"`
 }
 
 // SessionLister is the callback invoked to list sessions of the calling run.
@@ -57,7 +59,8 @@ func (t *ListSessionsTool) Schema() llm.Tool {
 		Function: llm.ToolFunction{
 			Name: "list_sessions",
 			Description: "Call this tool to list the sessions of the calling run. " +
-				"Returns each session's name, its parent, and whether it is running or stopped.",
+				"Returns each session's name, its parent, whether it is running or stopped, " +
+				"its latest prompt token count, and the rotation token ceiling when set.",
 			Parameters: map[string]any{
 				"type": "object",
 			},

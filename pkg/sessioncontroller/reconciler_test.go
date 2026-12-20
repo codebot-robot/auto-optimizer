@@ -2292,7 +2292,7 @@ func TestReconcile_StartSessionAndDepthLimit(t *testing.T) {
 		if slices.Contains(childTools, "open_pull_request") {
 			t.Errorf("child session must not expose open_pull_request tool, got %v", childTools)
 		}
-		for _, wantTool := range []string{"start_session", "list_sessions", "send_message", "wait", "finish"} {
+		for _, wantTool := range []string{"start_session", "list_sessions", "send_message", "wait", "finish", "get_context_size"} {
 			if !slices.Contains(childTools, wantTool) {
 				t.Errorf("child session missing expected tool %q (got %v)", wantTool, childTools)
 			}
@@ -2397,6 +2397,9 @@ func TestReconcile_ListSessions(t *testing.T) {
 		t.Fatalf("Reconcile: %v", err)
 	}
 
+	if strings.Contains(toolResult, "rotation_tokens") {
+		t.Errorf("expected rotation_tokens omitted when ceiling is unset, got %s", toolResult)
+	}
 	var got []ao.SessionInfo
 	if err := json.Unmarshal([]byte(toolResult), &got); err != nil {
 		t.Fatalf("unmarshal list_sessions output %q: %v", toolResult, err)
@@ -4152,6 +4155,104 @@ func TestReconcile_TokenUsage(t *testing.T) {
 		if got.Status.LastPromptTokens != 0 || got.Status.TotalPromptTokens != 0 || got.Status.TotalCompletionTokens != 0 {
 			t.Errorf("token usage = (%d, %d, %d), want (0, 0, 0)",
 				got.Status.LastPromptTokens, got.Status.TotalPromptTokens, got.Status.TotalCompletionTokens)
+		}
+	})
+}
+
+func TestReconcile_ContextSizeTools(t *testing.T) {
+	toolReply := func(callID, name string, usage *llm.TokenUsage) func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+		return func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+			resp, err := toolCallReply(callID, name, map[string]any{})(ctx, req)
+			if err == nil {
+				resp.Usage = usage
+			}
+			return resp, err
+		}
+	}
+	captureToolOutput := func(msgs []llm.Message, callID string) string {
+		for _, m := range msgs {
+			if m.Role == "tool" && m.ToolCallID == callID && m.Content != nil {
+				return *m.Content
+			}
+		}
+		return ""
+	}
+
+	t.Run("run session reports live context size and peer prompt tokens with ceiling", func(t *testing.T) {
+		const runID = "20261124T120000Z-ctx"
+		root := pendingSession("ctxroot", herorunv1alpha1.SessionSpec{RunID: runID, InitialPrompt: "Check context."})
+		root.Status.TotalPromptTokens, root.Status.TotalCompletionTokens = 50000, 200
+		child := pendingSession("ctxchild", herorunv1alpha1.SessionSpec{RunID: runID, Parent: root.Name, Ancestors: []string{root.Name}})
+		child.Status.Phase, child.Status.LastPromptTokens = herorunv1alpha1.SessionPhaseRunning, 25000
+
+		var ctxOut, lsOut string
+		fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			toolReply("call-ctx", "get_context_size", &llm.TokenUsage{PromptTokens: 100000, CompletionTokens: 400}),
+			func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+				ctxOut = captureToolOutput(req.Messages, "call-ctx")
+				return toolReply("call-ls", "list_sessions", &llm.TokenUsage{PromptTokens: 110000, CompletionTokens: 100})(ctx, req)
+			},
+			func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+				lsOut = captureToolOutput(req.Messages, "call-ls")
+				return textReply("Checked.")(ctx, req)
+			},
+		}}
+
+		env := newTestEnv(t, fakeLLM, []client.Object{root, child}, func(o *Options) { o.SessionRotationTokens = 200000 })
+		if _, err := env.reconciler.Reconcile(t.Context(), reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: root.Name},
+		}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+
+		var gotCtx ao.ContextSize
+		if err := json.Unmarshal([]byte(ctxOut), &gotCtx); err != nil {
+			t.Fatalf("unmarshal get_context_size %q: %v", ctxOut, err)
+		}
+		if gotCtx.PromptTokens != 100000 || gotCtx.TotalPromptTokens != 150000 || gotCtx.TotalCompletionTokens != 600 ||
+			gotCtx.RotationTokens != 200000 || gotCtx.PercentUsed == nil || *gotCtx.PercentUsed != 50 {
+			t.Errorf("get_context_size = %+v, want (100000, 150000, 600, ceiling=200000, pct=50)", gotCtx)
+		}
+
+		var gotList []ao.SessionInfo
+		if err := json.Unmarshal([]byte(lsOut), &gotList); err != nil {
+			t.Fatalf("unmarshal list_sessions %q: %v", lsOut, err)
+		}
+		wantList := []ao.SessionInfo{
+			{Name: "ctxroot", State: "running", PromptTokens: 110000, RotationTokens: 200000},
+			{Name: "ctxchild", Parent: "ctxroot", State: "running", PromptTokens: 25000, RotationTokens: 200000},
+		}
+		if !slices.Equal(gotList, wantList) {
+			t.Errorf("list_sessions = %+v, want %+v", gotList, wantList)
+		}
+	})
+
+	t.Run("standalone session omits ceiling when unset", func(t *testing.T) {
+		solo := pendingSession("ctxsolo", herorunv1alpha1.SessionSpec{InitialPrompt: "Check context."})
+		var ctxOut string
+		fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			toolReply("call-ctx", "get_context_size", &llm.TokenUsage{PromptTokens: 4000, CompletionTokens: 120}),
+			func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+				ctxOut = captureToolOutput(req.Messages, "call-ctx")
+				return textReply("Done.")(ctx, req)
+			},
+		}}
+
+		env := newTestEnv(t, fakeLLM, []client.Object{solo})
+		if _, err := env.reconciler.Reconcile(t.Context(), reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: solo.Name},
+		}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if strings.Contains(ctxOut, "rotation_tokens") || strings.Contains(ctxOut, "percent_used") {
+			t.Errorf("expected ceiling fields omitted, got %s", ctxOut)
+		}
+		var got ao.ContextSize
+		if err := json.Unmarshal([]byte(ctxOut), &got); err != nil {
+			t.Fatalf("unmarshal %q: %v", ctxOut, err)
+		}
+		if got.PromptTokens != 4000 || got.TotalPromptTokens != 4000 || got.TotalCompletionTokens != 120 {
+			t.Errorf("get_context_size = %+v, want (4000, 4000, 120)", got)
 		}
 	})
 }
