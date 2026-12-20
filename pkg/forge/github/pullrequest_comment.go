@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
+	"github.com/gke-labs/auto-optimizer/pkg/httpclient"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 )
 
@@ -84,7 +85,7 @@ func (f *Forge) CreatePullRequestComment(ctx context.Context, repoURL string, nu
 
 	f.updateRateLimit(ctx, resp)
 
-	respBody, err := readResponseBody(resp.Body)
+	respBody, err := httpclient.ReadBody(resp.Body, 0)
 	if err != nil {
 		return nil, fmt.Errorf("reading response body: %w", err)
 	}

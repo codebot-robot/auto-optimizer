@@ -30,7 +30,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -41,6 +40,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
+	"github.com/gke-labs/auto-optimizer/pkg/httpclient"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
 )
@@ -48,24 +48,9 @@ import (
 const (
 	defaultBaseURL        = "https://api.github.com"
 	defaultRateLimitFloor = 100
-	defaultHTTPTimeout    = 30 * time.Second
 	defaultCacheEntries   = 512
-	maxResponseBytes      = 10 << 20
 	githubAPIVersion      = "2022-11-28"
 )
-
-var errResponseTooLarge = errors.New("response body exceeded size limit")
-
-func readResponseBody(r io.Reader) ([]byte, error) {
-	body, err := io.ReadAll(io.LimitReader(r, maxResponseBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(body)) > maxResponseBytes {
-		return nil, fmt.Errorf("%w (%d bytes)", errResponseTooLarge, maxResponseBytes)
-	}
-	return body, nil
-}
 
 type cachedResponse struct {
 	etag string
@@ -178,10 +163,9 @@ func WithBaseURL(baseURL string) Option {
 
 // WithHTTPClient sets the HTTP client that [Forge] uses for GitHub API requests
 // and GitHub App git remotes. By default, [Forge] uses a dedicated
-// [http.Client] with a 30-second timeout. When client.CheckRedirect is nil,
-// GitHub API requests apply [forge.CheckRedirect] on a shallow copy without
-// mutating client. WithHTTPClient ignores a nil client so [Forge] keeps its
-// default client.
+// [http.Client] with [httpclient.DefaultTimeout]. GitHub API requests apply
+// [httpclient.WithDefaults] on a shallow copy without mutating client.
+// WithHTTPClient ignores a nil client so [Forge] keeps its default client.
 func WithHTTPClient(client *http.Client) Option {
 	return func(f *Forge) {
 		if client != nil {
@@ -219,7 +203,7 @@ func WithRemote(remote forge.Forge) Option {
 func newForge(opts ...Option) *Forge {
 	f := &Forge{
 		baseURL:        defaultBaseURL,
-		httpClient:     &http.Client{Timeout: defaultHTTPTimeout},
+		httpClient:     httpclient.New(0),
 		rateLimitFloor: defaultRateLimitFloor,
 		cache:          newETagCache(defaultCacheEntries),
 	}
@@ -230,18 +214,7 @@ func newForge(opts ...Option) *Forge {
 }
 
 func (f *Forge) apiClient() *http.Client {
-	if f.httpClient == nil {
-		return &http.Client{
-			Timeout:       defaultHTTPTimeout,
-			CheckRedirect: forge.CheckRedirect,
-		}
-	}
-	if f.httpClient.CheckRedirect != nil {
-		return f.httpClient
-	}
-	cp := *f.httpClient
-	cp.CheckRedirect = forge.CheckRedirect
-	return &cp
+	return httpclient.WithDefaults(f.httpClient, 0)
 }
 
 // New returns a [Forge] that authenticates with the personal access token. When
@@ -488,7 +461,7 @@ func (f *Forge) doRead(ctx context.Context, req *http.Request) ([]byte, error) {
 		return nil, fmt.Errorf("received 304 Not Modified without cached body for %s", cacheKey)
 	}
 
-	body, err := readResponseBody(resp.Body)
+	body, err := httpclient.ReadBody(resp.Body, 0)
 	if err != nil {
 		return nil, fmt.Errorf("reading response body: %w", err)
 	}
@@ -629,7 +602,7 @@ func (f *Forge) OpenPullRequest(ctx context.Context, repoURL, head, base, title,
 
 	f.updateRateLimit(ctx, resp)
 
-	respBody, err := readResponseBody(resp.Body)
+	respBody, err := httpclient.ReadBody(resp.Body, 0)
 	if err != nil {
 		return nil, fmt.Errorf("reading response body: %w", err)
 	}

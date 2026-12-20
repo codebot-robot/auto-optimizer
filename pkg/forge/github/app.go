@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
+	"github.com/gke-labs/auto-optimizer/pkg/httpclient"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 )
 
@@ -156,7 +157,7 @@ func (f *Forge) appRequest(ctx context.Context, method, path string, out any) er
 			scoped.Log(ctx).V(2).Info("failed to close response body", "error", closeErr)
 		}
 	}()
-	body, err := readResponseBody(resp.Body)
+	body, err := httpclient.ReadBody(resp.Body, 0)
 	if err != nil {
 		return fmt.Errorf("reading GitHub App %s %s response: %w", method, path, err)
 	}

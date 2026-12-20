@@ -33,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gke-labs/auto-optimizer/pkg/httpclient"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing/object"
@@ -873,11 +874,11 @@ func TestSmartHTTP_ResponseBodyLimit(t *testing.T) {
 	_ = writePktFlush(&exactV0)
 	_ = writePktLine(&exactV0, oid+" HEAD\x00symref=HEAD:refs/heads/main\n")
 	_ = writePktLine(&exactV0, oid+" refs/heads/main\n")
-	padPktLinesToSize(t, &exactV0, oid, maxResponseBytes)
+	padPktLinesToSize(t, &exactV0, oid, int(httpclient.DefaultMaxResponseBytes))
 
 	_ = writePktLine(&exactV2Post, oid+" HEAD symref-target:refs/heads/main\n")
 	_ = writePktLine(&exactV2Post, oid+" refs/heads/main\n")
-	padPktLinesToSize(t, &exactV2Post, oid, maxResponseBytes)
+	padPktLinesToSize(t, &exactV2Post, oid, int(httpclient.DefaultMaxResponseBytes))
 
 	_ = writePktLine(&v2Discovery, "# service=git-upload-pack\n")
 	_ = writePktFlush(&v2Discovery)
@@ -888,7 +889,7 @@ func TestSmartHTTP_ResponseBodyLimit(t *testing.T) {
 	_ = writePktLine(&smallV2Post, oid+" refs/heads/main\n")
 	_ = writePktFlush(&smallV2Post)
 
-	oversized := bytes.Repeat([]byte("a"), maxResponseBytes+1)
+	oversized := bytes.Repeat([]byte("a"), int(httpclient.DefaultMaxResponseBytes)+1)
 	var directV2Gets atomic.Int32
 	var failDirectV2Oversized400 atomic.Bool
 
@@ -954,8 +955,8 @@ func TestSmartHTTP_ResponseBodyLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			client := NewGitRemote(WithHTTPClient(srv.Client()))
 			_, err := client.ListRefs(ctx, srv.URL+tc.path)
-			if !errors.Is(err, errResponseTooLarge) {
-				t.Fatalf("error = %v; want %v", err, errResponseTooLarge)
+			if !errors.Is(err, httpclient.ErrResponseTooLarge) {
+				t.Fatalf("error = %v; want %v", err, httpclient.ErrResponseTooLarge)
 			}
 		})
 	}
@@ -972,8 +973,8 @@ func TestSmartHTTP_ResponseBodyLimit(t *testing.T) {
 
 		failDirectV2Oversized400.Store(true)
 		_, err := client.ListRefs(ctx, repoURL)
-		if !errors.Is(err, errResponseTooLarge) {
-			t.Fatalf("error = %v; want %v", err, errResponseTooLarge)
+		if !errors.Is(err, httpclient.ErrResponseTooLarge) {
+			t.Fatalf("error = %v; want %v", err, httpclient.ErrResponseTooLarge)
 		}
 		if got := directV2Gets.Load(); got != 1 {
 			t.Errorf("GET count after oversized 400 POST = %d; want 1 (no rediscovery)", got)
@@ -1082,23 +1083,28 @@ func TestSmartHTTP_RedirectPolicy(t *testing.T) {
 		return NewGitRemoteWithCredentials("x-access-token", "secret-token", WithHTTPClient(c))
 	}
 
-	for _, tc := range []struct{ repoPath, targetPath string }{
-		{"/downgrade-get", "/info/refs"},
-		{"/downgrade-post", "/git-upload-pack"},
-	} {
-		refs, err := newRemote(tlsClient).ListRefs(ctx, httpsSource.URL+tc.repoPath)
-		if err != nil || refs["refs/heads/main"] != oid {
-			t.Fatalf("path %s ListRefs = (%v, %v); want oid %s", tc.repoPath, refs, err, oid)
-		}
-		mu.Lock()
-		got, seen := httpAuth[tc.targetPath]
-		mu.Unlock()
-		if !seen || got != "" {
-			t.Errorf("path %s HTTP target saw=%v Authorization=%q; want seen with empty auth", tc.repoPath, seen, got)
-		}
+	refs, err := newRemote(tlsClient).ListRefs(ctx, httpsSource.URL+"/downgrade-get")
+	if err != nil || refs["refs/heads/main"] != oid {
+		t.Fatalf("path /downgrade-get ListRefs = (%v, %v); want oid %s", refs, err, oid)
 	}
-	if tlsClient.CheckRedirect != nil {
-		t.Errorf("WithHTTPClient mutated caller CheckRedirect")
+	mu.Lock()
+	got, seen := httpAuth["/info/refs"]
+	mu.Unlock()
+	if !seen || got != "" {
+		t.Errorf("path /downgrade-get HTTP target saw=%v Authorization=%q; want seen with empty auth", seen, got)
+	}
+
+	if _, err := newRemote(tlsClient).ListRefs(ctx, httpsSource.URL+"/downgrade-post"); !errors.Is(err, httpclient.ErrDisallowedRedirect) {
+		t.Fatalf("path /downgrade-post ListRefs error = %v; want %v", err, httpclient.ErrDisallowedRedirect)
+	}
+	mu.Lock()
+	_, postSeen := httpAuth["/git-upload-pack"]
+	mu.Unlock()
+	if postSeen {
+		t.Errorf("path /downgrade-post reached downgraded HTTP target; want blocked")
+	}
+	if tlsClient.Timeout != 0 || tlsClient.CheckRedirect != nil {
+		t.Errorf("WithHTTPClient mutated caller client: Timeout=%v CheckRedirect=%v", tlsClient.Timeout, tlsClient.CheckRedirect != nil)
 	}
 
 	if refs, err := newRemote(tlsClient).ListRefs(ctx, httpsSource.URL+"/cross-port"); err != nil || refs["refs/heads/main"] != oid {
@@ -1146,7 +1152,7 @@ func TestSmartHTTP_RedirectPolicy(t *testing.T) {
 		{name: "bounce strips auth", repoURL: "https://git.example.com/bounce", checkURLs: []string{"https://other.example.com/hop", "https://git.example.com/bounce-end/info/refs"}},
 		{name: "default port preserves auth", repoURL: "https://git.example.com/port443", checkURLs: []string{"https://git.example.com:443/port443-end/info/refs"}, wantAuth: wantAuth},
 		{name: "http-https-http downgrade strips auth", repoURL: "http://git.example.com/updown", checkURLs: []string{"https://git.example.com/updown-mid", "http://git.example.com/updown-end"}},
-		{name: "non-HTTP scheme", repoURL: "https://git.example.com/badscheme", wantErr: ErrDisallowedRedirect},
+		{name: "non-HTTP scheme", repoURL: "https://git.example.com/badscheme", wantErr: httpclient.ErrDisallowedRedirect},
 		{name: "redirect loop cap", repoURL: "https://git.example.com/loop", wantSub: "stopped after 10 redirects"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1191,7 +1197,7 @@ func TestSmartHTTP_RedirectPolicy(t *testing.T) {
 				v, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 				via = append(via, v)
 			}
-			if err := CheckRedirect(req, via); err != nil {
+			if err := httpclient.CheckRedirect(req, via); err != nil {
 				t.Fatalf("%s: CheckRedirect error = %v", tc.name, err)
 			}
 			for _, hdr := range []string{"Authorization", "Proxy-Authorization", "Cookie"} {

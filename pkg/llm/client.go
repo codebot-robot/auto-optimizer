@@ -22,13 +22,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/gke-labs/auto-optimizer/pkg/httpclient"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 	"github.com/go-logr/logr"
 	"golang.org/x/oauth2"
@@ -165,6 +165,8 @@ func WithTokenSource(ts oauth2.TokenSource) ClientOption {
 }
 
 // WithHTTPClient configures a custom http.Client for the Client.
+// Requests apply [httpclient.WithDefaults] with [DefaultHTTPTimeout] without
+// mutating httpClient.
 // It panics when httpClient is nil.
 func WithHTTPClient(httpClient *http.Client) ClientOption {
 	if httpClient == nil {
@@ -262,21 +264,6 @@ type Choice struct {
 // spend several minutes on a single turn.
 const DefaultHTTPTimeout = 10 * time.Minute
 
-const maxResponseBytes = 10 << 20
-
-var errResponseTooLarge = errors.New("response body exceeded size limit")
-
-func readResponseBody(r io.Reader) ([]byte, error) {
-	body, err := io.ReadAll(io.LimitReader(r, maxResponseBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(body)) > maxResponseBytes {
-		return nil, fmt.Errorf("%w (%d bytes)", errResponseTooLarge, maxResponseBytes)
-	}
-	return body, nil
-}
-
 // NewClient initializes a new OpenAI-compatible LLM client. It requires an
 // http or https base URL with a host and rejects embedded credentials, query
 // parameters, and fragments.
@@ -284,9 +271,6 @@ func NewClient(baseURL, apiKey string, opts ...ClientOption) (*Client, error) {
 	c := &Client{
 		baseURL: baseURL,
 		apiKey:  apiKey,
-		httpClient: &http.Client{
-			Timeout: DefaultHTTPTimeout,
-		},
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -316,6 +300,7 @@ func NewClient(baseURL, apiKey string, opts ...ClientOption) (*Client, error) {
 		return nil, errors.New("llm: base URL must not contain query parameters or fragments")
 	}
 	c.baseURL = strings.TrimSuffix(c.baseURL, "/")
+	c.httpClient = httpclient.WithDefaults(c.httpClient, DefaultHTTPTimeout)
 
 	return c, nil
 }
@@ -354,7 +339,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req ChatCompletionReq
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
 		wrapped := fmt.Errorf("llm: http request failed: %w", err)
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && !errors.Is(err, httpclient.ErrDisallowedRedirect) {
 			return nil, &RetryableError{Err: wrapped}
 		}
 		return nil, wrapped
@@ -365,10 +350,10 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req ChatCompletionReq
 		}
 	}()
 
-	respBody, err := readResponseBody(resp.Body)
+	respBody, err := httpclient.ReadBody(resp.Body, 0)
 	if err != nil {
 		wrapped := fmt.Errorf("llm: failed to read response body: %w", err)
-		if ctx.Err() == nil && !errors.Is(err, errResponseTooLarge) {
+		if ctx.Err() == nil && !errors.Is(err, httpclient.ErrResponseTooLarge) {
 			return nil, &RetryableError{Err: wrapped}
 		}
 		return nil, wrapped

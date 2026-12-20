@@ -28,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gke-labs/auto-optimizer/pkg/httpclient"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
@@ -36,24 +37,7 @@ import (
 	"github.com/go-git/go-git/v5/storage/memory"
 )
 
-const (
-	defaultRequestTimeout = 30 * time.Second
-	maxResponseBytes      = 10 << 20
-	gitUserAgent          = "auto-optimizer"
-)
-
-var errResponseTooLarge = errors.New("response body exceeded size limit")
-
-func readResponseBody(r io.Reader) ([]byte, error) {
-	body, err := io.ReadAll(io.LimitReader(r, maxResponseBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(body)) > maxResponseBytes {
-		return nil, fmt.Errorf("%w (%d bytes)", errResponseTooLarge, maxResponseBytes)
-	}
-	return body, nil
-}
+const gitUserAgent = "auto-optimizer"
 
 type httpCacheEntry struct {
 	etag          string
@@ -91,8 +75,7 @@ func WithTimeout(d time.Duration) GitRemoteOption {
 }
 
 // WithHTTPClient overrides the default HTTP client used for smart HTTP requests.
-// When client.CheckRedirect is nil, smart HTTP requests apply [CheckRedirect]
-// without mutating client.
+// Smart HTTP requests apply [httpclient.WithDefaults] without mutating client.
 // It panics when client is nil.
 func WithHTTPClient(client *http.Client) GitRemoteOption {
 	if client == nil {
@@ -111,16 +94,20 @@ func NewGitRemote(opts ...GitRemoteOption) *GitRemote {
 // NewGitRemoteWithCredentials creates a GitRemote forge instance with HTTP basic auth credentials.
 func NewGitRemoteWithCredentials(username, password string, opts ...GitRemoteOption) *GitRemote {
 	g := &GitRemote{
-		username:   username,
-		password:   password,
-		timeout:    defaultRequestTimeout,
-		httpClient: &http.Client{CheckRedirect: CheckRedirect},
-		cache:      make(map[string]httpCacheEntry),
-		v2Servers:  make(map[string]bool),
+		username:  username,
+		password:  password,
+		timeout:   httpclient.DefaultTimeout,
+		cache:     make(map[string]httpCacheEntry),
+		v2Servers: make(map[string]bool),
 	}
 	for _, opt := range opts {
 		opt(g)
 	}
+	timeout := g.timeout
+	if timeout <= 0 {
+		timeout = httpclient.DefaultTimeout
+	}
+	g.httpClient = httpclient.WithDefaults(g.httpClient, timeout)
 	return g
 }
 
@@ -472,7 +459,7 @@ func (g *GitRemote) postLsRefs(ctx context.Context, client *http.Client, baseURL
 		return nil, "", postResp.StatusCode, fmt.Errorf("git smart HTTP POST returned 304 without cached data for %s", repo)
 	}
 
-	postBody, err := readResponseBody(postResp.Body)
+	postBody, err := httpclient.ReadBody(postResp.Body, 0)
 	if err != nil {
 		return nil, "", 0, fmt.Errorf("reading git smart HTTP POST response for %s: %w", repo, err)
 	}
@@ -531,25 +518,12 @@ func (g *GitRemote) postLsRefs(ctx context.Context, client *http.Client, baseURL
 	return refs, defaultBranch, postResp.StatusCode, nil
 }
 
-func (g *GitRemote) smartHTTPClient() *http.Client {
-	if g.httpClient == nil {
-		return &http.Client{CheckRedirect: CheckRedirect}
-	}
-	if g.httpClient.CheckRedirect != nil {
-		return g.httpClient
-	}
-	cp := *g.httpClient
-	cp.CheckRedirect = CheckRedirect
-	return &cp
-}
-
 func (g *GitRemote) discoverSmartHTTP(ctx context.Context, repo GitRepo) (map[string]string, string, error) {
-	client := g.smartHTTPClient()
-
 	timeout := g.timeout
 	if timeout <= 0 {
-		timeout = defaultRequestTimeout
+		timeout = httpclient.DefaultTimeout
 	}
+	client := httpclient.WithDefaults(g.httpClient, timeout)
 
 	baseURL := strings.TrimRight(repo.URL(), "/")
 	infoURL := baseURL + "/info/refs?service=git-upload-pack"
@@ -612,7 +586,7 @@ func (g *GitRemote) discoverSmartHTTP(ctx context.Context, repo GitRepo) (map[st
 		return nil, "", fmt.Errorf("git smart HTTP GET returned 304 without cached data for %s", repo)
 	}
 
-	getBody, err := readResponseBody(getResp.Body)
+	getBody, err := httpclient.ReadBody(getResp.Body, 0)
 	if err != nil {
 		return nil, "", fmt.Errorf("reading git smart HTTP GET response for %s: %w", repo, err)
 	}
