@@ -35,6 +35,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -346,6 +347,13 @@ func (s *Session) AddMessages(ctx context.Context, messages ...llm.Message) erro
 	return nil
 }
 
+// PodInfo holds cached metadata for the pod backing a Sandbox.
+// Instances stored in Sandbox.podInfo are immutable once published.
+type PodInfo struct {
+	Name string
+	IP   string
+}
+
 // Sandbox represents an active sandbox instance.
 type Sandbox struct {
 	client *SandboxClient
@@ -353,11 +361,9 @@ type Sandbox struct {
 	id  types.NamespacedName
 	uid types.UID
 
-	// podMu guards podName and podIP. It is a leaf lock so pod metadata
-	// reads and updates never block on or deadlock with grpcMu.
-	podMu   sync.RWMutex
-	podName string
-	podIP   string
+	// podInfo publishes immutable pod metadata lock-free so reads and updates
+	// never contend on grpcMu.
+	podInfo atomic.Pointer[PodInfo]
 
 	signingKey            ed25519.PrivateKey
 	audience              string
@@ -383,18 +389,19 @@ func (s *Sandbox) SandboxName() string {
 	return s.id.Name
 }
 
-func (s *Sandbox) podInfo() (string, string) {
-	s.podMu.RLock()
-	defer s.podMu.RUnlock()
-	return s.podName, s.podIP
+// PodInfo returns the cached metadata for the pod backing the Sandbox.
+func (s *Sandbox) PodInfo() PodInfo {
+	if info := s.podInfo.Load(); info != nil {
+		return *info
+	}
+	return PodInfo{}
 }
 
 // PodNamespacedName returns the namespace and name of the underlying Pod.
 func (s *Sandbox) PodNamespacedName() types.NamespacedName {
-	podName, _ := s.podInfo()
 	return types.NamespacedName{
 		Namespace: s.id.Namespace,
-		Name:      podName,
+		Name:      s.PodInfo().Name,
 	}
 }
 
@@ -603,15 +610,30 @@ readyLoop:
 	return nil
 }
 
-// SetPodInfo sets the podName and podIP on the Sandbox.
+// SetPodInfo updates the pod name and IP cached on the Sandbox.
+// Empty arguments preserve any previously cached value for that field.
 func (s *Sandbox) SetPodInfo(podName, podIP string) {
-	s.podMu.Lock()
-	defer s.podMu.Unlock()
-	if podName != "" {
-		s.podName = podName
+	if podName == "" && podIP == "" {
+		return
 	}
-	if podIP != "" {
-		s.podIP = podIP
+	for {
+		cur := s.podInfo.Load()
+		var next PodInfo
+		if cur != nil {
+			next = *cur
+		}
+		if podName != "" {
+			next.Name = podName
+		}
+		if podIP != "" {
+			next.IP = podIP
+		}
+		if cur != nil && next == *cur {
+			return
+		}
+		if s.podInfo.CompareAndSwap(cur, &next) {
+			return
+		}
 	}
 }
 
@@ -799,7 +821,8 @@ func (s *Sandbox) resolveTarget(ctx context.Context) (string, func(), error) {
 		connMode = s.client.connectivity
 	}
 
-	podName, podIP := s.podInfo()
+	info := s.PodInfo()
+	podName, podIP := info.Name, info.IP
 	if podIP == "" && s.coreClient() != nil {
 		if podName == "" {
 			podName = s.id.Name
