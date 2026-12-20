@@ -30,10 +30,12 @@ import (
 const (
 	csrfFormField        = "csrf"
 	csrfForbiddenMessage = "Forbidden: CSRF token missing or invalid"
+	maxFormBodyBytes     = 1 << 20
 )
 
 var (
 	errBadToken      = errors.New("bad anti-forgery token")
+	errFormTooLarge  = errors.New("request body too large")
 	errMalformedForm = errors.New("invalid form data")
 )
 
@@ -42,13 +44,30 @@ func (s *Server) writeFormError(ctx context.Context, w http.ResponseWriter, err 
 		http.Error(w, csrfForbiddenMessage, http.StatusForbidden)
 		return
 	}
+	if errors.Is(err, errFormTooLarge) {
+		limit := int64(maxFormBodyBytes)
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			limit = maxBytesErr.Limit
+		}
+		scoped.Log(ctx).V(2).Info("rejected oversized form request", "limit", limit, "error", err)
+		http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+		return
+	}
 	scoped.Log(ctx).V(2).Info("rejected malformed form request", "error", err)
 	http.Error(w, errMalformedForm.Error(), http.StatusBadRequest)
 }
 
-func (s *Server) validateCSRF(r *http.Request) error {
+func (s *Server) validateCSRF(w http.ResponseWriter, r *http.Request) error {
+	if r.PostForm == nil && r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxFormBodyBytes)
+	}
 	if err := r.ParseForm(); err != nil {
-		return fmt.Errorf("%w: %v", errMalformedForm, err)
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return fmt.Errorf("%w: %w", errFormTooLarge, err)
+		}
+		return fmt.Errorf("%w: %w", errMalformedForm, err)
 	}
 	var formToken string
 	if vals := r.PostForm[csrfFormField]; len(vals) > 0 {
@@ -75,24 +94,26 @@ func (s *Server) validateCSRF(r *http.Request) error {
 	return nil
 }
 
-// parseForm parses a URL-encoded form body into a typed struct dst and verifies the
+// parseForm parses a URL-encoded POST form body into dst and verifies the
 // anti-forgery token in the same call.
 //
-// It reads only the POST request body (r.PostForm) and not the URL query parameters.
-// Struct fields must be strings and must declare their form field with a `form:"..."` tag.
-// Surrounding whitespace is trimmed from all string fields. Any unknown form field is rejected.
-// If dst is not a non-nil pointer to a struct, or if a struct field is not a string, parseForm panics.
+// parseForm limits the request body to 1 MiB with [http.MaxBytesReader] and reads
+// only r.PostForm, ignoring URL query parameters. Tagged struct fields must be
+// strings, and parseForm trims surrounding whitespace and rejects unknown fields.
+// If dst is not a non-nil pointer to a struct or a tagged field is not a string,
+// parseForm panics.
 //
-// parseForm returns errBadToken if the anti-forgery token is missing or invalid, or
-// errMalformedForm if the request body cannot be parsed or contains unknown fields.
-func (s *Server) parseForm(r *http.Request, dst any) error {
+// parseForm returns errFormTooLarge when the body exceeds 1 MiB, errBadToken when
+// the anti-forgery token is missing or invalid, or errMalformedForm when the body
+// is invalid or contains unknown fields.
+func (s *Server) parseForm(w http.ResponseWriter, r *http.Request, dst any) error {
 	val := reflect.ValueOf(dst)
 	if !val.IsValid() || val.Kind() != reflect.Pointer || val.IsNil() || val.Elem().Kind() != reflect.Struct {
 		panic("web: dst must be a non-nil pointer to a struct")
 	}
 	elem := val.Elem()
 
-	if err := s.validateCSRF(r); err != nil {
+	if err := s.validateCSRF(w, r); err != nil {
 		return err
 	}
 
