@@ -7108,6 +7108,9 @@ func TestOrchestratorOptions_Defaults(t *testing.T) {
 	if opts.SessionRotation != DefaultSessionRotation {
 		t.Errorf("SessionRotation = %v, want %v", opts.SessionRotation, DefaultSessionRotation)
 	}
+	if opts.SessionRotationTokens != DefaultSessionRotationTokens {
+		t.Errorf("SessionRotationTokens = %d, want %d", opts.SessionRotationTokens, DefaultSessionRotationTokens)
+	}
 	if opts.WorkspaceSize != DefaultWorkspaceSize {
 		t.Errorf("WorkspaceSize = %q, want %q", opts.WorkspaceSize, DefaultWorkspaceSize)
 	}
@@ -7125,6 +7128,7 @@ func TestOrchestratorOptions_Defaults(t *testing.T) {
 		VerifyTimeout:         2 * time.Minute,
 		DefaultMaxDuration:    20 * time.Minute,
 		SessionRotation:       12 * time.Hour,
+		SessionRotationTokens: 150000,
 		WorkspaceStorageClass: "custom-sc",
 		WorkspaceSize:         "25Gi",
 	}
@@ -7150,6 +7154,9 @@ func TestOrchestratorOptions_Defaults(t *testing.T) {
 	if customOpts.SessionRotation != 12*time.Hour {
 		t.Errorf("custom SessionRotation was overwritten: %v", customOpts.SessionRotation)
 	}
+	if customOpts.SessionRotationTokens != 150000 {
+		t.Errorf("custom SessionRotationTokens was overwritten: %d", customOpts.SessionRotationTokens)
+	}
 	if customOpts.WorkspaceStorageClass != "custom-sc" {
 		t.Errorf("custom WorkspaceStorageClass was overwritten: %q", customOpts.WorkspaceStorageClass)
 	}
@@ -7171,6 +7178,9 @@ func TestOrchestratorOptions_BindFlags(t *testing.T) {
 	if opts.SessionRotation != DefaultSessionRotation {
 		t.Errorf("default SessionRotation = %v, want %v", opts.SessionRotation, DefaultSessionRotation)
 	}
+	if opts.SessionRotationTokens != DefaultSessionRotationTokens {
+		t.Errorf("default SessionRotationTokens = %d, want %d", opts.SessionRotationTokens, DefaultSessionRotationTokens)
+	}
 
 	if err := fs.Parse([]string{
 		"--max-turns", "25",
@@ -7181,6 +7191,7 @@ func TestOrchestratorOptions_BindFlags(t *testing.T) {
 		"--verify-timeout", "5m",
 		"--default-max-duration", "30m",
 		"--session-rotation", "12h",
+		"--session-rotation-tokens", "120000",
 		"--workspace-storage-class", "fast-ssd",
 		"--workspace-size", "50Gi",
 	}); err != nil {
@@ -7211,6 +7222,9 @@ func TestOrchestratorOptions_BindFlags(t *testing.T) {
 	if opts.SessionRotation != 12*time.Hour {
 		t.Errorf("SessionRotation = %v, want 12h", opts.SessionRotation)
 	}
+	if opts.SessionRotationTokens != 120000 {
+		t.Errorf("SessionRotationTokens = %d, want 120000", opts.SessionRotationTokens)
+	}
 	if opts.WorkspaceStorageClass != "fast-ssd" {
 		t.Errorf("WorkspaceStorageClass = %q, want 'fast-ssd'", opts.WorkspaceStorageClass)
 	}
@@ -7218,14 +7232,17 @@ func TestOrchestratorOptions_BindFlags(t *testing.T) {
 		t.Errorf("WorkspaceSize = %q, want '50Gi'", opts.WorkspaceSize)
 	}
 
-	if err := fs.Parse([]string{"--session-rotation", "0"}); err != nil {
-		t.Fatalf("Parse --session-rotation 0: %v", err)
+	if err := fs.Parse([]string{"--session-rotation", "0", "--session-rotation-tokens", "0"}); err != nil {
+		t.Fatalf("Parse zero rotation flags: %v", err)
 	}
 	if err := options.Resolve(&opts, options.WithFlagSet(fs), options.WithoutEnv()); err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
 	if opts.SessionRotation != 0 {
 		t.Errorf("SessionRotation after --session-rotation 0 = %v, want 0", opts.SessionRotation)
+	}
+	if opts.SessionRotationTokens != 0 {
+		t.Errorf("SessionRotationTokens after --session-rotation-tokens 0 = %d, want 0", opts.SessionRotationTokens)
 	}
 }
 
@@ -7333,6 +7350,13 @@ func TestOrchestratorOptions_Validate(t *testing.T) {
 				o.SessionRotation = -1 * time.Second
 			},
 			wantErrSubstr: "SessionRotation",
+		},
+		{
+			name: "negative SessionRotationTokens",
+			mutate: func(o *OrchestratorOptions) {
+				o.SessionRotationTokens = -1
+			},
+			wantErrSubstr: "SessionRotationTokens",
 		},
 		{
 			name: "portal binder without policy factory",

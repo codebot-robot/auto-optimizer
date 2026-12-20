@@ -419,6 +419,10 @@ func rotationMessageName(sessionName string) string {
 	return fmt.Sprintf("%s-rotate", sessionName)
 }
 
+func contextMilestoneMessageName(sessionName string, milestone int) string {
+	return fmt.Sprintf("%s-context-%d", sessionName, milestone)
+}
+
 // runWorking ensures the run's root Session resource exists, waits via Owns(&Session{})
 // while it is active, enforces the run deadline and eternal session rotation, and maps
 // terminal Session outcomes onto the next HeroRun phase.
@@ -445,6 +449,16 @@ func (w *runWorkflow) runWorking(ctx context.Context) (workflowResult, error) {
 			w.run.SessionID = sessionID
 		}
 		if sess.Status.Phase.IsTerminal() {
+			if (sess.Status.Phase == herorunv1alpha1.SessionPhaseCanceled || sess.Status.Outcome == herorunv1alpha1.SessionOutcomeCanceled) &&
+				(deadline == nil || now.Before(*deadline)) {
+				expired, err := w.isRotationExpired(ctx, now, &sess)
+				if err != nil {
+					return workflowResult{}, err
+				}
+				if expired {
+					return w.noImprovement(now, "session_rotated", "session rotated after grace period", nil), nil
+				}
+			}
 			return w.handleSessionOutcome(ctx, now, &sess), nil
 		}
 		if deadline != nil && !now.Before(*deadline) {
@@ -456,18 +470,17 @@ func (w *runWorkflow) runWorking(ctx context.Context) (workflowResult, error) {
 			}
 			return w.failDeadlineExceeded(now), nil
 		}
-		if rotateAt, cancelAt, ok := w.rotationTimes(&sess); ok && !now.Before(rotateAt) {
-			if !now.Before(cancelAt) {
-				if err := w.cancelSession(ctx, &sess, "session rotation grace period exceeded"); err != nil {
-					return workflowResult{}, fmt.Errorf("canceling session %s: %w", sessionID, err)
-				}
-				return w.noImprovement(now, "session_rotated", "session rotated after grace period", nil), nil
-			}
-			if err := w.ensureRotationMessage(ctx, now, &sess); err != nil {
+		if w.isEternal() && isActiveSession(&sess) {
+			doneRes, cancelAt, err := w.reconcileEternalRotation(ctx, now, &sess)
+			if err != nil {
 				return workflowResult{}, err
 			}
+			if doneRes != nil {
+				return *doneRes, nil
+			}
+			return w.workingWaitResult(now, &sess, cancelAt), nil
 		}
-		return w.workingWaitResult(now, &sess), nil
+		return w.workingWaitResult(now, &sess, nil), nil
 	}
 	if !k8serrors.IsNotFound(err) {
 		return workflowResult{}, fmt.Errorf("getting session %s: %w", sessionID, err)
@@ -523,7 +536,7 @@ func (w *runWorkflow) runWorking(ctx context.Context) (workflowResult, error) {
 
 	w.run.SessionID = sessionID
 	w.appendEvent(ctx, now, state.PhaseWorking, "session_started", fmt.Sprintf("Started session %s", sessionID), map[string]any{"session_id": sessionID})
-	return w.workingWaitResult(now, nil), nil
+	return w.workingWaitResult(now, nil, nil), nil
 }
 
 func (w *runWorkflow) handleSessionOutcome(ctx context.Context, now time.Time, sess *herorunv1alpha1.Session) workflowResult {
@@ -558,9 +571,6 @@ func (w *runWorkflow) handleSessionOutcome(ctx context.Context, now time.Time, s
 			}
 			return w.failDeadlineExceeded(now)
 		}
-		if w.isRotationExpired(now, sess) {
-			return w.noImprovement(now, "session_rotated", "session rotated after grace period", nil)
-		}
 		if sess.Status.Error != "" {
 			return w.failRun(now, fmt.Sprintf("session canceled: %s", sess.Status.Error))
 		}
@@ -572,9 +582,6 @@ func (w *runWorkflow) handleSessionOutcome(ctx context.Context, now time.Time, s
 			}
 			return w.failDeadlineExceeded(now)
 		}
-		if sess.Status.Phase == herorunv1alpha1.SessionPhaseCanceled && w.isRotationExpired(now, sess) {
-			return w.noImprovement(now, "session_rotated", "session rotated after grace period", nil)
-		}
 		if sess.Status.Error != "" {
 			return w.failRun(now, fmt.Sprintf("session error: %s", sess.Status.Error))
 		}
@@ -585,11 +592,76 @@ func (w *runWorkflow) handleSessionOutcome(ctx context.Context, now time.Time, s
 	}
 }
 
-func (w *runWorkflow) rotationTimes(sess *herorunv1alpha1.Session) (rotateAt, cancelAt time.Time, ok bool) {
-	if !w.isEternal() || w.orch.sessionRotation <= 0 || sess == nil || sess.Status.StartedAt == nil {
-		return time.Time{}, time.Time{}, false
+func isActiveSession(sess *herorunv1alpha1.Session) bool {
+	return sess != nil && (sess.Status.Phase == herorunv1alpha1.SessionPhaseRunning || sess.Status.Phase == herorunv1alpha1.SessionPhaseWaiting)
+}
+
+func contextMilestone(tokens, limit int64) int {
+	if limit <= 0 || tokens <= 0 || tokens >= limit {
+		return 0
 	}
-	if sess.Status.Phase != herorunv1alpha1.SessionPhaseRunning && sess.Status.Phase != herorunv1alpha1.SessionPhaseWaiting {
+	if pct := tokens * 100 / limit; pct >= 75 {
+		return 75
+	} else if pct >= 50 {
+		return 50
+	}
+	return 0
+}
+
+func (w *runWorkflow) cancelForRotation(ctx context.Context, now time.Time, sess *herorunv1alpha1.Session) (*workflowResult, error) {
+	if err := w.cancelSession(ctx, sess, "session rotation grace period exceeded"); err != nil {
+		return nil, fmt.Errorf("canceling session %s: %w", sess.Name, err)
+	}
+	res := w.noImprovement(now, "session_rotated", "session rotated after grace period", nil)
+	return &res, nil
+}
+
+func (w *runWorkflow) reconcileEternalRotation(ctx context.Context, now time.Time, sess *herorunv1alpha1.Session) (*workflowResult, *time.Time, error) {
+	wallRotateAt, wallCancelAt, hasWall := w.rotationTimes(sess)
+	wallDue := hasWall && !now.Before(wallRotateAt)
+	if wallDue && !now.Before(wallCancelAt) {
+		res, err := w.cancelForRotation(ctx, now, sess)
+		return res, nil, err
+	}
+
+	limit, tokens := w.orch.sessionRotationTokens, sess.Status.LastPromptTokens
+	tokenDue := limit > 0 && tokens >= limit
+
+	if wallDue || tokenDue {
+		text, eventMsg := rotationMessageText, fmt.Sprintf("Requested rotation for session %s", sess.Name)
+		eventData := map[string]any{"session_id": sess.Name, "reason": "interval"}
+		if tokenDue && !wallDue {
+			text = fmt.Sprintf(
+				"This session has reached its context rotation ceiling with %d of %d prompt tokens. "+
+					"Save durable lessons to /workspace/MEMORY.md and current state to /workspace/PLAN.md, "+
+					"then call the finish tool so a fresh session can start.",
+				tokens, limit,
+			)
+			eventMsg = fmt.Sprintf("Requested rotation for session %s at %d/%d prompt tokens", sess.Name, tokens, limit)
+			eventData = map[string]any{"session_id": sess.Name, "reason": "context_size", "prompt_tokens": tokens, "rotation_tokens": limit}
+		}
+		requestedAt, err := w.ensureRotationMessage(ctx, now, sess, text, eventMsg, eventData)
+		if err != nil {
+			return nil, nil, err
+		}
+		cancelAt := wallCancelAt
+		if tokenDue {
+			if tokenCancelAt := requestedAt.Add(RotationGrace); !wallDue || tokenCancelAt.Before(cancelAt) {
+				cancelAt = tokenCancelAt
+			}
+		}
+		if !now.Before(cancelAt) {
+			res, err := w.cancelForRotation(ctx, now, sess)
+			return res, nil, err
+		}
+		return nil, &cancelAt, nil
+	}
+
+	return nil, nil, w.ensureContextMilestoneMessage(ctx, now, sess, tokens, limit)
+}
+
+func (w *runWorkflow) rotationTimes(sess *herorunv1alpha1.Session) (rotateAt, cancelAt time.Time, ok bool) {
+	if !w.isEternal() || w.orch.sessionRotation <= 0 || !isActiveSession(sess) || sess.Status.StartedAt == nil {
 		return time.Time{}, time.Time{}, false
 	}
 	rotateAt = sess.Status.StartedAt.Time.Add(w.orch.sessionRotation)
@@ -597,23 +669,72 @@ func (w *runWorkflow) rotationTimes(sess *herorunv1alpha1.Session) (rotateAt, ca
 	return rotateAt, cancelAt, true
 }
 
-func (w *runWorkflow) isRotationExpired(now time.Time, sess *herorunv1alpha1.Session) bool {
-	if !w.isEternal() || w.orch.sessionRotation <= 0 || sess == nil || sess.Status.StartedAt == nil {
-		return false
+func (w *runWorkflow) isRotationExpired(ctx context.Context, now time.Time, sess *herorunv1alpha1.Session) (bool, error) {
+	if !w.isEternal() || sess == nil {
+		return false, nil
 	}
-	return !now.Before(sess.Status.StartedAt.Time.Add(w.orch.sessionRotation + RotationGrace))
+	if w.orch.sessionRotation > 0 && sess.Status.StartedAt != nil && !now.Before(sess.Status.StartedAt.Time.Add(w.orch.sessionRotation+RotationGrace)) {
+		return true, nil
+	}
+	if w.orch.sessionRotationTokens <= 0 {
+		return false, nil
+	}
+	var msg herorunv1alpha1.SessionMessage
+	name := rotationMessageName(sess.Name)
+	if err := w.orch.kubeClient.Get(ctx, client.ObjectKey{Namespace: cmp.Or(sess.Namespace, w.orch.namespace()), Name: name}, &msg); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("getting rotation message %s: %w", name, err)
+	}
+	return !msg.CreationTimestamp.IsZero() && !now.Before(msg.CreationTimestamp.Time.Add(RotationGrace)), nil
 }
 
-func (w *runWorkflow) ensureRotationMessage(ctx context.Context, now time.Time, sess *herorunv1alpha1.Session) error {
-	name := rotationMessageName(sess.Name)
-	if err := w.orch.createNamedSessionMessage(ctx, sess, name, w.run.ID, rotationMessageText); err != nil {
+func (w *runWorkflow) ensureContextMilestoneMessage(ctx context.Context, now time.Time, sess *herorunv1alpha1.Session, tokens, limit int64) error {
+	milestone := contextMilestone(tokens, limit)
+	if milestone == 0 {
+		return nil
+	}
+	name := contextMilestoneMessageName(sess.Name, milestone)
+	text := fmt.Sprintf(
+		"This session has reached %d%% of its context rotation ceiling with %d of %d prompt tokens. "+
+			"Delegate heavy work to child sessions to keep the root session context small. "+
+			"When you reach a natural stopping point with no pull request waiting on review, "+
+			"save durable lessons to /workspace/MEMORY.md, update /workspace/PLAN.md, "+
+			"and call the finish tool so a fresh session can start.",
+		milestone, tokens, limit,
+	)
+	if err := w.orch.createNamedSessionMessage(ctx, sess, name, w.run.ID, text); err != nil {
 		if k8serrors.IsAlreadyExists(err) {
 			return nil
 		}
-		return fmt.Errorf("creating rotation message %s: %w", name, err)
+		return fmt.Errorf("creating context milestone message %s: %w", name, err)
 	}
-	w.appendEvent(ctx, now, state.PhaseWorking, "session_rotation_requested", fmt.Sprintf("Requested rotation for session %s", sess.Name), map[string]any{"session_id": sess.Name, "message": name})
+	w.appendEvent(ctx, now, state.PhaseWorking, "session_context_milestone",
+		fmt.Sprintf("Session %s reached %d%% context size (%d/%d prompt tokens)", sess.Name, milestone, tokens, limit),
+		map[string]any{"session_id": sess.Name, "message": name, "milestone": milestone, "prompt_tokens": tokens, "rotation_tokens": limit},
+	)
 	return nil
+}
+
+func (w *runWorkflow) ensureRotationMessage(ctx context.Context, now time.Time, sess *herorunv1alpha1.Session, text, eventMsg string, eventData map[string]any) (time.Time, error) {
+	name := rotationMessageName(sess.Name)
+	if err := w.orch.createNamedSessionMessage(ctx, sess, name, w.run.ID, text); err != nil {
+		if !k8serrors.IsAlreadyExists(err) {
+			return time.Time{}, fmt.Errorf("creating rotation message %s: %w", name, err)
+		}
+		var existing herorunv1alpha1.SessionMessage
+		if getErr := w.orch.kubeClient.Get(ctx, client.ObjectKey{Namespace: cmp.Or(sess.Namespace, w.orch.namespace()), Name: name}, &existing); getErr != nil {
+			return time.Time{}, fmt.Errorf("getting rotation message %s: %w", name, getErr)
+		}
+		if !existing.CreationTimestamp.IsZero() {
+			return existing.CreationTimestamp.Time, nil
+		}
+		return now, nil
+	}
+	eventData["message"] = name
+	w.appendEvent(ctx, now, state.PhaseWorking, "session_rotation_requested", eventMsg, eventData)
+	return now, nil
 }
 
 func (w *runWorkflow) cancelSession(ctx context.Context, sess *herorunv1alpha1.Session, reason string) error {
@@ -648,15 +769,17 @@ func (w *runWorkflow) failDeadlineExceeded(now time.Time) workflowResult {
 	return res
 }
 
-func (w *runWorkflow) workingWaitResult(now time.Time, sess *herorunv1alpha1.Session) workflowResult {
+func (w *runWorkflow) workingWaitResult(now time.Time, sess *herorunv1alpha1.Session, cancelAt *time.Time) workflowResult {
 	var requeueAfter time.Duration
 	if deadline := w.effectiveDeadline(); deadline != nil {
 		requeueAfter = deadline.Sub(now)
-	} else if rotateAt, cancelAt, ok := w.rotationTimes(sess); ok {
+	} else if cancelAt != nil {
+		requeueAfter = cancelAt.Sub(now)
+	} else if rotateAt, wallCancelAt, ok := w.rotationTimes(sess); ok {
 		if now.Before(rotateAt) {
 			requeueAfter = rotateAt.Sub(now)
 		} else {
-			requeueAfter = cancelAt.Sub(now)
+			requeueAfter = wallCancelAt.Sub(now)
 		}
 	}
 	return workflowResult{wait: true, requeueAfter: requeueAfter}

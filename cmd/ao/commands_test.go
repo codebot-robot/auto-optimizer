@@ -172,6 +172,12 @@ func TestServeFlags(t *testing.T) {
 	} else if sessionRotationFlag.DefValue != "24h0m0s" {
 		t.Errorf("expected default session-rotation to be 24h0m0s, got %s", sessionRotationFlag.DefValue)
 	}
+	sessionRotationTokensFlag := cmd.Flag("session-rotation-tokens")
+	if sessionRotationTokensFlag == nil {
+		t.Error("expected --session-rotation-tokens flag on ao serve")
+	} else if sessionRotationTokensFlag.DefValue != "200000" {
+		t.Errorf("expected default session-rotation-tokens to be 200000, got %s", sessionRotationTokensFlag.DefValue)
+	}
 	publicURLFlag := cmd.Flag("public-url")
 	if publicURLFlag == nil {
 		t.Error("expected --public-url flag on ao serve")
@@ -1080,6 +1086,7 @@ func TestServeOrchestratorOptionsPrecedence(t *testing.T) {
 		t.Setenv("AO_MAX_TURNS", "77")
 		t.Setenv("AO_MAX_SESSION_DEPTH", "4")
 		t.Setenv("AO_SESSION_ROTATION", "12h")
+		t.Setenv("AO_SESSION_ROTATION_TOKENS", "150000")
 		t.Setenv("AO_WORKSPACE_STORAGE_CLASS", "ao-sc")
 		t.Setenv("AO_WORKSPACE_SIZE", "30Gi")
 
@@ -1107,6 +1114,9 @@ func TestServeOrchestratorOptionsPrecedence(t *testing.T) {
 		if opts.orchestrator.SessionRotation != 12*time.Hour {
 			t.Errorf("SessionRotation = %v, want 12h", opts.orchestrator.SessionRotation)
 		}
+		if opts.orchestrator.SessionRotationTokens != 150000 {
+			t.Errorf("SessionRotationTokens = %d, want 150000", opts.orchestrator.SessionRotationTokens)
+		}
 		if opts.orchestrator.WorkspaceStorageClass != "ao-sc" {
 			t.Errorf("WorkspaceStorageClass = %q, want %q", opts.orchestrator.WorkspaceStorageClass, "ao-sc")
 		}
@@ -1121,6 +1131,7 @@ func TestServeOrchestratorOptionsPrecedence(t *testing.T) {
 		t.Setenv("AO_MAX_TURNS", "77")
 		t.Setenv("AO_MAX_SESSION_DEPTH", "4")
 		t.Setenv("AO_SESSION_ROTATION", "12h")
+		t.Setenv("AO_SESSION_ROTATION_TOKENS", "150000")
 		t.Setenv("AO_WORKSPACE_STORAGE_CLASS", "ao-sc")
 		t.Setenv("AO_WORKSPACE_SIZE", "30Gi")
 
@@ -1132,6 +1143,7 @@ func TestServeOrchestratorOptionsPrecedence(t *testing.T) {
 			"--max-turns", "33",
 			"--max-session-depth", "2",
 			"--session-rotation", "0",
+			"--session-rotation-tokens", "0",
 			"--workspace-storage-class", "flag-sc",
 			"--workspace-size", "64Gi",
 		}
@@ -1156,6 +1168,9 @@ func TestServeOrchestratorOptionsPrecedence(t *testing.T) {
 		}
 		if opts.orchestrator.SessionRotation != 0 {
 			t.Errorf("SessionRotation = %v, want 0", opts.orchestrator.SessionRotation)
+		}
+		if opts.orchestrator.SessionRotationTokens != 0 {
+			t.Errorf("SessionRotationTokens = %d, want 0", opts.orchestrator.SessionRotationTokens)
 		}
 		if opts.orchestrator.WorkspaceStorageClass != "flag-sc" {
 			t.Errorf("WorkspaceStorageClass = %q, want %q", opts.orchestrator.WorkspaceStorageClass, "flag-sc")

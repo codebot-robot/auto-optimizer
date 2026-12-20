@@ -95,6 +95,9 @@ const (
 	// DefaultSessionRotation is the default interval after which an eternal goal's root Session is rotated.
 	DefaultSessionRotation = 24 * time.Hour
 
+	// DefaultSessionRotationTokens is the default prompt token threshold at which an eternal goal's root Session is rotated.
+	DefaultSessionRotationTokens int64 = 200000
+
 	// RotationGrace is the grace period given to an eternal goal's root Session to finish after a rotation message is sent.
 	RotationGrace = 15 * time.Minute
 
@@ -153,6 +156,10 @@ type OrchestratorOptions struct {
 	// Zero disables rotation. InitDefaults defaults SessionRotation to DefaultSessionRotation (24h).
 	SessionRotation time.Duration `desc:"Interval after which an eternal goal's root session is rotated (0 disables rotation)"`
 
+	// SessionRotationTokens is the prompt token ceiling at which an eternal goal's root Session is rotated.
+	// Zero disables token-based rotation. InitDefaults defaults SessionRotationTokens to DefaultSessionRotationTokens (200000).
+	SessionRotationTokens int64 `desc:"Prompt token ceiling at which an eternal goal's root session is rotated (0 disables token-based rotation)"`
+
 	// ForgeFor returns the Forge for a repository URL.
 	// If nil or returns an error, push operations in Selecting fail.
 	ForgeFor func(repoURL string) (forge.Forge, error) `options:"-"`
@@ -184,6 +191,9 @@ func (o *OrchestratorOptions) InitDefaults() {
 	o.initRuntimeDefaults()
 	if o.SessionRotation == 0 {
 		o.SessionRotation = DefaultSessionRotation
+	}
+	if o.SessionRotationTokens == 0 {
+		o.SessionRotationTokens = DefaultSessionRotationTokens
 	}
 }
 
@@ -249,6 +259,9 @@ func (o *OrchestratorOptions) Validate() error {
 	if o.SessionRotation < 0 {
 		return errors.New("SessionRotation must not be negative")
 	}
+	if o.SessionRotationTokens < 0 {
+		return errors.New("SessionRotationTokens must not be negative")
+	}
 	if o.PortalBinder != nil && o.PolicyFactory == nil {
 		return errors.New("policy factory is required when portal binder is set")
 	}
@@ -279,6 +292,7 @@ type Orchestrator struct {
 	portalBinder       portal.Binder
 	policyFactory      portal.PolicyFactory
 
+	sessionRotationTokens int64
 	workspaceStorageClass string
 	workspaceSize         string
 
@@ -373,6 +387,7 @@ func NewOrchestrator(opts OrchestratorOptions) (*Orchestrator, error) {
 		verifyTimeout:         opts.VerifyTimeout,
 		defaultMaxDuration:    opts.DefaultMaxDuration,
 		sessionRotation:       opts.SessionRotation,
+		sessionRotationTokens: opts.SessionRotationTokens,
 		forgeFor:              opts.ForgeFor,
 		portalBinder:          opts.PortalBinder,
 		policyFactory:         opts.PolicyFactory,
