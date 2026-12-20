@@ -46,8 +46,8 @@ type Toolset interface {
 	// harness can expose them to the model.
 	RegisterTools(registry *tools.Registry)
 
-	// DefaultImage returns the sandbox container image that this toolset
-	// requires. It returns an empty string when any default sandbox image
+	// DefaultImage returns the default sandbox container image for this
+	// toolset. It returns an empty string when any default sandbox image
 	// satisfies the toolset.
 	DefaultImage() string
 }
@@ -67,8 +67,9 @@ func Get(name string) (Toolset, error) {
 	}
 }
 
-// Names returns a new slice of all toolset identifiers that [Get] accepts.
-// Callers use this list to build CLI flag help text and error messages.
+// Names returns a new slice containing the canonical toolset names. It
+// excludes the empty-string default alias that [Get] also accepts. Callers use
+// this list to build CLI flag help text and error messages.
 func Names() []string {
 	return []string{"basic", "geminicli"}
 }
