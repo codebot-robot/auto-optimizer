@@ -515,95 +515,96 @@ func TestGitHubOAuth(t *testing.T) {
 		}
 	})
 
-	t.Run("POST logout requires anti-forgery token", func(t *testing.T) {
+	t.Run("POST logout protected by CrossOriginProtection", func(t *testing.T) {
 		sess := Session{Login: "octocat", Expires: now.Add(time.Hour)}
 		sessVal, err := sess.Encode(key)
 		if err != nil {
 			t.Fatalf("Encode failed: %v", err)
 		}
 		sessCookie := &http.Cookie{Name: CookieName, Value: sessVal}
-		tok := CSRFToken(sessVal, key)
 
-		// 1. Refused when no token is provided; leaves session cookie in place
-		reqNoToken := httptest.NewRequest(http.MethodPost, "/logout", nil)
-		reqNoToken.AddCookie(sessCookie)
-		recNoToken := httptest.NewRecorder()
-		handler.ServeHTTP(recNoToken, reqNoToken)
-
-		if recNoToken.Code != http.StatusForbidden {
-			t.Fatalf("logout without token code = %d, want 403", recNoToken.Code)
-		}
-		for _, c := range recNoToken.Result().Cookies() {
-			if c.Name == CookieName {
-				t.Fatalf("expected session cookie to be left in place, got cookie modification: %+v", c)
+		assertCookieUntouched := func(t *testing.T, cookies []*http.Cookie) {
+			t.Helper()
+			for _, c := range cookies {
+				if c.Name == CookieName {
+					t.Fatalf("expected session cookie to be left in place, got cookie modification: %+v", c)
+				}
 			}
 		}
 
-		// 2. Refused when wrong token is provided; leaves session cookie in place
-		wrongBody := strings.NewReader(url.Values{"csrf": {"wrong-token"}}.Encode())
-		reqWrongToken := httptest.NewRequest(http.MethodPost, "/logout", wrongBody)
-		reqWrongToken.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		reqWrongToken.AddCookie(sessCookie)
-		recWrongToken := httptest.NewRecorder()
-		handler.ServeHTTP(recWrongToken, reqWrongToken)
+		// 1. Cross-origin non-safe requests are rejected without clearing cookie or reading body.
+		for _, tc := range []struct {
+			name   string
+			target string
+			header string
+			value  string
+		}{
+			{"logout cross-site Sec-Fetch-Site", "https://ao.example.com/logout", "Sec-Fetch-Site", "cross-site"},
+			{"logout cross-origin Origin", "https://ao.example.com/logout", "Origin", "https://evil.example.com"},
+			{"non-safe route cross-site Sec-Fetch-Site", "https://ao.example.com/sessions", "Sec-Fetch-Site", "cross-site"},
+			{"non-safe route cross-origin Origin", "https://ao.example.com/sessions", "Origin", "https://evil.example.com"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var n atomic.Int64
+				body := &countingReadCloser{io.NopCloser(strings.NewReader("payload")), &n}
+				req := httptest.NewRequest(http.MethodPost, tc.target, body)
+				req.Header.Set(tc.header, tc.value)
+				req.AddCookie(sessCookie)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
 
-		if recWrongToken.Code != http.StatusForbidden {
-			t.Fatalf("logout with wrong token code = %d, want 403", recWrongToken.Code)
-		}
-		for _, c := range recWrongToken.Result().Cookies() {
-			if c.Name == CookieName {
-				t.Fatalf("expected session cookie to be left in place, got cookie modification: %+v", c)
-			}
-		}
-
-		// 3. Refused without session cookie
-		noCookieBody := strings.NewReader(url.Values{"csrf": {tok}}.Encode())
-		reqNoCookie := httptest.NewRequest(http.MethodPost, "/logout", noCookieBody)
-		reqNoCookie.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		recNoCookie := httptest.NewRecorder()
-		handler.ServeHTTP(recNoCookie, reqNoCookie)
-
-		if recNoCookie.Code != http.StatusForbidden {
-			t.Fatalf("logout without session cookie code = %d, want 403", recNoCookie.Code)
-		}
-
-		// 4. Allowed when correct token is provided; signs the user out
-		correctBody := strings.NewReader(url.Values{"csrf": {tok}}.Encode())
-		reqCorrect := httptest.NewRequest(http.MethodPost, "/logout", correctBody)
-		reqCorrect.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		reqCorrect.AddCookie(sessCookie)
-		recCorrect := httptest.NewRecorder()
-		handler.ServeHTTP(recCorrect, reqCorrect)
-
-		if recCorrect.Code != http.StatusSeeOther {
-			t.Fatalf("logout with correct token code = %d, want 303", recCorrect.Code)
-		}
-		if got := recCorrect.Header().Get("Cache-Control"); got != "no-store" {
-			t.Errorf("logout Cache-Control = %q, want no-store", got)
-		}
-		if loc := recCorrect.Header().Get("Location"); loc != "/login" {
-			t.Errorf("Location = %q, want /login", loc)
-		}
-		var clearCookie *http.Cookie
-		for _, c := range recCorrect.Result().Cookies() {
-			if c.Name == CookieName {
-				clearCookie = c
-			}
-		}
-		if clearCookie == nil || clearCookie.Value != "" || clearCookie.MaxAge >= 0 {
-			t.Fatalf("expected cleared session cookie, got %+v", clearCookie)
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("status = %d, want 403", rec.Code)
+				}
+				if n.Load() != 0 {
+					t.Errorf("bytesRead = %d, want 0", n.Load())
+				}
+				assertCookieUntouched(t, rec.Result().Cookies())
+			})
 		}
 
-		// 5. Allowed on /logout/ with trailing slash
-		correctBodySlash := strings.NewReader(url.Values{"csrf": {tok}}.Encode())
-		reqCorrectSlash := httptest.NewRequest(http.MethodPost, "/logout/", correctBodySlash)
-		reqCorrectSlash.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		reqCorrectSlash.AddCookie(sessCookie)
-		recCorrectSlash := httptest.NewRecorder()
-		handler.ServeHTTP(recCorrectSlash, reqCorrectSlash)
+		// 2. Allowed for same-origin POST /logout and /logout/ without csrf field or reading body.
+		for _, tc := range []struct {
+			name   string
+			target string
+			header string
+			value  string
+		}{
+			{"same-origin Sec-Fetch-Site", "https://ao.example.com/logout", "Sec-Fetch-Site", "same-origin"},
+			{"same-origin Origin", "https://ao.example.com/logout", "Origin", "https://ao.example.com"},
+			{"trailing slash", "https://ao.example.com/logout/", "Sec-Fetch-Site", "same-origin"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var n atomic.Int64
+				body := &countingReadCloser{io.NopCloser(strings.NewReader("ignored-body")), &n}
+				req := httptest.NewRequest(http.MethodPost, tc.target, body)
+				req.Header.Set(tc.header, tc.value)
+				req.AddCookie(sessCookie)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
 
-		if recCorrectSlash.Code != http.StatusSeeOther {
-			t.Fatalf("logout with trailing slash code = %d, want 303", recCorrectSlash.Code)
+				if rec.Code != http.StatusSeeOther {
+					t.Fatalf("status = %d, want 303", rec.Code)
+				}
+				if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+					t.Errorf("Cache-Control = %q, want no-store", got)
+				}
+				if loc := rec.Header().Get("Location"); loc != "/login" {
+					t.Errorf("Location = %q, want /login", loc)
+				}
+				if n.Load() != 0 {
+					t.Errorf("bytesRead = %d, want 0", n.Load())
+				}
+				var clearCookie *http.Cookie
+				for _, c := range rec.Result().Cookies() {
+					if c.Name == CookieName {
+						clearCookie = c
+					}
+				}
+				if clearCookie == nil || clearCookie.Value != "" || clearCookie.MaxAge >= 0 {
+					t.Fatalf("expected cleared session cookie, got %+v", clearCookie)
+				}
+			})
 		}
 	})
 }
@@ -617,170 +618,6 @@ func (c *countingReadCloser) Read(p []byte) (int, error) {
 	n, err := c.ReadCloser.Read(p)
 	c.n.Add(int64(n))
 	return n, err
-}
-
-func TestGitHubOAuth_LogoutHardening(t *testing.T) {
-	key := []byte("session-signing-key-32-bytes-long!")
-	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
-	handler, err := NewGitHubHandler(GitHubOptions{
-		ClientID: "client-123", ClientSecret: "secret-abc", PublicURL: "https://ao.example.com",
-		AllowedUsers: []string{"octocat"}, BaseURL: "https://github.com", APIURL: "https://api.github.com",
-	}, key, func() time.Time { return now }, http.NotFoundHandler())
-	if err != nil {
-		t.Fatalf("NewGitHubHandler: %v", err)
-	}
-	sessVal, err := (Session{Login: "octocat", Expires: now.Add(time.Hour)}).Encode(key)
-	if err != nil {
-		t.Fatalf("Encode: %v", err)
-	}
-	tok := CSRFToken(sessVal, key)
-	prefix := "csrf=" + tok + "&pad="
-	want413 := http.StatusText(http.StatusRequestEntityTooLarge)
-	const formCT = "application/x-www-form-urlencoded"
-
-	captureLogs := func(t *testing.T) (func() string, context.Context) {
-		var mu sync.Mutex
-		var buf strings.Builder
-		logger := funcr.New(func(p, a string) { mu.Lock(); defer mu.Unlock(); buf.WriteString(p + " " + a + "\n") }, funcr.Options{Verbosity: 4})
-		return func() string { mu.Lock(); defer mu.Unlock(); return buf.String() }, scoped.WithLog(t.Context(), logger)
-	}
-	post := func(ctx context.Context, target, ct string, body io.Reader, cookieVal string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, target, body).WithContext(ctx)
-		req.Header.Set("Content-Type", ct)
-		req.AddCookie(&http.Cookie{Name: CookieName, Value: cookieVal})
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
-		return rec
-	}
-	assertCookieUntouched := func(t *testing.T, cookies []*http.Cookie) {
-		t.Helper()
-		for _, c := range cookies {
-			if c.Name == CookieName {
-				t.Fatalf("expected session cookie untouched, got %+v", c)
-			}
-		}
-	}
-	assertCookieCleared := func(t *testing.T, cookies []*http.Cookie) {
-		t.Helper()
-		for _, c := range cookies {
-			if c.Name == CookieName && c.Value == "" && c.MaxAge < 0 {
-				return
-			}
-		}
-		t.Fatalf("expected cleared session cookie, got %+v", cookies)
-	}
-
-	t.Run("forged session cookie rejected without reading body", func(t *testing.T) {
-		for _, badVal := range []string{"forged.signature", "malformed"} {
-			var n atomic.Int64
-			rec := post(t.Context(), "/logout", formCT, &countingReadCloser{io.NopCloser(strings.NewReader("csrf=" + tok)), &n}, badVal)
-			if rec.Code != http.StatusForbidden || n.Load() != 0 {
-				t.Fatalf("cookie=%q status=%d bytesRead=%d, want 403 and 0", badVal, rec.Code, n.Load())
-			}
-			assertCookieUntouched(t, rec.Result().Cookies())
-		}
-	})
-
-	t.Run("expired signed session can still sign out", func(t *testing.T) {
-		expiredVal, err := (Session{Login: "octocat", Expires: now.Add(-time.Minute)}).Encode(key)
-		if err != nil {
-			t.Fatalf("Encode expired: %v", err)
-		}
-		rec := post(t.Context(), "/logout", formCT, strings.NewReader("csrf="+CSRFToken(expiredVal, key)), expiredVal)
-		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login" {
-			t.Fatalf("status=%d location=%q, want 303 /login", rec.Code, rec.Header().Get("Location"))
-		}
-		assertCookieCleared(t, rec.Result().Cookies())
-	})
-
-	t.Run("exact limit succeeds", func(t *testing.T) {
-		rec := post(t.Context(), "/logout", formCT, strings.NewReader(prefix+strings.Repeat("a", maxLogoutBodyBytes-len(prefix))), sessVal)
-		if rec.Code != http.StatusSeeOther {
-			t.Fatalf("status=%d, want 303", rec.Code)
-		}
-		assertCookieCleared(t, rec.Result().Cookies())
-	})
-
-	t.Run("one byte over limit returns 413 and logs diagnostics", func(t *testing.T) {
-		readLogs, ctx := captureLogs(t)
-		var n atomic.Int64
-		body := &countingReadCloser{io.NopCloser(strings.NewReader(prefix + strings.Repeat("a", maxLogoutBodyBytes-len(prefix)+1))), &n}
-		rec := post(ctx, "/logout", formCT, body, sessVal)
-		if rec.Code != http.StatusRequestEntityTooLarge || strings.TrimSpace(rec.Body.String()) != want413 || n.Load() > maxLogoutBodyBytes+1 {
-			t.Fatalf("status=%d body=%q bytesRead=%d, want 413 %q <=%d", rec.Code, rec.Body.String(), n.Load(), want413, maxLogoutBodyBytes+1)
-		}
-		assertCookieUntouched(t, rec.Result().Cookies())
-		if logged := readLogs(); !strings.Contains(logged, "rejected oversized logout request") || !strings.Contains(logged, "limit") {
-			t.Fatalf("logs missing oversized logout diagnostic:\n%s", logged)
-		}
-	})
-
-	t.Run("chunked streaming body stops reading at limit", func(t *testing.T) {
-		readLogs, logCtx := captureLogs(t)
-		logger := scoped.Log(logCtx)
-		var serverRead, contentLen atomic.Int64
-		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			contentLen.Store(r.ContentLength)
-			r.Body = &countingReadCloser{r.Body, &serverRead}
-			handler.ServeHTTP(w, r.WithContext(scoped.WithLog(r.Context(), logger)))
-		}))
-		defer ts.Close()
-
-		stream := strings.NewReader(prefix + strings.Repeat("a", maxLogoutBodyBytes+64*1024))
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/logout", struct{ io.Reader }{stream})
-		if err != nil {
-			t.Fatalf("NewRequestWithContext: %v", err)
-		}
-		req.Header.Set("Content-Type", formCT)
-		req.AddCookie(&http.Cookie{Name: CookieName, Value: sessVal})
-		resp, err := ts.Client().Do(req)
-		if err != nil {
-			t.Fatalf("Do: %v", err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		respBody, err := io.ReadAll(resp.Body)
-		if err != nil {
-			t.Fatalf("ReadAll: %v", err)
-		}
-		if contentLen.Load() != -1 || resp.StatusCode != http.StatusRequestEntityTooLarge || strings.TrimSpace(string(respBody)) != want413 || serverRead.Load() > maxLogoutBodyBytes+1 {
-			t.Fatalf("contentLen=%d status=%d body=%q serverRead=%d", contentLen.Load(), resp.StatusCode, string(respBody), serverRead.Load())
-		}
-		assertCookieUntouched(t, resp.Cookies())
-		if logged := readLogs(); !strings.Contains(logged, "rejected oversized logout request") || !strings.Contains(logged, "http: request body too large") {
-			t.Fatalf("logs missing oversized logout diagnostic:\n%s", logged)
-		}
-	})
-
-	t.Run("malformed form body returns 400 without leaking parse error", func(t *testing.T) {
-		readLogs, ctx := captureLogs(t)
-		rec := post(ctx, "/logout", formCT, strings.NewReader("csrf=%ZZ"), sessVal)
-		if rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != "invalid form data" || strings.Contains(rec.Body.String(), "%ZZ") {
-			t.Fatalf("got %d %q, want 400 %q", rec.Code, rec.Body.String(), "invalid form data")
-		}
-		assertCookieUntouched(t, rec.Result().Cookies())
-		if logged := readLogs(); !strings.Contains(logged, "rejected malformed logout request") || !strings.Contains(logged, "%ZZ") {
-			t.Fatalf("logs missing malformed logout diagnostic:\n%s", logged)
-		}
-	})
-
-	t.Run("multipart form body rejected without reading body", func(t *testing.T) {
-		var n atomic.Int64
-		mp := "--b\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n" + tok +
-			"\r\n--b\r\nContent-Disposition: form-data; name=\"blob\"\r\n\r\n" + strings.Repeat("x", 2*maxLogoutBodyBytes) + "\r\n--b--\r\n"
-		rec := post(t.Context(), "/logout", "multipart/form-data; boundary=b", &countingReadCloser{io.NopCloser(strings.NewReader(mp)), &n}, sessVal)
-		if rec.Code != http.StatusForbidden || n.Load() != 0 {
-			t.Fatalf("status=%d bytesRead=%d, want 403 and 0", rec.Code, n.Load())
-		}
-		assertCookieUntouched(t, rec.Result().Cookies())
-	})
-
-	t.Run("query string csrf ignored", func(t *testing.T) {
-		rec := post(t.Context(), "/logout?csrf="+tok, formCT, strings.NewReader(""), sessVal)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("status=%d, want 403", rec.Code)
-		}
-		assertCookieUntouched(t, rec.Result().Cookies())
-	})
 }
 
 func TestGitHubOAuthCallbackReliability(t *testing.T) {
