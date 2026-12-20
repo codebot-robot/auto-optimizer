@@ -64,6 +64,7 @@ const (
 	defaultMaxDepth       = 3
 	defaultPRPollInterval = forge.DefaultPRPollInterval
 	defaultVerifyTimeout  = 10 * time.Minute
+	markDeliveredTimeout  = 10 * time.Second
 	cancelRequeueDelay    = time.Second
 	prEventsBufferSize    = 256
 	llmRetryInitialDelay  = 15 * time.Second
@@ -508,15 +509,19 @@ func (r *Reconciler) deliverPendingMessages(ctx context.Context, obj *herorunv1a
 		return err
 	}
 	for i := range pending {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		text := formatSessionMessage(pending[i].Spec)
 		if err := sess.AddMessages(ctx, llm.Message{Role: "user", Content: &text}); err != nil {
 			return fmt.Errorf("adding pending message %s to session: %w", pending[i].Name, err)
 		}
 		if err := r.markMessageDelivered(ctx, &pending[i]); err != nil {
+			scoped.Log(ctx).Error(err, "failed to mark persisted session message delivered", "session", obj.Name, "message", pending[i].Name)
 			return fmt.Errorf("marking session message %s delivered: %w", pending[i].Name, err)
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (r *Reconciler) listPendingMessages(ctx context.Context, obj *herorunv1alpha1.Session) ([]herorunv1alpha1.SessionMessage, error) {
@@ -548,10 +553,16 @@ func (r *Reconciler) listPendingMessages(ctx context.Context, obj *herorunv1alph
 }
 
 func (r *Reconciler) markMessageDelivered(ctx context.Context, msg *herorunv1alpha1.SessionMessage) error {
+	// Detach from caller cancellation because the session transcript already holds
+	// the message. Bound the status update so a stalled API server cannot block
+	// shutdown.
+	markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markDeliveredTimeout)
+	defer cancel()
+
 	key := client.ObjectKeyFromObject(msg)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var current herorunv1alpha1.SessionMessage
-		if err := r.opts.Client.Get(ctx, key, &current); err != nil {
+		if err := r.opts.Client.Get(markCtx, key, &current); err != nil {
 			if k8serrors.IsNotFound(err) {
 				return nil
 			}
@@ -562,7 +573,7 @@ func (r *Reconciler) markMessageDelivered(ctx context.Context, msg *herorunv1alp
 		}
 		now := metav1.NewTime(r.opts.Clock().UTC())
 		current.Status.DeliveredAt = &now
-		return r.opts.Client.Status().Update(ctx, &current)
+		return r.opts.Client.Status().Update(markCtx, &current)
 	})
 }
 

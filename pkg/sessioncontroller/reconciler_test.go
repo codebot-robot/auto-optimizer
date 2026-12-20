@@ -1381,20 +1381,28 @@ func (e *testEnv) getSessionMessage(t *testing.T, name string) *herorunv1alpha1.
 
 type failingSessionStore struct {
 	session.Store
-	mu     sync.Mutex
-	failOn func(messages []llm.Message) error
+	mu          sync.Mutex
+	failOn      func(messages []llm.Message) error
+	afterAppend func(messages []llm.Message)
 }
 
 func (f *failingSessionStore) AppendMessages(ctx context.Context, sessionID string, messages ...llm.Message) error {
 	f.mu.Lock()
 	fn := f.failOn
+	after := f.afterAppend
 	f.mu.Unlock()
 	if fn != nil {
 		if err := fn(messages); err != nil {
 			return err
 		}
 	}
-	return f.Store.AppendMessages(ctx, sessionID, messages...)
+	if err := f.Store.AppendMessages(ctx, sessionID, messages...); err != nil {
+		return err
+	}
+	if after != nil {
+		after(messages)
+	}
+	return nil
 }
 
 func TestSetupWithManager(t *testing.T) {
@@ -1817,6 +1825,167 @@ func TestReconcile_MessageWriteFailureRetention(t *testing.T) {
 			t.Errorf("%s should be marked delivered after recovery", name)
 		}
 	}
+}
+
+func TestReconcile_MessageDeliveryCancellation(t *testing.T) {
+	t.Run("marks persisted message delivered on cancellation and avoids duplicate on resume", func(t *testing.T) {
+		const runID = "run-cancel-msg"
+		t0 := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+
+		sessObj := pendingSession("sesscancelmsg", herorunv1alpha1.SessionSpec{
+			RunID:         runID,
+			InitialPrompt: "Start.",
+		})
+		msg1 := newSessionMessage("msg-1", t0.Add(time.Second), herorunv1alpha1.SessionMessageSpec{
+			SessionName: sessObj.Name,
+			RunID:       runID,
+			Text:        "first message",
+		})
+		msg2 := newSessionMessage("msg-2", t0.Add(2*time.Second), herorunv1alpha1.SessionMessageSpec{
+			SessionName: sessObj.Name,
+			RunID:       runID,
+			Text:        "second message",
+		})
+
+		scheme := apiruntime.NewScheme()
+		if err := herorunv1alpha1.AddToScheme(scheme); err != nil {
+			t.Fatalf("AddToScheme: %v", err)
+		}
+
+		var sawMarkDeadline bool
+		ctxClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(&herorunv1alpha1.Session{}, &herorunv1alpha1.SessionMessage{}).
+			WithObjects(sessObj, msg1, msg2).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					return c.List(ctx, list, opts...)
+				},
+				SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if _, ok := obj.(*herorunv1alpha1.SessionMessage); ok {
+						_, sawMarkDeadline = ctx.Deadline()
+					}
+					return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+				},
+			}).
+			Build()
+
+		ctrlCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		store := &failingSessionStore{
+			Store: session.NewFileStore(t.TempDir()),
+			afterAppend: func(messages []llm.Message) {
+				for _, m := range messages {
+					if m.Content != nil && *m.Content == "first message" {
+						cancel()
+					}
+				}
+			},
+		}
+
+		var seenUsers []string
+		fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+				for _, m := range req.Messages {
+					if m.Role == "user" && m.Content != nil {
+						seenUsers = append(seenUsers, *m.Content)
+					}
+				}
+				return textReply("Handled.")(ctx, req)
+			},
+		}}
+
+		env := newTestEnv(t, fakeLLM, nil, func(o *Options) {
+			o.Client = ctxClient
+			o.SessionStore = store
+		})
+		env.client = ctxClient
+
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: sessObj.Name}}
+		if res, err := env.reconciler.Reconcile(ctrlCtx, req); err != nil || res != (reconcile.Result{}) {
+			t.Fatalf("canceled Reconcile = (%+v, %v), want empty result and nil error", res, err)
+		}
+		if fakeLLM.calls != 0 {
+			t.Fatalf("LLM calls before resume = %d, want 0", fakeLLM.calls)
+		}
+		if !sawMarkDeadline {
+			t.Error("markMessageDelivered status update had no context deadline")
+		}
+		if !env.getSessionMessage(t, "msg-1").IsDelivered() {
+			t.Fatal("msg-1 was persisted to transcript but not marked delivered after cancellation")
+		}
+		if env.getSessionMessage(t, "msg-2").IsDelivered() {
+			t.Fatal("msg-2 should remain undelivered after cancellation")
+		}
+		if got := env.getSession(t, sessObj.Name); got.Status.Phase != herorunv1alpha1.SessionPhaseRunning {
+			t.Fatalf("Phase after cancellation = %q, want Running", got.Status.Phase)
+		}
+
+		// Resume reconciliation with a fresh context and verify msg-1 appears once.
+		if res, err := env.reconciler.Reconcile(t.Context(), req); err != nil || res != (reconcile.Result{}) {
+			t.Fatalf("resumed Reconcile = (%+v, %v), want empty result and nil error", res, err)
+		}
+		if fakeLLM.calls != 1 {
+			t.Fatalf("LLM calls after resume = %d, want 1", fakeLLM.calls)
+		}
+		wantUsers := []string{"Start.", "first message", "second message"}
+		if !slices.Equal(seenUsers, wantUsers) {
+			t.Errorf("LLM saw user messages = %q, want %q", seenUsers, wantUsers)
+		}
+		if !env.getSessionMessage(t, "msg-2").IsDelivered() {
+			t.Error("msg-2 was not marked delivered after resume")
+		}
+		if got := env.getSession(t, sessObj.Name); got.Status.Phase != herorunv1alpha1.SessionPhaseSucceeded || got.Status.Outcome != herorunv1alpha1.SessionOutcomeCompleted {
+			t.Fatalf("final status = %+v, want Succeeded/Completed", got.Status)
+		}
+	})
+
+	t.Run("stops before appending when context is already canceled", func(t *testing.T) {
+		const runID = "run-precancel-msg"
+		t0 := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+
+		sessObj := pendingSession("sessprecancel", herorunv1alpha1.SessionSpec{RunID: runID})
+		msg := newSessionMessage("msg-pre", t0.Add(time.Second), herorunv1alpha1.SessionMessageSpec{
+			SessionName: sessObj.Name,
+			RunID:       runID,
+			Text:        "must not append",
+		})
+		env := newTestEnv(t, &scriptedLLM{}, []client.Object{sessObj, msg})
+		h, err := env.reconciler.opts.HarnessFactory("basic")
+		if err != nil {
+			t.Fatalf("HarnessFactory: %v", err)
+		}
+		sess, err := h.NewSession(t.Context(), env.store, sessObj.Name, session.Metadata{RunID: runID, CreatedAt: t0})
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		if err := env.reconciler.deliverPendingMessages(canceledCtx, sessObj, sess); !errors.Is(err, context.Canceled) {
+			t.Fatalf("deliverPendingMessages(canceledCtx) = %v, want context.Canceled", err)
+		}
+		if len(sess.Messages()) != 0 {
+			t.Errorf("transcript messages = %+v, want empty", sess.Messages())
+		}
+		if env.getSessionMessage(t, "msg-pre").IsDelivered() {
+			t.Error("msg-pre should not be marked delivered on canceled context")
+		}
+	})
 }
 
 func TestReconcile_MessageSurvivesRestart(t *testing.T) {
