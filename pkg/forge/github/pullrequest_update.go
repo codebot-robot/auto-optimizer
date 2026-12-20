@@ -64,7 +64,7 @@ func (f *Forge) UpdatePullRequest(ctx context.Context, repoURL string, number in
 		return nil, err
 	}
 
-	resp, err := f.httpClient.Do(req)
+	resp, err := f.apiClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("updating pull request on github: %w", err)
 	}

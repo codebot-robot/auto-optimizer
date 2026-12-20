@@ -22,7 +22,6 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
-	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -40,70 +39,10 @@ import (
 const (
 	defaultRequestTimeout = 30 * time.Second
 	maxResponseBytes      = 10 << 20
-	maxSmartHTTPRedirects = 10
 	gitUserAgent          = "auto-optimizer"
 )
 
-var (
-	errResponseTooLarge       = errors.New("response body exceeded size limit")
-	errHTTPSRedirectDowngrade = errors.New("refusing redirect from https to non-https")
-	errDisallowedRedirect     = errors.New("disallowed redirect scheme")
-)
-
-func checkSmartHTTPRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= maxSmartHTTPRedirects {
-		return fmt.Errorf("stopped after %d redirects", maxSmartHTTPRedirects)
-	}
-	if req.URL == nil {
-		return errDisallowedRedirect
-	}
-	scheme := strings.ToLower(req.URL.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("%w %q", errDisallowedRedirect, req.URL.Scheme)
-	}
-	if len(via) == 0 {
-		return nil
-	}
-	originOK := sameOrigin(via[0].URL, req.URL)
-	for _, prev := range via {
-		if prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") && scheme != "https" {
-			return errHTTPSRedirectDowngrade
-		}
-		if !sameOrigin(via[0].URL, prev.URL) {
-			originOK = false
-		}
-	}
-	if !originOK {
-		req.Header.Del("Authorization")
-		req.Header.Del("Proxy-Authorization")
-		req.Header.Del("Cookie")
-	}
-	return nil
-}
-
-func sameOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	schemeA, schemeB := strings.ToLower(a.Scheme), strings.ToLower(b.Scheme)
-	if schemeA != schemeB || !strings.EqualFold(a.Hostname(), b.Hostname()) {
-		return false
-	}
-	return effectivePort(schemeA, a.Port()) == effectivePort(schemeB, b.Port())
-}
-
-func effectivePort(scheme, port string) string {
-	if port != "" {
-		return port
-	}
-	if scheme == "https" {
-		return "443"
-	}
-	if scheme == "http" {
-		return "80"
-	}
-	return ""
-}
+var errResponseTooLarge = errors.New("response body exceeded size limit")
 
 func readResponseBody(r io.Reader) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(r, maxResponseBytes+1))
@@ -153,8 +92,8 @@ func WithTimeout(d time.Duration) GitRemoteOption {
 }
 
 // WithHTTPClient overrides the default HTTP client used for smart HTTP requests.
-// When client.CheckRedirect is nil, smart HTTP requests apply GitRemote's
-// default redirect policy without mutating client.
+// When client.CheckRedirect is nil, smart HTTP requests apply [CheckRedirect]
+// without mutating client.
 // It panics when client is nil.
 func WithHTTPClient(client *http.Client) GitRemoteOption {
 	if client == nil {
@@ -176,7 +115,7 @@ func NewGitRemoteWithCredentials(username, password string, opts ...GitRemoteOpt
 		username:   username,
 		password:   password,
 		timeout:    defaultRequestTimeout,
-		httpClient: &http.Client{CheckRedirect: checkSmartHTTPRedirect},
+		httpClient: &http.Client{CheckRedirect: CheckRedirect},
 		cache:      make(map[string]httpCacheEntry),
 		v2Servers:  make(map[string]bool),
 	}
@@ -595,13 +534,13 @@ func (g *GitRemote) postLsRefs(ctx context.Context, client *http.Client, baseURL
 
 func (g *GitRemote) smartHTTPClient() *http.Client {
 	if g.httpClient == nil {
-		return &http.Client{CheckRedirect: checkSmartHTTPRedirect}
+		return &http.Client{CheckRedirect: CheckRedirect}
 	}
 	if g.httpClient.CheckRedirect != nil {
 		return g.httpClient
 	}
 	cp := *g.httpClient
-	cp.CheckRedirect = checkSmartHTTPRedirect
+	cp.CheckRedirect = CheckRedirect
 	return &cp
 }
 

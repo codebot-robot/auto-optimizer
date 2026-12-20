@@ -141,7 +141,7 @@ func (f *Forge) appRequest(ctx context.Context, method, path string, out any) er
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", githubAPIVersion)
 	req.Header.Set("Authorization", "Bearer "+jwt)
-	resp, err := f.httpClient.Do(req)
+	resp, err := f.apiClient().Do(req)
 	if err != nil {
 		return fmt.Errorf("GitHub App %s %s: %w", method, path, err)
 	}
