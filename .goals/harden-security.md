@@ -12,24 +12,30 @@ real trust boundaries.
 Sandboxes hold no GitHub tokens, model keys, or cluster credentials. The
 control plane rejects embedded credentials at input boundaries. It isolates
 secrets structurally in types with unexported fields and safe `String`,
-`GoString`, and `MarshalLog` formatting instead of scattering ad-hoc string
-redactors across call sites. Secrets stay out of sandbox pod specs, environment
-variables, HTTP responses, error strings, and log fields. State files, private
-keys, and temporary files use restrictive permissions.
+`GoString`, `MarshalText`, and `MarshalLog` formatting instead of scattering
+ad-hoc string redactors across call sites. Secrets stay out of sandbox pod
+specs, environment variables, HTTP responses, error strings, and log fields.
+State files, private keys, and temporary files use restrictive permissions.
 
 File stores, web handlers, git helpers, and sandbox tools validate untrusted
 HTTP requests, sandbox inputs, external responses, identifiers, file paths,
 redirects, and command arguments to block path traversal and flag injection.
-Input validation removes loose string-parsing fallbacks and reuses
-standard-library parsers or shared helpers such as `url.Parse` and
+Outbound HTTP clients reuse the shared `pkg/httpclient` helpers for timeouts,
+bounded response reads, and strip-auth redirect handling instead of adding
+one-off per-package redirect blockers. Credential isolation prefers
+non-breaking safeguards over hard-blocking behavior that trusted APIs
+legitimately use. Input validation removes loose string-parsing fallbacks and
+reuses standard-library parsers or shared helpers such as `url.Parse` and
 `state.ParseRepoURL` instead of writing parallel custom parsers. Hardening
 leaves trusted operator CLI flags, environment variables, and cluster
 ConfigMaps flexible for local and in-cluster endpoints.
 
-The web UI enforces authentication, allowlist checks, anti-forgery tokens,
-hardened cookie attributes, and HTTP security headers. HTTP handlers return
-safe error messages without leaking internal paths or system details. Handlers
-log full diagnostics through `scoped.Log(ctx)`.
+The web UI enforces authentication, allowlist checks,
+`net/http.CrossOriginProtection` on mutating routes, hardened cookie
+attributes, and HTTP security headers. Mutating routes rely on
+standard-library cross-origin protection rather than custom CSRF tokens. HTTP
+handlers return safe error messages without leaking internal paths or system
+details. Handlers log full diagnostics through `scoped.Log(ctx)`.
 
 Candidate export and verification enforce the `.goals/` and metric-script edit
 restrictions reliably. Sandbox pods and control-plane workloads run
