@@ -116,7 +116,7 @@ func TestGetPullRequest(t *testing.T) {
 		t.Fatalf("GetPullRequest: %v", err)
 	}
 
-	if got.Number != 42 || got.Head != "ao/goal-1/run-1" || got.HeadSHA != "deadbeef" || got.Base != "main" {
+	if got.Number != 42 || got.Head != "ao/goal-1/run-1" || got.HeadSHA != "deadbeef" || got.Base != "main" || got.Merged {
 		t.Errorf("unexpected PR metadata: %+v", got.PullRequest)
 	}
 	if got.Mergeable == nil || !*got.Mergeable || got.MergeableState != "clean" {
@@ -187,5 +187,31 @@ func TestGetPullRequest_CheckRunsStatusHandling(t *testing.T) {
 				t.Errorf("expected PR 7 with empty checks, got number=%d checks=%+v", got.Number, got.Checks)
 			}
 		})
+	}
+}
+
+func TestGetPullRequest_MergedAt(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-RateLimit-Remaining", "4900")
+		switch r.URL.Path {
+		case "/repos/testowner/testrepo/pulls/9":
+			fmt.Fprintln(w, `{"number":9,"title":"Merged","state":"closed","merged_at":"2026-12-12T11:00:00Z","head":{"ref":"b"},"base":{"ref":"main"}}`)
+		case "/repos/testowner/testrepo/pulls/10":
+			fmt.Fprintln(w, `{"number":10,"title":"Closed","state":"closed","merged_at":null,"head":{"ref":"b"},"base":{"ref":"main"}}`)
+		default:
+			fmt.Fprintln(w, `[]`)
+		}
+	}))
+	defer server.Close()
+
+	client := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()))
+	merged, err := client.GetPullRequest(t.Context(), "https://github.com/testowner/testrepo", 9)
+	if err != nil || !merged.Merged {
+		t.Fatalf("PR #9 = (%+v, %v), want Merged=true", merged, err)
+	}
+	closed, err := client.GetPullRequest(t.Context(), "https://github.com/testowner/testrepo", 10)
+	if err != nil || closed.Merged {
+		t.Fatalf("PR #10 = (%+v, %v), want Merged=false", closed, err)
 	}
 }

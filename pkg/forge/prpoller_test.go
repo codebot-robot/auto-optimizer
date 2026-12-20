@@ -111,6 +111,13 @@ func TestPRPoller_SharedPollingAndVersionChange(t *testing.T) {
 	if upd2.Version == snap2.Version {
 		t.Errorf("expected version change for UpdatedAt update")
 	}
+
+	// Merged transition changes Version even when State and UpdatedAt are unchanged.
+	closedV := PullRequestVersion(PullRequest{Number: 1, State: "closed", Merged: false, HeadSHA: "aaa2", UpdatedAt: t0})
+	mergedV := PullRequestVersion(PullRequest{Number: 1, State: "closed", Merged: true, HeadSHA: "aaa2", UpdatedAt: t0})
+	if closedV == mergedV {
+		t.Errorf("expected version change between closed-unmerged and merged PRs")
+	}
 }
 
 func TestPRPoller_TransientErrorsPreserveCache(t *testing.T) {

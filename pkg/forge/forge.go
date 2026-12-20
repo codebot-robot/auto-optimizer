@@ -120,6 +120,7 @@ type PullRequest struct {
 	Base      string    `json:"base"`
 	URL       string    `json:"url"`
 	State     string    `json:"state"`
+	Merged    bool      `json:"merged"`
 	UpdatedAt time.Time `json:"updatedAt,omitempty"`
 }
 

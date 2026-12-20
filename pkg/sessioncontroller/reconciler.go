@@ -398,6 +398,9 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 				ao.NewGetPullRequestTool(func(toolCtx context.Context, number int) (*forge.PullRequestDetails, error) {
 					return r.getPullRequest(toolCtx, obj, number)
 				}),
+				ao.NewListPullRequestsTool(func(toolCtx context.Context, headPrefix string) ([]forge.PullRequest, error) {
+					return r.listPullRequests(toolCtx, obj, headPrefix)
+				}),
 				ao.NewCreatePullRequestCommentTool(func(toolCtx context.Context, number int, body string, replyTo int64) (*forge.PullRequestComment, error) {
 					return r.createPullRequestComment(toolCtx, obj, number, body, replyTo)
 				}),
@@ -725,6 +728,18 @@ func (r *Reconciler) getPullRequest(ctx context.Context, obj *herorunv1alpha1.Se
 		return nil, fmt.Errorf("forge for %s does not support reading pull requests", obj.Spec.Repository)
 	}
 	return reader.GetPullRequest(ctx, obj.Spec.Repository, number)
+}
+
+func (r *Reconciler) listPullRequests(ctx context.Context, obj *herorunv1alpha1.Session, headPrefix string) ([]forge.PullRequest, error) {
+	f, err := r.forgeForSession(obj, "list_pull_requests")
+	if err != nil {
+		return nil, err
+	}
+	creator, ok := f.(forge.ChangeRequestCreator)
+	if !ok {
+		return nil, fmt.Errorf("forge for %s does not support listing pull requests", obj.Spec.Repository)
+	}
+	return creator.ListPullRequests(ctx, obj.Spec.Repository, headPrefix)
 }
 
 func (r *Reconciler) createPullRequestComment(ctx context.Context, obj *herorunv1alpha1.Session, number int, body string, replyTo int64) (*forge.PullRequestComment, error) {
@@ -1271,6 +1286,9 @@ func (r *Reconciler) checkWatchedPullRequests(parent *herorunv1alpha1.Session, w
 			continue
 		}
 		st := strings.ToLower(strings.TrimSpace(snap.PullRequest.State))
+		if snap.PullRequest.Merged {
+			st = "merged"
+		}
 		switch {
 		case pr.ObservedVersion != "":
 			if snap.Version == pr.ObservedVersion {

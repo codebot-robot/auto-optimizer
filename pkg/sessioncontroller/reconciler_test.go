@@ -2859,7 +2859,7 @@ func TestReconcile_Wait(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("updateStatus: %v", err)
 		}
-		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{Number: 7, State: "merged", HeadSHA: "sha-7a"}})
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{Number: 7, State: "closed", Merged: true, HeadSHA: "sha-7a"}})
 		if err := poller2.PollOnce(t.Context()); err != nil {
 			t.Fatalf("PollOnce merged: %v", err)
 		}
@@ -3189,15 +3189,43 @@ func TestReconcile_GetPullRequest(t *testing.T) {
 		}
 	})
 
-	t.Run("unsupported forge returns clear tool error", func(t *testing.T) {
+	t.Run("run-scoped session lists PRs from FakeForge", func(t *testing.T) {
+		fakeForge := forge.NewFake()
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{
+			{Number: 1, Title: "Merged", State: "closed", Merged: true, Head: "auto-optimizer/g/1"},
+			{Number: 2, Title: "Open", State: "open", Head: "auto-optimizer/g/2"},
+		})
 		var toolResult string
+		run(t, "listprok", herorunv1alpha1.SessionSpec{RunID: "run-listpr", Repository: repoURL, InitialPrompt: "List PRs."},
+			func(string) (forge.Forge, error) { return fakeForge, nil },
+			toolCallReply("call-lpr-1", "list_pull_requests", map[string]any{"state": "closed"}),
+			captureTool("call-lpr-1", &toolResult),
+		)
+		var got []ao.PullRequestSummary
+		if err := json.Unmarshal([]byte(toolResult), &got); err != nil {
+			t.Fatalf("unmarshal %q: %v", toolResult, err)
+		}
+		if len(got) != 1 || got[0].Number != 1 || !got[0].Merged {
+			t.Errorf("got = %+v, want [PR #1 merged]", got)
+		}
+	})
+
+	t.Run("unsupported forge returns clear tool error", func(t *testing.T) {
+		var getResult, listResult string
 		run(t, "getprunsupported", herorunv1alpha1.SessionSpec{RunID: "run-getpr-err", Repository: repoURL, InitialPrompt: "Inspect PR #42."},
 			func(string) (forge.Forge, error) { return forge.NewGitRemote(), nil },
 			toolCallReply("call-pr-err", "get_pull_request", map[string]any{"number": 42}),
-			captureTool("call-pr-err", &toolResult),
+			func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+				_, _ = captureTool("call-pr-err", &getResult)(ctx, req)
+				return toolCallReply("call-lpr-err", "list_pull_requests", map[string]any{})(ctx, req)
+			},
+			captureTool("call-lpr-err", &listResult),
 		)
-		if !strings.Contains(toolResult, "does not support reading pull requests") {
-			t.Errorf("tool result = %q, want unsupported reader error", toolResult)
+		if !strings.Contains(getResult, "does not support reading pull requests") {
+			t.Errorf("get result = %q, want unsupported reader error", getResult)
+		}
+		if !strings.Contains(listResult, "does not support listing pull requests") {
+			t.Errorf("list result = %q, want unsupported lister error", listResult)
 		}
 	})
 
@@ -3211,15 +3239,16 @@ func TestReconcile_GetPullRequest(t *testing.T) {
 			{"nilforge", "run-noforge", nil},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				var sawTool bool
+				var sawGet, sawList bool
 				run(t, "getpr"+tc.name, herorunv1alpha1.SessionSpec{RunID: tc.runID, Repository: repoURL, InitialPrompt: "Hi."}, tc.forgeFor,
 					func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
-						sawTool = slices.ContainsFunc(req.Tools, func(tl llm.Tool) bool { return tl.Function.Name == "get_pull_request" })
+						sawGet = slices.ContainsFunc(req.Tools, func(tl llm.Tool) bool { return tl.Function.Name == "get_pull_request" })
+						sawList = slices.ContainsFunc(req.Tools, func(tl llm.Tool) bool { return tl.Function.Name == "list_pull_requests" })
 						return textReply("Done.")(ctx, req)
 					},
 				)
-				if sawTool {
-					t.Error("get_pull_request should not be registered")
+				if sawGet || sawList {
+					t.Errorf("PR read tools should not be registered: get=%v list=%v", sawGet, sawList)
 				}
 			})
 		}
