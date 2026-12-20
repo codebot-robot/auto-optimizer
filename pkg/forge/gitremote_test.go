@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1017,7 +1018,7 @@ func TestSmartHTTP_RedirectPolicy(t *testing.T) {
 	const oid = "1111111111111111111111111111111111111111"
 	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:secret-token"))
 
-	var v0Resp, v2Disc bytes.Buffer
+	var v0Resp, v2Disc, v2Resp bytes.Buffer
 	_ = writePktLine(&v0Resp, "# service=git-upload-pack\n")
 	_ = writePktFlush(&v0Resp)
 	_ = writePktLine(&v0Resp, oid+" HEAD\x00symref=HEAD:refs/heads/main\n")
@@ -1027,10 +1028,20 @@ func TestSmartHTTP_RedirectPolicy(t *testing.T) {
 	_ = writePktFlush(&v2Disc)
 	_ = writePktLine(&v2Disc, "version 2\n")
 	_ = writePktFlush(&v2Disc)
+	_ = writePktLine(&v2Resp, oid+" HEAD symref-target:refs/heads/main\n")
+	_ = writePktLine(&v2Resp, oid+" refs/heads/main\n")
+	_ = writePktFlush(&v2Resp)
 
-	var httpHits atomic.Int32
-	httpTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		httpHits.Add(1)
+	var mu sync.Mutex
+	httpAuth := make(map[string]string)
+	httpTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		httpAuth[r.URL.Path] = r.Header.Get("Authorization")
+		mu.Unlock()
+		if r.URL.Path == "/git-upload-pack" {
+			_, _ = w.Write(v2Resp.Bytes())
+			return
+		}
 		_, _ = w.Write(v0Resp.Bytes())
 	}))
 	defer httpTarget.Close()
@@ -1071,13 +1082,20 @@ func TestSmartHTTP_RedirectPolicy(t *testing.T) {
 		return NewGitRemoteWithCredentials("x-access-token", "secret-token", WithHTTPClient(c))
 	}
 
-	for _, path := range []string{"/downgrade-get", "/downgrade-post"} {
-		if _, err := newRemote(tlsClient).ListRefs(ctx, httpsSource.URL+path); !errors.Is(err, errHTTPSRedirectDowngrade) {
-			t.Fatalf("path %s error = %v; want %v", path, err, errHTTPSRedirectDowngrade)
+	for _, tc := range []struct{ repoPath, targetPath string }{
+		{"/downgrade-get", "/info/refs"},
+		{"/downgrade-post", "/git-upload-pack"},
+	} {
+		refs, err := newRemote(tlsClient).ListRefs(ctx, httpsSource.URL+tc.repoPath)
+		if err != nil || refs["refs/heads/main"] != oid {
+			t.Fatalf("path %s ListRefs = (%v, %v); want oid %s", tc.repoPath, refs, err, oid)
 		}
-	}
-	if hits := httpHits.Load(); hits != 0 {
-		t.Errorf("HTTP target received %d requests; want 0", hits)
+		mu.Lock()
+		got, seen := httpAuth[tc.targetPath]
+		mu.Unlock()
+		if !seen || got != "" {
+			t.Errorf("path %s HTTP target saw=%v Authorization=%q; want seen with empty auth", tc.repoPath, seen, got)
+		}
 	}
 	if tlsClient.CheckRedirect != nil {
 		t.Errorf("WithHTTPClient mutated caller CheckRedirect")
@@ -1106,6 +1124,7 @@ func TestSmartHTTP_RedirectPolicy(t *testing.T) {
 		"http://git.example.com/updown/info/refs?service=git-upload-pack":     "https://git.example.com/updown-mid",
 		"https://git.example.com/updown-mid":                                  "http://git.example.com/updown-end",
 		"https://git.example.com/badscheme/info/refs?service=git-upload-pack": "file:///etc/passwd",
+		"https://git.example.com/loop/info/refs?service=git-upload-pack":      "https://git.example.com/loop/info/refs?service=git-upload-pack",
 	}
 	virtualClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		seenAuth[r.URL.String()] = r.Header.Get("Authorization")
@@ -1118,32 +1137,74 @@ func TestSmartHTTP_RedirectPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		repoURL   string
-		checkURL  string
+		checkURLs []string
 		wantAuth  string
 		wantErr   error
-		unreached string
+		wantSub   string
 	}{
-		{name: "subdomain strips auth", repoURL: "https://git.example.com/sub", checkURL: "https://sub.git.example.com/sub/info/refs"},
-		{name: "bounce strips auth", repoURL: "https://git.example.com/bounce", checkURL: "https://git.example.com/bounce-end/info/refs"},
-		{name: "default port preserves auth", repoURL: "https://git.example.com/port443", checkURL: "https://git.example.com:443/port443-end/info/refs", wantAuth: wantAuth},
-		{name: "http-https-http downgrade", repoURL: "http://git.example.com/updown", checkURL: "https://git.example.com/updown-mid", wantErr: errHTTPSRedirectDowngrade, unreached: "http://git.example.com/updown-end"},
-		{name: "non-HTTP scheme", repoURL: "https://git.example.com/badscheme", wantErr: errDisallowedRedirect},
+		{name: "subdomain strips auth", repoURL: "https://git.example.com/sub", checkURLs: []string{"https://sub.git.example.com/sub/info/refs"}},
+		{name: "bounce strips auth", repoURL: "https://git.example.com/bounce", checkURLs: []string{"https://other.example.com/hop", "https://git.example.com/bounce-end/info/refs"}},
+		{name: "default port preserves auth", repoURL: "https://git.example.com/port443", checkURLs: []string{"https://git.example.com:443/port443-end/info/refs"}, wantAuth: wantAuth},
+		{name: "http-https-http downgrade strips auth", repoURL: "http://git.example.com/updown", checkURLs: []string{"https://git.example.com/updown-mid", "http://git.example.com/updown-end"}},
+		{name: "non-HTTP scheme", repoURL: "https://git.example.com/badscheme", wantErr: ErrDisallowedRedirect},
+		{name: "redirect loop cap", repoURL: "https://git.example.com/loop", wantSub: "stopped after 10 redirects"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := newRemote(virtualClient).ListRefs(ctx, tc.repoURL)
-			if !errors.Is(err, tc.wantErr) {
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
 				t.Fatalf("error = %v; want %v", err, tc.wantErr)
 			}
-			if tc.checkURL != "" && seenAuth[tc.checkURL] != tc.wantAuth {
-				t.Errorf("Authorization at %s = %q; want %q", tc.checkURL, seenAuth[tc.checkURL], tc.wantAuth)
+			if tc.wantSub != "" && (err == nil || !strings.Contains(err.Error(), tc.wantSub)) {
+				t.Fatalf("error = %v; want substring %q", err, tc.wantSub)
 			}
-			if tc.unreached != "" {
-				if _, ok := seenAuth[tc.unreached]; ok {
-					t.Errorf("unexpected request sent to %s", tc.unreached)
+			if tc.wantErr == nil && tc.wantSub == "" && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			for _, u := range tc.checkURLs {
+				got, ok := seenAuth[u]
+				if !ok {
+					t.Errorf("expected request to %s", u)
+				} else if got != tc.wantAuth {
+					t.Errorf("Authorization at %s = %q; want %q", u, got, tc.wantAuth)
 				}
 			}
 		})
 	}
+
+	t.Run("strips proxy auth and cookie on cross-origin and downgrade", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, target string
+			via          []string
+			keep         bool
+		}{
+			{"same-origin", "https://git.example.com:443/b", []string{"https://git.example.com/a"}, true},
+			{"downgrade", "http://git.example.com/b", []string{"https://git.example.com/a"}, false},
+			{"cross-host", "https://other.example.com/b", []string{"https://git.example.com/a"}, false},
+			{"bounce", "https://git.example.com/c", []string{"https://git.example.com/a", "https://other.example.com/b"}, false},
+		} {
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, tc.target, nil)
+			req.Header.Set("Authorization", "Bearer tok")
+			req.Header.Set("Proxy-Authorization", "Basic p")
+			req.Header.Set("Cookie", "sid=1")
+			var via []*http.Request
+			for _, u := range tc.via {
+				v, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+				via = append(via, v)
+			}
+			if err := CheckRedirect(req, via); err != nil {
+				t.Fatalf("%s: CheckRedirect error = %v", tc.name, err)
+			}
+			for _, hdr := range []string{"Authorization", "Proxy-Authorization", "Cookie"} {
+				got := req.Header.Get(hdr)
+				if tc.keep && got == "" {
+					t.Errorf("%s: %s was stripped, want preserved", tc.name, hdr)
+				}
+				if !tc.keep && got != "" {
+					t.Errorf("%s: %s = %q, want empty", tc.name, hdr, got)
+				}
+			}
+		}
+	})
 
 	customErr := errors.New("custom redirect refusal")
 	customClient := &http.Client{

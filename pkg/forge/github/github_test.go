@@ -17,14 +17,18 @@ package github
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -692,5 +696,187 @@ func TestForgeAPI_RejectsInvalidRepoURLAndEscapesSegments(t *testing.T) {
 	}
 	if got := unexpectedRequests.Load(); got != 0 {
 		t.Errorf("server received %d unexpected HTTP requests, want 0", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestForge_RedirectPolicy(t *testing.T) {
+	ctx := t.Context()
+	const wantAuth = "Bearer secret-token"
+
+	var targetMu sync.Mutex
+	var targetHits int
+	var leakedAuth []string
+	targetHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetMu.Lock()
+		targetHits++
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			leakedAuth = append(leakedAuth, fmt.Sprintf("%s %s: %q", r.Method, r.URL.Path, auth))
+		}
+		targetMu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls"):
+			fmt.Fprintln(w, `[]`)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/pulls"):
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintln(w, `{"number":1,"html_url":"https://github.com/owner/repo/pull/1"}`)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments"):
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintln(w, `{"id":1}`)
+		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/pulls/"):
+			fmt.Fprintln(w, `{"number":1,"html_url":"https://github.com/owner/repo/pull/1"}`)
+		case strings.HasSuffix(r.URL.Path, "/installation"):
+			fmt.Fprintln(w, `{"id":42}`)
+		case strings.HasSuffix(r.URL.Path, "/access_tokens"):
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintln(w, `{"token":"inst-tok","expires_at":"2099-01-01T00:00:00Z"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	httpTarget := httptest.NewServer(targetHandler)
+	defer httpTarget.Close()
+	httpsTarget := httptest.NewTLSServer(targetHandler)
+	defer httpsTarget.Close()
+
+	var sameOriginAuth atomic.Value
+	httpsSource := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/repos/owner/downgrade/"):
+			http.Redirect(w, r, httpTarget.URL+r.URL.Path, http.StatusTemporaryRedirect)
+		case strings.HasPrefix(r.URL.Path, "/repos/owner/crossport/"):
+			http.Redirect(w, r, httpsTarget.URL+r.URL.Path, http.StatusTemporaryRedirect)
+		case strings.HasSuffix(r.URL.Path, "/access_tokens"):
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintln(w, `{"token":"inst-tok","expires_at":"2099-01-01T00:00:00Z"}`)
+		case r.URL.Path == "/repos/owner/renamed/pulls":
+			http.Redirect(w, r, "/repositories/123/pulls", http.StatusMovedPermanently)
+		case r.URL.Path == "/repositories/123/pulls":
+			sameOriginAuth.Store(r.Header.Get("Authorization"))
+			fmt.Fprintln(w, `[{"number": 7, "head": {"ref": "ao/g/1"}, "base": {"ref": "main"}}]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer httpsSource.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(httpsSource.Certificate())
+	pool.AddCert(httpsTarget.Certificate())
+	tlsClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
+	forgeClient := New("secret-token", WithBaseURL(httpsSource.URL), WithHTTPClient(tlsClient))
+	_, pkcs1PEM, _ := generateTestRSAKey(t)
+	appClient, err := NewApp("12345", pkcs1PEM, WithBaseURL(httpsSource.URL), WithHTTPClient(tlsClient))
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+
+	title := "Updated title"
+	for _, tc := range []struct {
+		name string
+		call func(string) error
+	}{
+		{"ListPullRequests", func(u string) error { _, err := forgeClient.ListPullRequests(ctx, u, ""); return err }},
+		{"OpenPullRequest", func(u string) error {
+			_, err := forgeClient.OpenPullRequest(ctx, u, "head", "main", "t", "b")
+			return err
+		}},
+		{"CreatePullRequestComment", func(u string) error { _, err := forgeClient.CreatePullRequestComment(ctx, u, 1, "hi", 0); return err }},
+		{"UpdatePullRequest", func(u string) error { _, err := forgeClient.UpdatePullRequest(ctx, u, 1, &title, nil); return err }},
+		{"AppRequest", func(u string) error { _, err := appClient.ListPullRequests(ctx, u, ""); return err }},
+	} {
+		if err := tc.call("https://github.com/owner/downgrade"); err != nil {
+			t.Errorf("downgrade %s error = %v; want nil", tc.name, err)
+		}
+		if err := tc.call("https://github.com/owner/crossport"); err != nil {
+			t.Errorf("crossport %s error = %v; want nil", tc.name, err)
+		}
+	}
+	targetMu.Lock()
+	if targetHits < 10 {
+		t.Errorf("redirect targets received %d requests; want >= 10", targetHits)
+	}
+	if len(leakedAuth) > 0 {
+		t.Errorf("redirect targets received Authorization headers: %v", leakedAuth)
+	}
+	targetMu.Unlock()
+	if tlsClient.CheckRedirect != nil {
+		t.Errorf("WithHTTPClient mutated caller CheckRedirect")
+	}
+
+	if prs, err := forgeClient.ListPullRequests(ctx, "https://github.com/owner/renamed", ""); err != nil || len(prs) != 1 || prs[0].Number != 7 {
+		t.Fatalf("same-origin ListPullRequests = (%v, %v); want PR #7", prs, err)
+	}
+	if got, _ := sameOriginAuth.Load().(string); got != wantAuth {
+		t.Errorf("same-origin redirect Authorization = %q; want %q", got, wantAuth)
+	}
+
+	seenAuth := make(map[string]string)
+	redirects := map[string]string{
+		"https://api.example.com/repos/owner/sub/pulls?state=all&per_page=100":       "https://sub.api.example.com/pulls",
+		"https://api.example.com/repos/owner/other/pulls?state=all&per_page=100":     "https://codeload.github.com/pulls",
+		"https://api.example.com/repos/owner/bounce/pulls?state=all&per_page=100":    "https://other.example.com/hop",
+		"https://other.example.com/hop":                                              "https://api.example.com/bounce-end",
+		"http://api.example.com/repos/owner/upgrade/pulls?state=all&per_page=100":    "https://api.example.com/pulls",
+		"http://api.example.com/repos/owner/updown/pulls?state=all&per_page=100":     "https://api.example.com/updown-mid",
+		"https://api.example.com/updown-mid":                                         "http://api.example.com/updown-end",
+		"https://api.example.com/repos/owner/port443/pulls?state=all&per_page=100":   "https://api.example.com:443/repositories/443/pulls",
+		"https://api.example.com/repos/owner/badscheme/pulls?state=all&per_page=100": "file:///etc/passwd",
+		"https://api.example.com/repos/owner/loop/pulls?state=all&per_page=100":      "https://api.example.com/repos/owner/loop/pulls?state=all&per_page=100",
+	}
+	virtualClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		seenAuth[r.URL.String()] = r.Header.Get("Authorization")
+		if loc, ok := redirects[r.URL.String()]; ok {
+			return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {loc}}, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`[]`))}, nil
+	})}
+
+	for _, tc := range []struct {
+		name, baseURL, repo, wantAuth, wantSub string
+		checkURLs                              []string
+		wantErr                                error
+	}{
+		{name: "subdomain strips auth", baseURL: "https://api.example.com", repo: "owner/sub", checkURLs: []string{"https://sub.api.example.com/pulls"}},
+		{name: "different host strips auth", baseURL: "https://api.example.com", repo: "owner/other", checkURLs: []string{"https://codeload.github.com/pulls"}},
+		{name: "bounce strips auth", baseURL: "https://api.example.com", repo: "owner/bounce", checkURLs: []string{"https://other.example.com/hop", "https://api.example.com/bounce-end"}},
+		{name: "scheme upgrade strips auth", baseURL: "http://api.example.com", repo: "owner/upgrade", checkURLs: []string{"https://api.example.com/pulls"}},
+		{name: "http-https-http downgrade strips auth", baseURL: "http://api.example.com", repo: "owner/updown", checkURLs: []string{"https://api.example.com/updown-mid", "http://api.example.com/updown-end"}},
+		{name: "default port preserves auth", baseURL: "https://api.example.com", repo: "owner/port443", checkURLs: []string{"https://api.example.com:443/repositories/443/pulls"}, wantAuth: wantAuth},
+		{name: "non-HTTP scheme", baseURL: "https://api.example.com", repo: "owner/badscheme", wantErr: forge.ErrDisallowedRedirect},
+		{name: "redirect loop cap", baseURL: "https://api.example.com", repo: "owner/loop", wantSub: "stopped after 10 redirects"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := New("secret-token", WithBaseURL(tc.baseURL), WithHTTPClient(virtualClient)).ListPullRequests(ctx, "https://github.com/"+tc.repo, "")
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error = %v; want %v", err, tc.wantErr)
+			}
+			if tc.wantSub != "" && (err == nil || !strings.Contains(err.Error(), tc.wantSub)) {
+				t.Fatalf("error = %v; want substring %q", err, tc.wantSub)
+			}
+			if tc.wantErr == nil && tc.wantSub == "" && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			for _, u := range tc.checkURLs {
+				got, ok := seenAuth[u]
+				if !ok {
+					t.Errorf("expected request to %s", u)
+				} else if got != tc.wantAuth {
+					t.Errorf("Authorization at %s = %q; want %q", u, got, tc.wantAuth)
+				}
+			}
+		})
+	}
+
+	customErr := errors.New("custom redirect refusal")
+	customClient := &http.Client{
+		Transport:     tlsClient.Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return customErr },
+	}
+	if _, err := New("secret-token", WithBaseURL(httpsSource.URL), WithHTTPClient(customClient)).ListPullRequests(ctx, "https://github.com/owner/renamed", ""); !errors.Is(err, customErr) {
+		t.Errorf("custom CheckRedirect error = %v; want %v", err, customErr)
 	}
 }

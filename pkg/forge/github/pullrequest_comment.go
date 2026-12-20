@@ -69,7 +69,7 @@ func (f *Forge) CreatePullRequestComment(ctx context.Context, repoURL string, nu
 		return nil, err
 	}
 
-	resp, err := f.httpClient.Do(req)
+	resp, err := f.apiClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("creating pull request comment on github: %w", err)
 	}

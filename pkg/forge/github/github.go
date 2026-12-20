@@ -93,6 +93,8 @@ func WithBaseURL(baseURL string) Option {
 }
 
 // WithHTTPClient overrides the default HTTP client.
+// When client.CheckRedirect is nil, API requests apply [forge.CheckRedirect]
+// without mutating client.
 // It ignores a nil client so Forge retains its default client with a timeout.
 func WithHTTPClient(client *http.Client) Option {
 	return func(f *Forge) {
@@ -127,6 +129,21 @@ func newForge(opts ...Option) *Forge {
 		opt(f)
 	}
 	return f
+}
+
+func (f *Forge) apiClient() *http.Client {
+	if f.httpClient == nil {
+		return &http.Client{
+			Timeout:       defaultHTTPTimeout,
+			CheckRedirect: forge.CheckRedirect,
+		}
+	}
+	if f.httpClient.CheckRedirect != nil {
+		return f.httpClient
+	}
+	cp := *f.httpClient
+	cp.CheckRedirect = forge.CheckRedirect
+	return &cp
 }
 
 // New creates a new GitHub Forge authenticated with the given personal access token.
@@ -315,7 +332,7 @@ func (f *Forge) doRead(ctx context.Context, req *http.Request) ([]byte, error) {
 		req.Header.Set("If-None-Match", cached.etag)
 	}
 
-	resp, err := f.httpClient.Do(req)
+	resp, err := f.apiClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("github API request failed: %w", err)
 	}
@@ -454,7 +471,7 @@ func (f *Forge) OpenPullRequest(ctx context.Context, repoURL, head, base, title,
 		return nil, err
 	}
 
-	resp, err := f.httpClient.Do(req)
+	resp, err := f.apiClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("opening pull request on github: %w", err)
 	}
