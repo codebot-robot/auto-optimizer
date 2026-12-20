@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package toolsets makes the tools and prompts of the sandboxed-tools example
-// pluggable: a Toolset bundles the system prompt, the LLM-callable tools, and
-// the sandbox image they expect, so different agent "personalities" (e.g. the
-// basic example tools, or the gemini-cli tool surface) can be selected at
-// startup without changing the agent loop.
-// Forked from kubernetes-sigs/agent-sandbox/examples/sandboxed-tools (commit f83f2d87c1aeeb90407d8cfe9a0c1fad74044304).
+// Package toolsets defines pluggable agent toolsets for sandboxed sessions.
+// Each [Toolset] bundles a system prompt, a set of LLM-callable tools, and a
+// default sandbox container image. Callers select a toolset by name through
+// [Get] so sessions can switch tool surfaces without changing the agent loop.
+//
+// This package originates from
+// kubernetes-sigs/agent-sandbox/examples/sandboxed-tools at commit
+// f83f2d87c1aeeb90407d8cfe9a0c1fad74044304.
 package toolsets
 
 import (
@@ -29,24 +31,31 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/toolsets/geminicli"
 )
 
-// Toolset bundles the tools and prompts that define one agent profile.
+// Toolset defines the system prompt, tools, and default sandbox image for an
+// agent profile.
 type Toolset interface {
-	// Name is the identifier used to select the toolset (e.g. on the CLI).
+	// Name returns the unique identifier that callers pass to [Get] to select
+	// this toolset.
 	Name() string
 
-	// SystemPrompt returns the system prompt that seeds new sessions.
+	// SystemPrompt returns the initial system prompt that seeds each new
+	// session.
 	SystemPrompt() string
 
-	// RegisterTools adds the toolset's tools to the given registry.
+	// RegisterTools adds the tools in this toolset to registry so the session
+	// harness can expose them to the model.
 	RegisterTools(registry *tools.Registry)
 
-	// DefaultImage returns the sandbox container image this toolset expects,
-	// or "" if any generic image will do.
+	// DefaultImage returns the default sandbox container image for this
+	// toolset. It returns an empty string when any default sandbox image
+	// satisfies the toolset.
 	DefaultImage() string
 }
 
-// Get returns the toolset with the given name; an empty name selects the
-// basic toolset.
+// Get returns a new [Toolset] matching name. An empty name selects the default
+// [basic.Toolset]. Get accepts "basic" for [basic.Toolset] and "geminicli" for
+// [geminicli.Toolset]. It returns an error listing the names from [Names] when
+// name is unknown.
 func Get(name string) (Toolset, error) {
 	switch name {
 	case "", "basic":
@@ -58,7 +67,9 @@ func Get(name string) (Toolset, error) {
 	}
 }
 
-// Names returns the names of all available toolsets.
+// Names returns a new slice containing the canonical toolset names. It
+// excludes the empty-string default alias that [Get] also accepts. Callers use
+// this list to build CLI flag help text and error messages.
 func Names() []string {
 	return []string{"basic", "geminicli"}
 }
