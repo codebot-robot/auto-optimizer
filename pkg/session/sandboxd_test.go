@@ -56,6 +56,7 @@ type fakeProcessServer struct {
 	startErr        error
 	startStreamErr  error
 	startedCh       chan struct{}
+	startBlockedCh  chan struct{}
 	startBlockCh    chan struct{}
 	stdinReceivedCh chan struct{}
 
@@ -103,6 +104,7 @@ func (f *fakeProcessServer) Start(req *processv1.StartRequest, stream processv1.
 	stderrChunks := f.startStderr
 	exitCode := f.startExit
 	streamErr := f.startStreamErr
+	blockedCh := f.startBlockedCh
 	blockCh := f.startBlockCh
 	stdinCh := f.stdinReceivedCh
 	f.mu.Unlock()
@@ -147,6 +149,9 @@ func (f *fakeProcessServer) Start(req *processv1.StartRequest, stream processv1.
 	}
 
 	if blockCh != nil {
+		if blockedCh != nil {
+			blockedCh <- struct{}{}
+		}
 		select {
 		case <-blockCh:
 		case <-stream.Context().Done():
