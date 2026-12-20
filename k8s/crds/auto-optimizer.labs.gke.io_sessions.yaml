@@ -220,6 +220,12 @@ spec:
                   phase.
                 format: date-time
                 type: string
+              lastPromptTokens:
+                description: |-
+                  LastPromptTokens is the prompt_tokens count from the most recent LLM response,
+                  representing the session's current context size.
+                format: int64
+                type: integer
               messageCount:
                 description: MessageCount is the number of messages recorded in the
                   session transcript on the state volume.
@@ -252,6 +258,16 @@ spec:
                 description: Summary is a human-readable summary of the session outcome
                   (for example from the finish tool).
                 type: string
+              totalCompletionTokens:
+                description: TotalCompletionTokens is the cumulative completion_tokens
+                  reported across all LLM calls in this session.
+                format: int64
+                type: integer
+              totalPromptTokens:
+                description: TotalPromptTokens is the cumulative prompt_tokens reported
+                  across all LLM calls in this session.
+                format: int64
+                type: integer
               turns:
                 description: Turns is the number of LLM turns executed by this session
                   so far.
