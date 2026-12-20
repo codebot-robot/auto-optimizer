@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,7 +42,7 @@ type PRSnapshot struct {
 }
 
 // PullRequestVersion computes a deterministic version token for pr from its
-// state, head/base refs, head SHA, metadata, and last update timestamp.
+// state, merged status, head/base refs, head SHA, metadata, and last update timestamp.
 func PullRequestVersion(pr PullRequest) string {
 	var updated string
 	if !pr.UpdatedAt.IsZero() {
@@ -49,6 +50,7 @@ func PullRequestVersion(pr PullRequest) string {
 	}
 	payload := strings.Join([]string{
 		strings.ToLower(strings.TrimSpace(pr.State)),
+		strconv.FormatBool(pr.Merged),
 		pr.Head,
 		pr.HeadSHA,
 		pr.Base,

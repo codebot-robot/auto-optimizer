@@ -93,6 +93,7 @@ func (f *Forge) GetPullRequest(ctx context.Context, repoURL string, number int) 
 			Base:      ghPR.Base.Ref,
 			URL:       prURL,
 			State:     ghPR.State,
+			Merged:    ghPR.MergedAt != nil && !ghPR.MergedAt.IsZero(),
 			UpdatedAt: ghPR.UpdatedAt,
 		},
 		Mergeable:      ghPR.Mergeable,

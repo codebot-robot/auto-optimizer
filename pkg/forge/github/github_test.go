@@ -189,6 +189,7 @@ func TestListPullRequests_PrefixFiltering(t *testing.T) {
 				"body": "Body 1",
 				"html_url": "https://github.com/testowner/testrepo/pull/1",
 				"state": "open",
+				"merged_at": null,
 				"updated_at": "2026-12-03T10:00:00Z",
 				"head": {"ref": "ao/goal-1/run-1", "sha": "abc123"},
 				"base": {"ref": "main"}
@@ -198,7 +199,8 @@ func TestListPullRequests_PrefixFiltering(t *testing.T) {
 				"title": "PR 2",
 				"body": "Body 2",
 				"html_url": "https://github.com/testowner/testrepo/pull/2",
-				"state": "open",
+				"state": "closed",
+				"merged_at": null,
 				"head": {"ref": "ao/goal-2/run-1"},
 				"base": {"ref": "main"}
 			},
@@ -207,7 +209,8 @@ func TestListPullRequests_PrefixFiltering(t *testing.T) {
 				"title": "Manual PR",
 				"body": "Body 3",
 				"html_url": "https://github.com/testowner/testrepo/pull/3",
-				"state": "open",
+				"state": "closed",
+				"merged_at": "2026-12-04T12:00:00Z",
 				"head": {"ref": "feature/something-else"},
 				"base": {"ref": "main"}
 			}
@@ -237,6 +240,9 @@ func TestListPullRequests_PrefixFiltering(t *testing.T) {
 	if aoPRs[0].HeadSHA != "abc123" || aoPRs[0].UpdatedAt.IsZero() {
 		t.Errorf("PR 1 HeadSHA=%q UpdatedAt=%v, want abc123 and non-zero timestamp", aoPRs[0].HeadSHA, aoPRs[0].UpdatedAt)
 	}
+	if aoPRs[0].Merged || aoPRs[1].Merged {
+		t.Errorf("PR 1/2 Merged = (%v, %v), want (false, false)", aoPRs[0].Merged, aoPRs[1].Merged)
+	}
 
 	// 2. Filter by specific prefix "ao/goal-1"
 	goal1PRs, err := client.ListPullRequests(ctx, repoURL, "ao/goal-1")
@@ -247,13 +253,16 @@ func TestListPullRequests_PrefixFiltering(t *testing.T) {
 		t.Errorf("expected PR 1, got %v", goal1PRs)
 	}
 
-	// 3. No prefix returns all 3
+	// 3. No prefix returns all 3, distinguishing merged from closed-without-merge.
 	allPRs, err := client.ListPullRequests(ctx, repoURL, "")
 	if err != nil {
 		t.Fatalf("ListPullRequests without prefix failed: %v", err)
 	}
 	if len(allPRs) != 3 {
-		t.Errorf("expected 3 PRs, got %d", len(allPRs))
+		t.Fatalf("expected 3 PRs, got %d", len(allPRs))
+	}
+	if !allPRs[2].Merged {
+		t.Errorf("PR 3 Merged = false, want true when merged_at is set")
 	}
 }
 
