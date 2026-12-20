@@ -48,7 +48,9 @@ kubectl create secret generic ao-model-keys \
   --from-literal=GEMINI_API_KEY="<api-key>"
 ```
 
-For OpenAI or compatible endpoints, provide `OPENAI_API_KEY` and an optional `OPENAI_BASE_URL`:
+For OpenAI or other non-Gemini OpenAI-compatible endpoints, provide both `OPENAI_API_KEY` and `OPENAI_BASE_URL`.
+When `OPENAI_BASE_URL` is unset, `ao` defaults to the Gemini endpoint at `https://generativelanguage.googleapis.com/v1beta/openai`.
+For OpenAI, set `OPENAI_BASE_URL` to `https://api.openai.com/v1`:
 
 ```bash
 kubectl create secret generic ao-model-keys \
