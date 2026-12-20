@@ -4054,3 +4054,104 @@ func TestReconcile_OpenPullRequestInline(t *testing.T) {
 		}
 	}
 }
+
+func TestReconcile_TokenUsage(t *testing.T) {
+	withUsage := func(usage *llm.TokenUsage, fn func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error)) func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+		return func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+			resp, err := fn(ctx, req)
+			if err != nil {
+				return nil, err
+			}
+			resp.Usage = usage
+			return resp, nil
+		}
+	}
+
+	t.Run("accumulates across tool calls and resumed reconciles", func(t *testing.T) {
+		fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			withUsage(&llm.TokenUsage{PromptTokens: 1000, CompletionTokens: 150, TotalTokens: 1150},
+				toolCallReply("call-1", "run_command", map[string]any{"command": "echo hi"})),
+			withUsage(&llm.TokenUsage{PromptTokens: 1800, CompletionTokens: 200, TotalTokens: 2000},
+				toolCallReply("call-wait", "wait", map[string]any{"timeout": "1m"})),
+			withUsage(&llm.TokenUsage{PromptTokens: 2400, CompletionTokens: 100, TotalTokens: 2500},
+				textReply("All done.")),
+		}}
+		sess := pendingSession("sesstokens", herorunv1alpha1.SessionSpec{
+			RunID:         "20261124T120000Z-tok1",
+			InitialPrompt: "Do work and wait.",
+		})
+		env := newTestEnv(t, fakeLLM, []client.Object{sess})
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: sess.Name}}
+
+		if _, err := env.reconciler.Reconcile(t.Context(), req); err != nil {
+			t.Fatalf("first Reconcile: %v", err)
+		}
+		got := env.getSession(t, sess.Name)
+		if got.Status.Phase != herorunv1alpha1.SessionPhaseWaiting {
+			t.Fatalf("Phase after wait = %q, want Waiting", got.Status.Phase)
+		}
+		if got.Status.LastPromptTokens != 1800 || got.Status.TotalPromptTokens != 2800 || got.Status.TotalCompletionTokens != 350 {
+			t.Fatalf("waiting token usage = (%d, %d, %d), want (1800, 2800, 350)",
+				got.Status.LastPromptTokens, got.Status.TotalPromptTokens, got.Status.TotalCompletionTokens)
+		}
+
+		env.mu.Lock()
+		env.now = env.now.Add(2 * time.Minute)
+		env.mu.Unlock()
+
+		if _, err := env.reconciler.Reconcile(t.Context(), req); err != nil {
+			t.Fatalf("second Reconcile: %v", err)
+		}
+		got = env.getSession(t, sess.Name)
+		if got.Status.Phase != herorunv1alpha1.SessionPhaseSucceeded {
+			t.Fatalf("Phase after resume = %q, want Succeeded", got.Status.Phase)
+		}
+		if got.Status.LastPromptTokens != 2400 || got.Status.TotalPromptTokens != 5200 || got.Status.TotalCompletionTokens != 450 {
+			t.Errorf("final token usage = (%d, %d, %d), want (2400, 5200, 450)",
+				got.Status.LastPromptTokens, got.Status.TotalPromptTokens, got.Status.TotalCompletionTokens)
+		}
+	})
+
+	t.Run("omitted and zero usage preserve prior counts", func(t *testing.T) {
+		fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			withUsage(&llm.TokenUsage{PromptTokens: 900, CompletionTokens: 80, TotalTokens: 980},
+				toolCallReply("call-1", "run_command", map[string]any{"command": "echo 1"})),
+			toolCallReply("call-2", "run_command", map[string]any{"command": "echo 2"}),
+			withUsage(&llm.TokenUsage{}, textReply("Done.")),
+		}}
+		sess := pendingSession("sesstokenpartial", herorunv1alpha1.SessionSpec{
+			InitialPrompt: "Run commands.",
+		})
+		env := newTestEnv(t, fakeLLM, []client.Object{sess})
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: sess.Name}}
+
+		if _, err := env.reconciler.Reconcile(t.Context(), req); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		got := env.getSession(t, sess.Name)
+		if got.Status.LastPromptTokens != 900 || got.Status.TotalPromptTokens != 900 || got.Status.TotalCompletionTokens != 80 {
+			t.Errorf("token usage = (%d, %d, %d), want (900, 900, 80)",
+				got.Status.LastPromptTokens, got.Status.TotalPromptTokens, got.Status.TotalCompletionTokens)
+		}
+	})
+
+	t.Run("omitted usage leaves token counts zero", func(t *testing.T) {
+		fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			textReply("Done."),
+		}}
+		sess := pendingSession("sesstokenzero", herorunv1alpha1.SessionSpec{
+			InitialPrompt: "Say hi.",
+		})
+		env := newTestEnv(t, fakeLLM, []client.Object{sess})
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: sess.Name}}
+
+		if _, err := env.reconciler.Reconcile(t.Context(), req); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		got := env.getSession(t, sess.Name)
+		if got.Status.LastPromptTokens != 0 || got.Status.TotalPromptTokens != 0 || got.Status.TotalCompletionTokens != 0 {
+			t.Errorf("token usage = (%d, %d, %d), want (0, 0, 0)",
+				got.Status.LastPromptTokens, got.Status.TotalPromptTokens, got.Status.TotalCompletionTokens)
+		}
+	})
+}
