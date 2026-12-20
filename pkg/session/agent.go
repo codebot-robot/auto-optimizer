@@ -178,6 +178,19 @@ func NewSandboxClient(restConfig *rest.Config) (*SandboxClient, error) {
 	}, nil
 }
 
+// TokenUsage tracks LLM token counts observed across a session.
+type TokenUsage struct {
+	// LastPromptTokens is the prompt_tokens count from the most recent LLM
+	// response that reported prompt tokens.
+	LastPromptTokens int64
+
+	// TotalPromptTokens is the cumulative prompt_tokens reported across LLM calls.
+	TotalPromptTokens int64
+
+	// TotalCompletionTokens is the cumulative completion_tokens reported across LLM calls.
+	TotalCompletionTokens int64
+}
+
 // Session represents an agentic "chat" session (a stream of messages / tools calls etc).
 type Session struct {
 	// Name is the identifier for the session
@@ -210,6 +223,9 @@ type Session struct {
 
 	// messages is a list of all the messages in the current session chat.
 	messages []llm.Message
+
+	usageMu sync.RWMutex
+	usage   TokenUsage
 
 	// sandboxID is the ID of the sandbox we use.
 	// Note that the sandbox does not always exist (for example, when idle)
@@ -287,6 +303,35 @@ func (s *Session) Messages() []llm.Message {
 	s.messagesMu.RLock()
 	defer s.messagesMu.RUnlock()
 	return slices.Clone(s.messages)
+}
+
+// TokenUsage returns the LLM token counts observed for the session.
+func (s *Session) TokenUsage() TokenUsage {
+	s.usageMu.RLock()
+	defer s.usageMu.RUnlock()
+	return s.usage
+}
+
+// SetTokenUsage initializes the session's observed LLM token counts.
+func (s *Session) SetTokenUsage(usage TokenUsage) {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	s.usage = usage
+}
+
+func (s *Session) recordTokenUsage(u *llm.TokenUsage) {
+	if u == nil {
+		return
+	}
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	if u.PromptTokens > 0 {
+		s.usage.LastPromptTokens = u.PromptTokens
+		s.usage.TotalPromptTokens += u.PromptTokens
+	}
+	if u.CompletionTokens > 0 {
+		s.usage.TotalCompletionTokens += u.CompletionTokens
+	}
 }
 
 // AddMessages appends messages to the session, persisting them to the session store.
@@ -2268,6 +2313,8 @@ func (h *Harness) runLoop(ctx context.Context, session *Session, events TurnEven
 		if len(assistantResponse.Choices) == 0 {
 			return fmt.Errorf("LLM returned no choices: %v", assistantResponse)
 		}
+
+		session.recordTokenUsage(assistantResponse.Usage)
 
 		assistantMessage := assistantResponse.Choices[0].Message
 		if err := session.AddMessages(ctx, assistantMessage); err != nil {

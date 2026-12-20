@@ -184,6 +184,16 @@ type SessionStatus struct {
 	// MessageCount is the number of messages recorded in the session transcript on the state volume.
 	// +optional
 	MessageCount int `json:"messageCount,omitempty"`
+	// LastPromptTokens is the prompt_tokens count from the most recent LLM response,
+	// representing the session's current context size.
+	// +optional
+	LastPromptTokens int64 `json:"lastPromptTokens,omitempty"`
+	// TotalPromptTokens is the cumulative prompt_tokens reported across all LLM calls in this session.
+	// +optional
+	TotalPromptTokens int64 `json:"totalPromptTokens,omitempty"`
+	// TotalCompletionTokens is the cumulative completion_tokens reported across all LLM calls in this session.
+	// +optional
+	TotalCompletionTokens int64 `json:"totalCompletionTokens,omitempty"`
 	// CostUSD is the estimated LLM cost accrued by this session in USD.
 	// +optional
 	CostUSD float64 `json:"costUSD,omitempty"`

@@ -351,6 +351,11 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 	if err != nil {
 		return fail(err)
 	}
+	sess.SetTokenUsage(session.TokenUsage{
+		LastPromptTokens:      obj.Status.LastPromptTokens,
+		TotalPromptTokens:     obj.Status.TotalPromptTokens,
+		TotalCompletionTokens: obj.Status.TotalCompletionTokens,
+	})
 	if err := r.attachSandbox(ctx, obj, harness, sess); err != nil {
 		return fail(err)
 	}
@@ -1621,6 +1626,16 @@ func isCanceled(err error) bool {
 func (r *Reconciler) recordMetrics(st *herorunv1alpha1.SessionStatus, sess *session.Session, model string) {
 	msgs := sess.Messages()
 	st.Turns, st.MessageCount = countTurns(msgs), len(msgs)
+	usage := sess.TokenUsage()
+	if usage.LastPromptTokens > 0 {
+		st.LastPromptTokens = usage.LastPromptTokens
+	}
+	if usage.TotalPromptTokens > 0 {
+		st.TotalPromptTokens = usage.TotalPromptTokens
+	}
+	if usage.TotalCompletionTokens > 0 {
+		st.TotalCompletionTokens = usage.TotalCompletionTokens
+	}
 	if r.opts.EstimateCost != nil {
 		st.CostUSD = r.opts.EstimateCost(model, msgs)
 	}
