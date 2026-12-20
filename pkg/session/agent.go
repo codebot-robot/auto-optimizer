@@ -1224,31 +1224,30 @@ func (s *Session) SnapshotFS(ctx context.Context, sb *Sandbox) error {
 
 	timestamp := time.Now().Format("20060102T150405")
 	backupFilename := filepath.Join(dir, fmt.Sprintf("backup-%s.tar.gz", timestamp))
-	tmpFilename := backupFilename + ".tmp"
-
-	backupFile, err := os.OpenFile(tmpFilename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	tmpFile, err := os.CreateTemp(dir, fmt.Sprintf(".backup-%s-*.tmp", timestamp))
 	if err != nil {
-		return fmt.Errorf("failed to create backup file %s: %w", tmpFilename, err)
+		return fmt.Errorf("failed to create temporary backup file in %s: %w", dir, err)
 	}
-	defer func() {
-		if closeErr := backupFile.Close(); closeErr != nil {
-			log.V(2).Info("failed to close temporary backup file", "error", closeErr)
-		}
-	}()
+	tmpFilename := tmpFile.Name()
 
-	// Clean up the temp file if something goes wrong
+	tmpClosed := false
 	shouldDeleteTempFile := true
 	defer func() {
+		if !tmpClosed {
+			if closeErr := tmpFile.Close(); closeErr != nil {
+				log.V(2).Info("failed to close temporary backup file", "path", tmpFilename, "error", closeErr)
+			}
+		}
 		if shouldDeleteTempFile {
-			if err := os.Remove(tmpFilename); err != nil {
-				log.Error(err, "unable to remove temporary backup file")
+			if removeErr := os.Remove(tmpFilename); removeErr != nil && !os.IsNotExist(removeErr) {
+				log.Error(removeErr, "unable to remove temporary backup file", "path", tmpFilename)
 			}
 		}
 	}()
 
 	opts := tools.ExecCommandOptions{
 		Command: []string{"tar", "-zcf", "-", "-C", s.HomeDir, "."},
-		Stdout:  backupFile,
+		Stdout:  tmpFile,
 	}
 	res, err := sb.ExecCommand(ctx, opts)
 	if err != nil {
@@ -1258,16 +1257,18 @@ func (s *Session) SnapshotFS(ctx context.Context, sb *Sandbox) error {
 		return fmt.Errorf("snapshot failed with exit code %d: %s", res.ExitCode, res.Stderr)
 	}
 
-	// Close the file explicitly before renaming
-	if err := backupFile.Close(); err != nil {
-		return fmt.Errorf("failed to close backup file %s: %w", tmpFilename, err)
+	if err := tmpFile.Sync(); err != nil {
+		return fmt.Errorf("failed to sync temporary backup file %s: %w", tmpFilename, err)
+	}
+	tmpClosed = true
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("failed to close temporary backup file %s: %w", tmpFilename, err)
 	}
 
 	if err := os.Rename(tmpFilename, backupFilename); err != nil {
 		return fmt.Errorf("failed to rename temp backup file to final path: %w", err)
 	}
 
-	// Don't delete the temp file; we successfully created the backup
 	shouldDeleteTempFile = false
 
 	// Prune backups, keeping only the last 5
