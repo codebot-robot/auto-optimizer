@@ -65,8 +65,10 @@ Provide forge credentials so the control plane can push branches and open pull r
 Use either a GitHub App (recommended) or a personal access token in the `ao-forge` Secret in `ao-system`.
 
 For a GitHub App, create an app under **Settings > Developer settings > GitHub Apps** with **Contents: Read and write**, **Pull requests: Read and write**, and **Checks: Read-only** repository permissions.
-The **Checks: Read-only** permission lets sessions inspect CI check runs through `get_pull_request`.
-Without it, the control plane skips check runs when GitHub returns HTTP 403.
+The **Checks: Read-only** permission lets sessions inspect CI check runs and line-level check-run annotations through `get_pull_request`.
+It also lets the pull request poller wake sessions waiting on open pull requests when CI check runs change.
+Without it, `get_pull_request` omits check runs and annotations when GitHub returns HTTP 403 or 404.
+The pull request poller also skips check-run updates when check-run queries fail.
 Generate a private key (`.pem` file), install the app on your target repositories, and store its credentials in `ao-forge`:
 
 ```bash
