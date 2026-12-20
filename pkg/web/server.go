@@ -12,7 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package web provides the server-rendered HTML user interface for auto-optimizer.
+// Package web provides the server-rendered HTML user interface for
+// auto-optimizer.
+//
+// Each page pairs a RenderXPage function, its embedded HTML template, and its
+// page data type in one file.
+// [Server] routes browser requests, applies security headers and cross-origin
+// protection, and delegates HTML rendering to those page functions.
 package web
 
 import (
@@ -50,40 +56,55 @@ var staticFS embed.FS
 // external GitHub OAuth origin, and browsers enforce form-action across redirects.
 const contentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
 
-// SessionService is the interface web requires from the session backend.
+// SessionService provides the session operations that [Server] requires from
+// the session backend.
 type SessionService interface {
+	// ListSessionSummaries returns summaries for all known sessions.
 	ListSessionSummaries(ctx context.Context) ([]sessionapi.SessionSummary, error)
+	// ListRunSessions returns summaries for all sessions belonging to runID.
 	ListRunSessions(ctx context.Context, runID string) ([]sessionapi.SessionSummary, error)
+	// GetSessionDetail returns the summary and message transcript for session name.
 	GetSessionDetail(ctx context.Context, name string) (*sessionapi.SessionDetail, error)
+	// CreateNewSession creates a standalone session with name and toolset.
 	CreateNewSession(ctx context.Context, name, toolset string) error
+	// StartTurn starts an asynchronous agent turn with text on session name.
 	StartTurn(ctx context.Context, name, text string) error
 }
 
-// RunStarter can start a new run for a goal in a repository.
+// RunStarter starts a new run for a goal in a repository.
 type RunStarter interface {
+	// StartRun creates and starts a run for goalName in repo using opts.
 	StartRun(ctx context.Context, repo *state.Repo, goalName string, opts run.StartOptions) (*state.Run, error)
 }
 
 // Orchestrator delivers messages to runs and reports live run session state.
 type Orchestrator interface {
+	// PostMessage delivers text to the run for repo and runID.
 	PostMessage(ctx context.Context, repo state.RepoKey, runID string, text string) error
+	// RunningSessions returns the set of session names executing for runID.
 	RunningSessions(runID string) map[string]bool
 }
 
 // GoalStatusReader reports the scheduler's most recent decision for a goal.
 type GoalStatusReader interface {
+	// GoalStatus returns the latest schedule status for goalName in repo and
+	// reports whether the scheduler has recorded one.
 	GoalStatus(repo state.RepoKey, goalName string) (run.GoalScheduleStatus, bool)
 }
 
-// ServerOptions configures optional settings for Server.
+// ServerOptions configures [Server].
 type ServerOptions struct {
+	// Orchestrator delivers run messages and reports active run sessions.
 	Orchestrator Orchestrator
-	GoalStatus   GoalStatusReader
-	KubeClient   client.Client
-	Namespace    string
+	// GoalStatus reports the scheduler's latest decision for each goal.
+	GoalStatus GoalStatusReader
+	// KubeClient reads Kubernetes run resources for web UI pages.
+	KubeClient client.Client
+	// Namespace identifies the Kubernetes namespace that holds run resources.
+	Namespace string
 }
 
-// Server handles HTTP requests for the web UI.
+// Server handles HTTP requests for the server-rendered web UI.
 type Server struct {
 	service      SessionService
 	stateStore   state.Store
@@ -95,7 +116,10 @@ type Server struct {
 	handler      http.Handler
 }
 
-// NewServer creates a new web Server backed by the given SessionService, state.Store, RunStarter, and ServerOptions.
+// NewServer constructs a [Server] backed by service, stateStore, starter, and
+// opts.
+// It returns an error when service, opts.KubeClient, or opts.Namespace is
+// unset.
 func NewServer(service SessionService, stateStore state.Store, starter RunStarter, opts ServerOptions) (*Server, error) {
 	if service == nil {
 		return nil, errors.New("service is required")
@@ -147,6 +171,8 @@ func (s *Server) writeInternalError(ctx context.Context, w http.ResponseWriter, 
 	http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 }
 
+// ServeHTTP applies security headers and cross-origin protection before routing
+// web UI requests, static assets, and /healthz.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handler.ServeHTTP(w, r)
 }

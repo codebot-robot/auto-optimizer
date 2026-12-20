@@ -28,11 +28,16 @@ import (
 
 // GoalPageData contains data for rendering the goal detail page.
 type GoalPageData struct {
-	Repo           *state.Repo
-	Record         *state.GoalRecord
+	// Repo holds the repository record that owns the goal.
+	Repo *state.Repo
+	// Record holds the synced goal metadata and definition.
+	Record *state.GoalRecord
+	// ScheduleStatus holds the scheduler's latest decision for the goal when available.
 	ScheduleStatus *run.GoalScheduleStatus
-	Runs           []*state.Run
-	User           string
+	// Runs lists runs for the goal in display order.
+	Runs []*state.Run
+	// User holds the signed-in user login for the layout header.
+	User string
 }
 
 // RunStartTime returns the run's pending timestamp, falling back to the timestamp encoded in its ID.
@@ -40,7 +45,9 @@ func (GoalPageData) RunStartTime(r *state.Run) time.Time {
 	return runStartTime(r)
 }
 
-// Title returns the page title for the layout header.
+// Title returns the repository key and goal name for the layout header.
+// It returns only the goal name when Repo is nil, or "Goal" when the goal name
+// is unset.
 func (d GoalPageData) Title() string {
 	if d.Record != nil && d.Record.Goal != nil && d.Record.Goal.Name != "" {
 		if d.Repo != nil {
@@ -51,7 +58,7 @@ func (d GoalPageData) Title() string {
 	return "Goal"
 }
 
-// InFlight reports whether an operation is in flight.
+// InFlight returns false because the goal page does not auto-refresh.
 func (GoalPageData) InFlight() bool {
 	return false
 }

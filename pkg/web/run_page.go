@@ -27,17 +27,24 @@ import (
 
 // SessionNode pairs a session summary with its direct children in a run's session tree.
 type SessionNode struct {
+	// SessionSummary embeds the summary for this session node.
 	sessionapi.SessionSummary
+	// Children lists direct child sessions started by this session.
 	Children []*SessionNode
 }
 
 // RunPageData contains data for rendering the run detail page.
 type RunPageData struct {
-	Run         *state.Run
-	Events      []state.Event
-	Sessions    []sessionapi.SessionSummary
+	// Run holds the run record for this page.
+	Run *state.Run
+	// Events lists the lifecycle events recorded for Run.
+	Events []state.Event
+	// Sessions lists the sessions that belong to Run.
+	Sessions []sessionapi.SessionSummary
+	// ActionError holds the error message when a user action such as rerun fails.
 	ActionError string
-	User        string
+	// User holds the signed-in user login for the layout header.
+	User string
 }
 
 // SessionTree organizes the run's sessions into a forest reflecting their parent-child hierarchy.
@@ -79,7 +86,8 @@ func hasSessionAncestor(parentOf map[*SessionNode]*SessionNode, node, target *Se
 	return false
 }
 
-// Title returns the page title for the layout header.
+// Title returns the run ID title for the layout header, or "Run" when Run or
+// its ID is unset.
 func (d RunPageData) Title() string {
 	if d.Run != nil && d.Run.ID != "" {
 		return "Run " + d.Run.ID
@@ -87,7 +95,7 @@ func (d RunPageData) Title() string {
 	return "Run"
 }
 
-// InFlight reports whether the run is currently active (non-terminal).
+// InFlight reports whether Run is active so the layout auto-refreshes.
 func (d RunPageData) InFlight() bool {
 	return d.Run != nil && !d.Run.Phase.IsTerminal()
 }
@@ -97,7 +105,8 @@ func (d RunPageData) Finished() bool {
 	return d.Run != nil && d.Run.Phase.IsTerminal()
 }
 
-// EventTail returns the command output tail stored in e.Data, if present.
+// EventTail returns the command output tail from e.Data, or an empty string
+// when absent.
 func (RunPageData) EventTail(e state.Event) string {
 	m, ok := e.Data.(map[string]any)
 	if !ok {
@@ -107,7 +116,8 @@ func (RunPageData) EventTail(e state.Event) string {
 	return tail
 }
 
-// EventLogFile returns the validated log file name stored in e.Data, if present.
+// EventLogFile returns the validated log file name from e.Data, or an empty
+// string when absent or invalid.
 func (RunPageData) EventLogFile(e state.Event) string {
 	m, ok := e.Data.(map[string]any)
 	if !ok {

@@ -26,20 +26,28 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/state"
 )
 
-// GoalEntry pairs a goal record with its most recent run and scheduler status, if any.
+// GoalEntry pairs a goal record with its most recent run and scheduler status.
 type GoalEntry struct {
-	Record         *state.GoalRecord
-	LatestRun      *state.Run
+	// Record holds the synced goal metadata.
+	Record *state.GoalRecord
+	// LatestRun holds the most recent run for the goal when one exists.
+	LatestRun *state.Run
+	// ScheduleStatus holds the scheduler's latest decision for the goal when available.
 	ScheduleStatus *run.GoalScheduleStatus
 }
 
 // RepoPageData contains data for rendering the repository detail page.
 type RepoPageData struct {
-	Repo        *state.Repo
-	Goals       []GoalEntry
-	RecentRuns  []*state.Run
+	// Repo holds the repository record for this page.
+	Repo *state.Repo
+	// Goals lists the goals configured in Repo with their latest runs and scheduler status.
+	Goals []GoalEntry
+	// RecentRuns lists recent runs for Repo in display order.
+	RecentRuns []*state.Run
+	// ActionError holds the error message when starting a run fails.
 	ActionError string
-	User        string
+	// User holds the signed-in user login for the layout header.
+	User string
 }
 
 // RunStartTime returns the run's pending timestamp, falling back to the timestamp encoded in its ID.
@@ -61,7 +69,8 @@ func runStartTime(r *state.Run) time.Time {
 	return t
 }
 
-// Title returns the page title for the layout header.
+// Title returns the repository key for the layout header, or "Repository" when
+// Repo is nil.
 func (d RepoPageData) Title() string {
 	if d.Repo != nil {
 		return d.Repo.Key().String()
@@ -69,7 +78,7 @@ func (d RepoPageData) Title() string {
 	return "Repository"
 }
 
-// InFlight reports whether an operation is in flight.
+// InFlight returns false because the repository page does not auto-refresh.
 func (RepoPageData) InFlight() bool {
 	return false
 }
