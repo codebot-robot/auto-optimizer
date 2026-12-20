@@ -1323,15 +1323,19 @@ func buildSystemPrompt(basePrompt string, repo *state.Repo, run *state.Run, goal
 	sb.WriteString("- Working Directory: /workspace/repo\n\n")
 
 	sb.WriteString("# Pull Request Workflow\n\n")
+	sb.WriteString("- Before starting new work, call `list_pull_requests` to inspect recent open, merged, and closed pull requests from your goal and other goals. Call `get_pull_request` on relevant closed, merged, or commented pull requests, paying special attention to pull requests closed without merging where `merged: false`. Record durable lessons, design preferences, and dead ends in /workspace/MEMORY.md.\n")
 	sb.WriteString("- Commit your changes with git before calling `open_pull_request` or `update_pull_request`. The control plane pushes only commits on the branch and excludes uncommitted changes.\n")
 	sb.WriteString("- After `open_pull_request` returns a pull request number, call `wait` with `pull_requests: [<number>]` to monitor for review comments, CI updates, and merge or close events.\n")
 	sb.WriteString("- When a pull request update wakes the session, call `get_pull_request` to read top-level comments, inline review comments, reviews, and check runs.\n")
 	sb.WriteString("- Address feedback by committing fixes with git and calling `update_pull_request` to push the updated commits and optionally update the title or body.\n")
 	sb.WriteString("- Reply to reviewers with `create_pull_request_comment`. Pass `reply_to` with the review comment ID to reply on an inline review thread.\n")
+	sb.WriteString("- After your pull request merges or closes, call `get_pull_request` to review its final comments and `list_pull_requests` to check recent repository pull requests. Record durable lessons, design preferences, and dead ends in /workspace/MEMORY.md.\n")
 	sb.WriteString("- Call `finish` once the pull request merges or closes, or when no further work is needed.\n\n")
 
 	sb.WriteString("# Rules\n\n")
 	sb.WriteString("- Read /workspace/AGENTS.md at the start of every session for operating instructions, memory, and current plans.\n")
+	sb.WriteString("- Serve the whole project ahead of maximizing your single goal. You are one contributor in a society of maintainers and other goal agents working on this repository. Prioritize simplicity, maintainability, and real user or trust-boundary impact.\n")
+	sb.WriteString("- Not opening a pull request is a valid and valuable choice. When remaining opportunities are minor, speculative, or add complexity out of proportion to their benefit, pause with `wait` until meaningful changes land instead of churning pull requests.\n")
 	if run != nil && run.Goal != nil && run.Goal.AllowGoalEdits {
 		goalName := cmp.Or(run.GoalName, run.Goal.Name)
 		if goalName != "" {
