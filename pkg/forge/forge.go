@@ -90,6 +90,13 @@ type PullRequestReader interface {
 	GetPullRequest(ctx context.Context, repoURL string, number int) (*PullRequestDetails, error)
 }
 
+// CheckRunLister lists CI check run summaries for a commit without fetching
+// individual annotation bodies.
+type CheckRunLister interface {
+	// ListCheckRuns lists check runs for commitSHA in repoURL.
+	ListCheckRuns(ctx context.Context, repoURL, commitSHA string) ([]CheckRun, error)
+}
+
 // PullRequestCommenter posts top-level pull request comments and inline review replies.
 type PullRequestCommenter interface {
 	// CreatePullRequestComment posts a top-level comment when replyTo is 0,
@@ -155,12 +162,24 @@ type PullRequestReview struct {
 	SubmittedAt time.Time `json:"submittedAt,omitempty"`
 }
 
+// CheckRunAnnotation represents a line-level annotation reported by a CI check run.
+type CheckRunAnnotation struct {
+	Path      string `json:"path,omitempty"`
+	StartLine int    `json:"startLine,omitempty"`
+	EndLine   int    `json:"endLine,omitempty"`
+	Level     string `json:"level,omitempty"`
+	Title     string `json:"title,omitempty"`
+	Message   string `json:"message"`
+}
+
 // CheckRun represents a CI check run for a pull request head commit.
 type CheckRun struct {
-	Name       string `json:"name"`
-	Status     string `json:"status"`
-	Conclusion string `json:"conclusion,omitempty"`
-	DetailsURL string `json:"detailsURL,omitempty"`
+	Name            string               `json:"name"`
+	Status          string               `json:"status"`
+	Conclusion      string               `json:"conclusion,omitempty"`
+	DetailsURL      string               `json:"detailsURL,omitempty"`
+	AnnotationCount int                  `json:"annotationCount,omitempty"`
+	Annotations     []CheckRunAnnotation `json:"annotations,omitempty"`
 }
 
 // PullRequestDetails holds pull request metadata alongside comments, reviews, and check runs.

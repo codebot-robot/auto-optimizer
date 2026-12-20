@@ -25,6 +25,7 @@ import (
 
 var _ ChangeRequestCreator = (*FakeForge)(nil)
 var _ PullRequestReader = (*FakeForge)(nil)
+var _ CheckRunLister = (*FakeForge)(nil)
 var _ PullRequestCommenter = (*FakeForge)(nil)
 var _ PullRequestUpdater = (*FakeForge)(nil)
 
@@ -171,11 +172,23 @@ func (f *FakeForge) GetPullRequest(ctx context.Context, repoURL string, number i
 			details.Comments = slices.Clone(d.comments)
 			details.ReviewComments = slices.Clone(d.reviewComments)
 			details.Reviews = slices.Clone(d.reviews)
-			details.Checks = slices.Clone(d.checks)
+			details.Checks = cloneCheckRuns(d.checks)
 		}
 		return details, nil
 	}
 	return nil, fmt.Errorf("pull request %d not found in %s", number, repoURL)
+}
+
+func cloneCheckRuns(checks []CheckRun) []CheckRun {
+	if checks == nil {
+		return nil
+	}
+	cpy := make([]CheckRun, len(checks))
+	for i, c := range checks {
+		c.Annotations = slices.Clone(c.Annotations)
+		cpy[i] = c
+	}
+	return cpy
 }
 
 func (f *FakeForge) ensurePRDetails(repoURL string, number int) *fakePRDetails {
@@ -216,7 +229,7 @@ func (f *FakeForge) SetPullRequestReviews(repoURL string, number int, reviews []
 func (f *FakeForge) SetPullRequestChecks(repoURL string, number int, checks []CheckRun) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.ensurePRDetails(repoURL, number).checks = slices.Clone(checks)
+	f.ensurePRDetails(repoURL, number).checks = cloneCheckRuns(checks)
 }
 
 // SetPullRequestMergeable sets the mergeable flag and state returned by GetPullRequest.
@@ -238,6 +251,50 @@ func (f *FakeForge) SetGetPullRequestError(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.getPullRequestError = err
+}
+
+// ListCheckRuns returns check run summaries for the pull request in repoURL
+// whose HeadSHA matches commitSHA, omitting annotation bodies.
+func (f *FakeForge) ListCheckRuns(ctx context.Context, repoURL, commitSHA string) ([]CheckRun, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.listCheckRunsError != nil {
+		err := f.listCheckRunsError
+		f.listCheckRunsError = nil
+		return nil, err
+	}
+	if commitSHA == "" {
+		return nil, nil
+	}
+	for _, pr := range f.pullRequests[repoURL] {
+		if pr.HeadSHA != commitSHA {
+			continue
+		}
+		d := f.prDetails[fakePRKey{repoURL: repoURL, number: pr.Number}]
+		if d == nil || len(d.checks) == 0 {
+			continue
+		}
+		out := make([]CheckRun, len(d.checks))
+		for i, c := range d.checks {
+			out[i] = CheckRun{
+				Name:            c.Name,
+				Status:          c.Status,
+				Conclusion:      c.Conclusion,
+				DetailsURL:      c.DetailsURL,
+				AnnotationCount: max(c.AnnotationCount, len(c.Annotations)),
+			}
+		}
+		return out, nil
+	}
+	return nil, nil
+}
+
+// SetListCheckRunsError sets an error to be returned once by the next ListCheckRuns call.
+func (f *FakeForge) SetListCheckRunsError(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listCheckRunsError = err
 }
 
 // CreatePullRequestComment appends a top-level comment when replyTo is 0,

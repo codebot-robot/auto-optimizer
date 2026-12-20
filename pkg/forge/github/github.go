@@ -62,7 +62,7 @@ type cachedResponse struct {
 	body []byte
 }
 
-// Forge implements forge.Forge, forge.ChangeRequestCreator, forge.PullRequestReader, forge.PullRequestCommenter, forge.PullRequestUpdater, and forge.PushCredentialer for GitHub.
+// Forge implements forge.Forge, forge.ChangeRequestCreator, forge.PullRequestReader, forge.CheckRunLister, forge.PullRequestCommenter, forge.PullRequestUpdater, and forge.PushCredentialer for GitHub.
 type Forge struct {
 	token          string
 	app            *appAuth

@@ -17,6 +17,8 @@ package forge
 import (
 	"context"
 	"errors"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,11 +27,28 @@ import (
 type countingPRForge struct {
 	*FakeForge
 	listCalls atomic.Int32
+	mu        sync.Mutex
+	checkSHAs []string
 }
 
 func (c *countingPRForge) ListPullRequests(ctx context.Context, repoURL, headPrefix string) ([]PullRequest, error) {
 	c.listCalls.Add(1)
 	return c.FakeForge.ListPullRequests(ctx, repoURL, headPrefix)
+}
+
+func (c *countingPRForge) ListCheckRuns(ctx context.Context, repoURL, commitSHA string) ([]CheckRun, error) {
+	c.mu.Lock()
+	c.checkSHAs = append(c.checkSHAs, commitSHA)
+	c.mu.Unlock()
+	return c.FakeForge.ListCheckRuns(ctx, repoURL, commitSHA)
+}
+
+func (c *countingPRForge) takeCheckSHAs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := c.checkSHAs
+	c.checkSHAs = nil
+	return out
 }
 
 func TestPRPoller_SharedPollingAndVersionChange(t *testing.T) {
@@ -284,5 +303,119 @@ func TestPRPoller_Subscribe(t *testing.T) {
 	}
 	if len(events) != 2 || events[0].number != 1 || events[0].version == v1 || events[1].number != 3 {
 		t.Fatalf("updated events = %+v, want PR #1 (new version) and PR #3", events)
+	}
+}
+
+func TestPRPoller_CheckRuns(t *testing.T) {
+	const repoURL = "https://github.com/gke-labs/repo-checks"
+	t0 := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	now := t0
+
+	fake := &countingPRForge{FakeForge: NewFake()}
+	prs := []PullRequest{
+		{Number: 1, State: "open", HeadSHA: "sha-watched-open", UpdatedAt: t0},
+		{Number: 2, State: "open", HeadSHA: "sha-unwatched-open", UpdatedAt: t0},
+		{Number: 3, State: "closed", Merged: false, HeadSHA: "sha-watched-closed", UpdatedAt: t0},
+		{Number: 4, State: "closed", Merged: true, HeadSHA: "sha-watched-merged", UpdatedAt: t0},
+		{Number: 5, State: "open", HeadSHA: "", UpdatedAt: t0},
+	}
+	fake.SetPullRequests(repoURL, prs)
+	fake.SetPullRequestChecks(repoURL, 1, []CheckRun{
+		{Name: "unit", Status: "completed", Conclusion: "success"},
+		{Name: "lint", Status: "in_progress"},
+	})
+
+	poller := NewPRPoller(PRPollerOptions{
+		ForgeFor: func(string) (Forge, error) { return fake, nil },
+		Clock:    func() time.Time { return now },
+	})
+	poller.Watch(repoURL, 1)
+	poller.Watch(repoURL, 3)
+	poller.Watch(repoURL, 4)
+	poller.Watch(repoURL, 5)
+
+	var woke []int
+	poller.Subscribe(func(_ string, number int, _ PRSnapshot) {
+		woke = append(woke, number)
+	})
+	poll := func(label string) []string {
+		t.Helper()
+		woke = nil
+		if err := poller.PollOnce(t.Context()); err != nil {
+			t.Fatalf("%s PollOnce: %v", label, err)
+		}
+		return fake.takeCheckSHAs()
+	}
+
+	// Only watched open PR #1 with non-empty HeadSHA fetches check runs.
+	if shas := poll("initial"); !slices.Equal(shas, []string{"sha-watched-open"}) {
+		t.Fatalf("check run SHAs = %v, want [sha-watched-open]", shas)
+	}
+	snap1, _ := poller.Get(repoURL, 1)
+
+	// Reordered identical check runs keep Version deterministic and silent.
+	fake.SetPullRequestChecks(repoURL, 1, []CheckRun{
+		{Name: "lint", Status: "in_progress"},
+		{Name: "unit", Status: "completed", Conclusion: "success"},
+	})
+	poll("reordered")
+	if len(woke) != 0 {
+		t.Fatalf("expected no wakeups for reordered identical checks, got %v", woke)
+	}
+
+	// Check run completion with failure wakes listeners with unchanged UpdatedAt.
+	fake.SetPullRequestChecks(repoURL, 1, []CheckRun{
+		{Name: "unit", Status: "completed", Conclusion: "success"},
+		{Name: "lint", Status: "completed", Conclusion: "failure"},
+	})
+	poll("failure")
+	snapFail, _ := poller.Get(repoURL, 1)
+	if snapFail.Version == snap1.Version || !slices.Equal(woke, []int{1}) {
+		t.Fatalf("after failure: version changed=%v woke=%v, want changed and [1]", snapFail.Version != snap1.Version, woke)
+	}
+
+	// Gaining check-run annotations changes Version and wakes listeners with unchanged UpdatedAt.
+	fake.SetPullRequestChecks(repoURL, 1, []CheckRun{
+		{Name: "unit", Status: "completed", Conclusion: "success"},
+		{Name: "lint", Status: "completed", Conclusion: "success", AnnotationCount: 2},
+	})
+	poll("annotations")
+	snapAnn, _ := poller.Get(repoURL, 1)
+	if snapAnn.Version == snapFail.Version || !slices.Equal(woke, []int{1}) {
+		t.Fatalf("after annotations: version changed=%v woke=%v, want changed and [1]", snapAnn.Version != snapFail.Version, woke)
+	}
+
+	// Transient check-run error does not break polling, overwrite PR #1's cache, or wake PR #1.
+	now = t0.Add(time.Minute)
+	prs[1].Title = "Updated unwatched PR"
+	fake.SetPullRequests(repoURL, prs)
+	fake.SetListCheckRunsError(errors.New("github 502"))
+	poll("transient check error")
+	stillAnn, _ := poller.Get(repoURL, 1)
+	if stillAnn.Version != snapAnn.Version || !stillAnn.ObservedAt.Equal(snapAnn.ObservedAt) {
+		t.Errorf("PR #1 cache after check error = %+v, want preserved %+v", stillAnn, snapAnn)
+	}
+	if !slices.Equal(woke, []int{2}) {
+		t.Errorf("woke after transient check error = %v, want [2] only", woke)
+	}
+
+	// Rate-limit floor stops remaining check-run fetches in the sweep and preserves caches.
+	poller.Watch(repoURL, 2)
+	fake.SetPullRequestChecks(repoURL, 2, []CheckRun{{Name: "unit", Status: "completed", Conclusion: "success"}})
+	poll("watch PR #2")
+	snap2, _ := poller.Get(repoURL, 2)
+
+	fake.SetListCheckRunsError(&RateLimitFloorError{Remaining: 50, Floor: 100})
+	if shas := poll("rate limit floor"); len(shas) != 1 {
+		t.Fatalf("rate-limited sweep fetched %d SHAs (%v), want 1", len(shas), shas)
+	}
+	if len(woke) != 0 {
+		t.Errorf("woke after rate limit floor = %v, want none", woke)
+	}
+	if got1, _ := poller.Get(repoURL, 1); got1.Version != snapAnn.Version {
+		t.Errorf("PR #1 version changed on rate limit: %q -> %q", snapAnn.Version, got1.Version)
+	}
+	if got2, _ := poller.Get(repoURL, 2); got2.Version != snap2.Version {
+		t.Errorf("PR #2 version changed on rate limit: %q -> %q", snap2.Version, got2.Version)
 	}
 }

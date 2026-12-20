@@ -44,11 +44,15 @@ type PRSnapshot struct {
 // PullRequestVersion computes a deterministic version token for pr from its
 // state, merged status, head/base refs, head SHA, metadata, and last update timestamp.
 func PullRequestVersion(pr PullRequest) string {
+	return pullRequestVersion(pr, nil)
+}
+
+func pullRequestVersion(pr PullRequest, checks []CheckRun) string {
 	var updated string
 	if !pr.UpdatedAt.IsZero() {
 		updated = pr.UpdatedAt.UTC().Format(time.RFC3339Nano)
 	}
-	payload := strings.Join([]string{
+	parts := []string{
 		strings.ToLower(strings.TrimSpace(pr.State)),
 		strconv.FormatBool(pr.Merged),
 		pr.Head,
@@ -57,9 +61,28 @@ func PullRequestVersion(pr PullRequest) string {
 		pr.Title,
 		pr.Body,
 		updated,
-	}, "\x00")
+	}
+	if len(checks) > 0 {
+		checkParts := make([]string, len(checks))
+		for i, c := range checks {
+			checkParts[i] = strings.Join([]string{
+				c.Name,
+				strings.ToLower(strings.TrimSpace(c.Status)),
+				strings.ToLower(strings.TrimSpace(c.Conclusion)),
+				strconv.Itoa(max(c.AnnotationCount, len(c.Annotations))),
+			}, "\x01")
+		}
+		slices.Sort(checkParts)
+		parts = append(parts, checkParts...)
+	}
+	payload := strings.Join(parts, "\x00")
 	sum := sha256.Sum256([]byte(payload))
 	return hex.EncodeToString(sum[:16])
+}
+
+func isWatchedOpenPR(watched map[int]struct{}, pr PullRequest) bool {
+	_, ok := watched[pr.Number]
+	return ok && strings.EqualFold(strings.TrimSpace(pr.State), "open") && !pr.Merged && strings.TrimSpace(pr.HeadSHA) != ""
 }
 
 // PRPollerOptions configures a PRPoller.
@@ -168,17 +191,27 @@ func (p *PRPoller) PollRepo(ctx context.Context, repoURL string) error {
 	if err != nil {
 		return fmt.Errorf("listing pull requests for %s: %w", repoURL, err)
 	}
+	checksByPR, checkFailed, err := p.fetchWatchedCheckRuns(ctx, f, repoURL, prs)
+	if err != nil {
+		return err
+	}
+
 	now := p.clock().UTC()
 	snaps := make(map[int]PRSnapshot, len(prs))
 	for _, pr := range prs {
 		snaps[pr.Number] = PRSnapshot{
 			PullRequest: pr,
-			Version:     PullRequestVersion(pr),
+			Version:     pullRequestVersion(pr, checksByPR[pr.Number]),
 			ObservedAt:  now,
 		}
 	}
 	p.mu.Lock()
 	prev := p.cache[repoURL]
+	for num := range checkFailed {
+		if old, ok := prev[num]; ok && PullRequestVersion(old.PullRequest) == PullRequestVersion(snaps[num].PullRequest) {
+			snaps[num] = old
+		}
+	}
 	p.cache[repoURL] = snaps
 	var changed []PRSnapshot
 	var listeners []func(repoURL string, number int, snap PRSnapshot)
@@ -201,6 +234,62 @@ func (p *PRPoller) PollRepo(ctx context.Context, repoURL string) error {
 		}
 	}
 	return nil
+}
+
+func (p *PRPoller) fetchWatchedCheckRuns(ctx context.Context, f Forge, repoURL string, prs []PullRequest) (map[int][]CheckRun, map[int]bool, error) {
+	checkLister, ok := f.(CheckRunLister)
+	if !ok {
+		return nil, nil, nil
+	}
+	p.mu.RLock()
+	watched := maps.Clone(p.watched[repoURL])
+	p.mu.RUnlock()
+	if len(watched) == 0 {
+		return nil, nil, nil
+	}
+
+	type checkFetch struct {
+		checks []CheckRun
+		err    error
+	}
+	checksBySHA := make(map[string]checkFetch)
+	checksByPR := make(map[int][]CheckRun)
+	checkFailed := make(map[int]bool)
+	rateLimited := false
+
+	for _, pr := range prs {
+		if !isWatchedOpenPR(watched, pr) {
+			continue
+		}
+		res, fetched := checksBySHA[pr.HeadSHA]
+		if !fetched {
+			if rateLimited {
+				checkFailed[pr.Number] = true
+				continue
+			}
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
+			res.checks, res.err = checkLister.ListCheckRuns(ctx, repoURL, pr.HeadSHA)
+			checksBySHA[pr.HeadSHA] = res
+			if res.err != nil {
+				if ctx.Err() != nil {
+					return nil, nil, ctx.Err()
+				}
+				if errors.Is(res.err, ErrRateLimitExceeded) {
+					rateLimited = true
+				}
+				scoped.Log(ctx).V(1).Info("skipping check runs during PR poll",
+					"repo", repoURL, "number", pr.Number, "sha", pr.HeadSHA, "error", res.err)
+			}
+		}
+		if res.err != nil {
+			checkFailed[pr.Number] = true
+		} else {
+			checksByPR[pr.Number] = res.checks
+		}
+	}
+	return checksByPR, checkFailed, nil
 }
 
 // PollOnce refreshes all currently watched repositories once.

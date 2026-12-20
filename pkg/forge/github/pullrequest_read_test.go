@@ -15,13 +15,20 @@
 package github
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/gke-labs/auto-optimizer/pkg/forge"
 )
 
 func TestGetPullRequest(t *testing.T) {
+	var annotationRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -29,6 +36,9 @@ func TestGetPullRequest(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-RateLimit-Remaining", "4900")
+		if strings.Contains(r.URL.Path, "/annotations") {
+			annotationRequests.Add(1)
+		}
 		switch r.URL.RequestURI() {
 		case "/repos/testowner/testrepo/pulls/42":
 			fmt.Fprintln(w, `{
@@ -91,19 +101,34 @@ func TestGetPullRequest(t *testing.T) {
 			fmt.Fprintln(w, `{
 				"check_runs": [
 					{
+						"id": 1001,
 						"name": "unit-tests",
 						"status": "completed",
 						"conclusion": "success",
-						"details_url": "https://ci.example.com/runs/1"
+						"details_url": "https://ci.example.com/runs/1",
+						"output": {"annotations_count": 0}
 					},
 					{
+						"id": 1002,
 						"name": "lint",
 						"status": "completed",
-						"conclusion": "failure",
-						"html_url": "https://github.com/testowner/testrepo/runs/2"
+						"conclusion": "success",
+						"html_url": "https://github.com/testowner/testrepo/runs/2",
+						"output": {"annotations_count": 1}
 					}
 				]
 			}`)
+		case "/repos/testowner/testrepo/check-runs/1002/annotations?per_page=50":
+			fmt.Fprintln(w, `[
+				{
+					"path": "pkg/cache_test.go",
+					"start_line": 14,
+					"end_line": 14,
+					"annotation_level": "warning",
+					"title": "usetesting",
+					"message": "consider using t.Context() instead of context.Background()"
+				}
+			]`)
 		default:
 			http.Error(w, "unexpected URI: "+r.URL.RequestURI(), http.StatusNotFound)
 		}
@@ -140,6 +165,23 @@ func TestGetPullRequest(t *testing.T) {
 	}
 	if len(got.Checks) != 2 || got.Checks[0].Name != "unit-tests" || got.Checks[0].DetailsURL != "https://ci.example.com/runs/1" || got.Checks[1].DetailsURL != "https://github.com/testowner/testrepo/runs/2" {
 		t.Errorf("unexpected checks: %+v", got.Checks)
+	}
+	if gotReqs := annotationRequests.Load(); gotReqs != 1 {
+		t.Errorf("expected 1 annotations request (only for check with annotations_count > 0), got %d", gotReqs)
+	}
+	if len(got.Checks[0].Annotations) != 0 {
+		t.Errorf("expected no annotations for unit-tests, got %+v", got.Checks[0].Annotations)
+	}
+	wantAnnotations := []forge.CheckRunAnnotation{{
+		Path:      "pkg/cache_test.go",
+		StartLine: 14,
+		EndLine:   14,
+		Level:     "warning",
+		Title:     "usetesting",
+		Message:   "consider using t.Context() instead of context.Background()",
+	}}
+	if !reflect.DeepEqual(got.Checks[1].Annotations, wantAnnotations) {
+		t.Errorf("lint annotations = %+v, want %+v", got.Checks[1].Annotations, wantAnnotations)
 	}
 }
 
@@ -213,5 +255,120 @@ func TestGetPullRequest_MergedAt(t *testing.T) {
 	closed, err := client.GetPullRequest(t.Context(), "https://github.com/testowner/testrepo", 10)
 	if err != nil || closed.Merged {
 		t.Fatalf("PR #10 = (%+v, %v), want Merged=false", closed, err)
+	}
+}
+
+func TestGetPullRequest_CheckRunAnnotationsStatusHandling(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		wantErr    bool
+	}{
+		{name: "403 forbidden skipped", statusCode: http.StatusForbidden, wantErr: false},
+		{name: "404 not found skipped", statusCode: http.StatusNotFound, wantErr: false},
+		{name: "500 server error fails", statusCode: http.StatusInternalServerError, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-RateLimit-Remaining", "4900")
+				switch r.URL.Path {
+				case "/repos/testowner/testrepo/pulls/7":
+					fmt.Fprintln(w, `{"number": 7, "title": "PR 7", "state": "open", "head": {"ref": "b", "sha": "abc123"}, "base": {"ref": "main"}}`)
+				case "/repos/testowner/testrepo/issues/7/comments",
+					"/repos/testowner/testrepo/pulls/7/comments",
+					"/repos/testowner/testrepo/pulls/7/reviews":
+					fmt.Fprintln(w, `[]`)
+				case "/repos/testowner/testrepo/commits/abc123/check-runs":
+					fmt.Fprintln(w, `{"check_runs": [{"id": 55, "name": "ap-lint", "status": "completed", "conclusion": "success", "details_url": "https://ci.example.com/55", "output": {"annotations_count": 2}}]}`)
+				case "/repos/testowner/testrepo/check-runs/55/annotations":
+					http.Error(w, "annotations error", tc.statusCode)
+				default:
+					http.Error(w, "not found", http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			client := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()))
+			got, err := client.GetPullRequest(t.Context(), "https://github.com/testowner/testrepo", 7)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("GetPullRequest: %v", err)
+			}
+			if len(got.Checks) != 1 || got.Checks[0].Name != "ap-lint" || got.Checks[0].Conclusion != "success" || got.Checks[0].DetailsURL != "https://ci.example.com/55" {
+				t.Fatalf("expected check run metadata preserved, got %+v", got.Checks)
+			}
+			if len(got.Checks[0].Annotations) != 0 {
+				t.Errorf("expected empty annotations, got %+v", got.Checks[0].Annotations)
+			}
+		})
+	}
+}
+
+func TestListCheckRuns(t *testing.T) {
+	var annotationRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-RateLimit-Remaining", "4900")
+		if strings.Contains(r.URL.Path, "/annotations") {
+			annotationRequests.Add(1)
+		}
+		switch r.URL.RequestURI() {
+		case "/repos/testowner/testrepo/commits/deadbeef/check-runs?per_page=100":
+			fmt.Fprintln(w, `{"check_runs": [
+				{"id": 1, "name": "ap-lint", "status": "completed", "conclusion": "success", "html_url": "https://github.com/testowner/testrepo/runs/1", "output": {"annotations_count": 3}}
+			]}`)
+		case "/repos/testowner/testrepo/commits/forbidden/check-runs?per_page=100":
+			http.Error(w, "forbidden", http.StatusForbidden)
+		case "/repos/testowner/testrepo/commits/missing/check-runs?per_page=100":
+			http.Error(w, "not found", http.StatusNotFound)
+		case "/repos/testowner/testrepo/commits/servererr/check-runs?per_page=100":
+			http.Error(w, "boom", http.StatusInternalServerError)
+		default:
+			http.Error(w, "unexpected URI: "+r.URL.RequestURI(), http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()))
+	got, err := client.ListCheckRuns(t.Context(), "https://github.com/testowner/testrepo", "deadbeef")
+	if err != nil {
+		t.Fatalf("ListCheckRuns: %v", err)
+	}
+	want := []forge.CheckRun{{
+		Name:            "ap-lint",
+		Status:          "completed",
+		Conclusion:      "success",
+		DetailsURL:      "https://github.com/testowner/testrepo/runs/1",
+		AnnotationCount: 3,
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ListCheckRuns = %+v, want %+v", got, want)
+	}
+	if annotationRequests.Load() != 0 {
+		t.Errorf("ListCheckRuns made %d annotation requests, want 0", annotationRequests.Load())
+	}
+
+	if checks, err := client.ListCheckRuns(t.Context(), "https://github.com/testowner/testrepo", ""); err != nil || len(checks) != 0 {
+		t.Errorf("ListCheckRuns(\"\") = (%+v, %v), want empty slice and nil error", checks, err)
+	}
+	for _, tc := range []struct {
+		sha  string
+		want int
+	}{
+		{sha: "forbidden", want: http.StatusForbidden},
+		{sha: "missing", want: http.StatusNotFound},
+		{sha: "servererr", want: http.StatusInternalServerError},
+	} {
+		_, err := client.ListCheckRuns(t.Context(), "https://github.com/testowner/testrepo", tc.sha)
+		var statusErr *httpStatusError
+		if !errors.As(err, &statusErr) || statusErr.statusCode != tc.want {
+			t.Errorf("ListCheckRuns(%q) err = %v, want HTTP %d", tc.sha, err, tc.want)
+		}
 	}
 }
