@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
+	"github.com/gke-labs/auto-optimizer/pkg/httpclient"
 )
 
 type fakeRemote struct {
@@ -741,8 +742,8 @@ func TestDefaultHTTPClient_TimeoutAndNilOption(t *testing.T) {
 	if client.httpClient == http.DefaultClient {
 		t.Fatal("default httpClient must not share http.DefaultClient")
 	}
-	if client.httpClient.Timeout != defaultHTTPTimeout {
-		t.Fatalf("httpClient.Timeout = %v; want %v", client.httpClient.Timeout, defaultHTTPTimeout)
+	if client.httpClient.Timeout != httpclient.DefaultTimeout {
+		t.Fatalf("httpClient.Timeout = %v; want %v", client.httpClient.Timeout, httpclient.DefaultTimeout)
 	}
 
 	prs, err := client.ListPullRequests(t.Context(), "https://github.com/owner/ok", "")
@@ -772,14 +773,14 @@ func TestDefaultHTTPClient_TimeoutAndNilOption(t *testing.T) {
 }
 
 func TestResponseBodyLimit(t *testing.T) {
-	exactBody := make([]byte, maxResponseBytes)
+	exactBody := make([]byte, httpclient.DefaultMaxResponseBytes)
 	exactBody[0] = '['
 	for i := 1; i < len(exactBody)-1; i++ {
 		exactBody[i] = ' '
 	}
 	exactBody[len(exactBody)-1] = ']'
 
-	oversizedBody := bytes.Repeat([]byte("a"), maxResponseBytes+1)
+	oversizedBody := bytes.Repeat([]byte("a"), int(httpclient.DefaultMaxResponseBytes)+1)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -853,8 +854,8 @@ func TestResponseBodyLimit(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.call()
-			if !errors.Is(err, errResponseTooLarge) {
-				t.Errorf("%s error = %v; want %v", tc.name, err, errResponseTooLarge)
+			if !errors.Is(err, httpclient.ErrResponseTooLarge) {
+				t.Errorf("%s error = %v; want %v", tc.name, err, httpclient.ErrResponseTooLarge)
 			}
 		})
 	}
@@ -1059,35 +1060,40 @@ func TestForge_RedirectPolicy(t *testing.T) {
 
 	title := "Updated title"
 	for _, tc := range []struct {
-		name string
-		call func(string) error
+		name    string
+		wantErr error
+		call    func(string) error
 	}{
-		{"ListPullRequests", func(u string) error { _, err := forgeClient.ListPullRequests(ctx, u, ""); return err }},
-		{"OpenPullRequest", func(u string) error {
+		{"ListPullRequests", nil, func(u string) error { _, err := forgeClient.ListPullRequests(ctx, u, ""); return err }},
+		{"OpenPullRequest", httpclient.ErrDisallowedRedirect, func(u string) error {
 			_, err := forgeClient.OpenPullRequest(ctx, u, "head", "main", "t", "b")
 			return err
 		}},
-		{"CreatePullRequestComment", func(u string) error { _, err := forgeClient.CreatePullRequestComment(ctx, u, 1, "hi", 0); return err }},
-		{"UpdatePullRequest", func(u string) error { _, err := forgeClient.UpdatePullRequest(ctx, u, 1, &title, nil); return err }},
-		{"AppRequest", func(u string) error { _, err := appClient.ListPullRequests(ctx, u, ""); return err }},
+		{"CreatePullRequestComment", httpclient.ErrDisallowedRedirect, func(u string) error { _, err := forgeClient.CreatePullRequestComment(ctx, u, 1, "hi", 0); return err }},
+		{"UpdatePullRequest", httpclient.ErrDisallowedRedirect, func(u string) error { _, err := forgeClient.UpdatePullRequest(ctx, u, 1, &title, nil); return err }},
+		{"AppRequest", nil, func(u string) error { _, err := appClient.ListPullRequests(ctx, u, ""); return err }},
 	} {
-		if err := tc.call("https://github.com/owner/downgrade"); err != nil {
-			t.Errorf("downgrade %s error = %v; want nil", tc.name, err)
-		}
-		if err := tc.call("https://github.com/owner/crossport"); err != nil {
-			t.Errorf("crossport %s error = %v; want nil", tc.name, err)
+		for _, repo := range []string{"https://github.com/owner/downgrade", "https://github.com/owner/crossport"} {
+			err := tc.call(repo)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Errorf("%s %s error = %v; want %v", repo, tc.name, err, tc.wantErr)
+				}
+			} else if err != nil {
+				t.Errorf("%s %s error = %v; want nil", repo, tc.name, err)
+			}
 		}
 	}
 	targetMu.Lock()
-	if targetHits < 10 {
-		t.Errorf("redirect targets received %d requests; want >= 10", targetHits)
+	if targetHits != 6 {
+		t.Errorf("redirect targets received %d requests; want 6 (GET only)", targetHits)
 	}
 	if len(leakedAuth) > 0 {
 		t.Errorf("redirect targets received Authorization headers: %v", leakedAuth)
 	}
 	targetMu.Unlock()
-	if tlsClient.CheckRedirect != nil {
-		t.Errorf("WithHTTPClient mutated caller CheckRedirect")
+	if tlsClient.Timeout != 0 || tlsClient.CheckRedirect != nil {
+		t.Errorf("WithHTTPClient mutated caller client: Timeout=%v CheckRedirect=%v", tlsClient.Timeout, tlsClient.CheckRedirect != nil)
 	}
 
 	if prs, err := forgeClient.ListPullRequests(ctx, "https://github.com/owner/renamed", ""); err != nil || len(prs) != 1 || prs[0].Number != 7 {
@@ -1129,7 +1135,7 @@ func TestForge_RedirectPolicy(t *testing.T) {
 		{name: "scheme upgrade strips auth", baseURL: "http://api.example.com", repo: "owner/upgrade", checkURLs: []string{"https://api.example.com/pulls"}},
 		{name: "http-https-http downgrade strips auth", baseURL: "http://api.example.com", repo: "owner/updown", checkURLs: []string{"https://api.example.com/updown-mid", "http://api.example.com/updown-end"}},
 		{name: "default port preserves auth", baseURL: "https://api.example.com", repo: "owner/port443", checkURLs: []string{"https://api.example.com:443/repositories/443/pulls"}, wantAuth: wantAuth},
-		{name: "non-HTTP scheme", baseURL: "https://api.example.com", repo: "owner/badscheme", wantErr: forge.ErrDisallowedRedirect},
+		{name: "non-HTTP scheme", baseURL: "https://api.example.com", repo: "owner/badscheme", wantErr: httpclient.ErrDisallowedRedirect},
 		{name: "redirect loop cap", baseURL: "https://api.example.com", repo: "owner/loop", wantSub: "stopped after 10 redirects"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gke-labs/auto-optimizer/pkg/httpclient"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 	"github.com/go-logr/logr/funcr"
 	"golang.org/x/oauth2"
@@ -561,14 +563,14 @@ func TestWithHTTPClient_NilPanics(t *testing.T) {
 
 func TestCreateChatCompletion_ResponseBodyLimit(t *testing.T) {
 	prefix := []byte(`{"id":"chatcmpl-exact","choices":[]`)
-	exactBody := make([]byte, maxResponseBytes)
+	exactBody := make([]byte, httpclient.DefaultMaxResponseBytes)
 	copy(exactBody, prefix)
 	for i := len(prefix); i < len(exactBody)-1; i++ {
 		exactBody[i] = ' '
 	}
 	exactBody[len(exactBody)-1] = '}'
 
-	oversizedBody := bytes.Repeat([]byte("a"), maxResponseBytes+1)
+	oversizedBody := bytes.Repeat([]byte("a"), int(httpclient.DefaultMaxResponseBytes)+1)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -629,8 +631,8 @@ func TestCreateChatCompletion_ResponseBodyLimit(t *testing.T) {
 				t.Fatalf("NewClient: %v", err)
 			}
 			_, err = c.CreateChatCompletion(t.Context(), ChatCompletionRequest{Model: "m"})
-			if !errors.Is(err, errResponseTooLarge) {
-				t.Fatalf("error = %v; want %v", err, errResponseTooLarge)
+			if !errors.Is(err, httpclient.ErrResponseTooLarge) {
+				t.Fatalf("error = %v; want %v", err, httpclient.ErrResponseTooLarge)
 			}
 			if IsRetryable(err) {
 				t.Errorf("oversized response error should not be retryable: %v", err)
@@ -647,13 +649,110 @@ func TestCreateChatCompletion_ResponseBodyLimit(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected read error for truncated response, got nil")
 		}
-		if errors.Is(err, errResponseTooLarge) {
-			t.Fatalf("unexpected errResponseTooLarge for truncated response: %v", err)
+		if errors.Is(err, httpclient.ErrResponseTooLarge) {
+			t.Fatalf("unexpected ErrResponseTooLarge for truncated response: %v", err)
 		}
 		if !IsRetryable(err) {
 			t.Fatalf("truncated response error = %v; want retryable error", err)
 		}
 	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCreateChatCompletion_RedirectPolicy(t *testing.T) {
+	defaultClient, err := NewClient("https://api.example.com", "test-key")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if defaultClient.httpClient == http.DefaultClient || defaultClient.httpClient.Timeout != DefaultHTTPTimeout || defaultClient.httpClient.CheckRedirect == nil {
+		t.Fatalf("default httpClient = %+v; want dedicated client with DefaultHTTPTimeout and CheckRedirect", defaultClient.httpClient)
+	}
+
+	routes := map[string]struct {
+		status int
+		loc    string
+	}{
+		"https://api.example.com/same/chat/completions":      {http.StatusTemporaryRedirect, "https://api.example.com:443/same-end"},
+		"https://api.example.com/cross302/chat/completions":  {http.StatusFound, "https://other.example.com/cross302-end"},
+		"https://api.example.com/cross307/chat/completions":  {http.StatusTemporaryRedirect, "https://other.example.com/cross307-end"},
+		"https://api.example.com/down307/chat/completions":   {http.StatusTemporaryRedirect, "http://api.example.com/down307-end"},
+		"https://api.example.com/badscheme/chat/completions": {http.StatusFound, "file:///etc/passwd"},
+	}
+
+	seenAuth, seenBody := map[string]string{}, map[string]string{}
+	caller := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+			seenBody[r.URL.String()] = string(body)
+		}
+		seenAuth[r.URL.String()] = r.Header.Get("Authorization")
+		if hop, ok := routes[r.URL.String()]; ok {
+			return &http.Response{StatusCode: hop.status, Header: http.Header{"Location": {hop.loc}}, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"ok","choices":[]}`))}, nil
+	})}
+
+	req := ChatCompletionRequest{Model: "m", Messages: []Message{{Role: "user", Content: strPtr("secret-prompt")}}}
+	call := func(base string, hc *http.Client) error {
+		c, err := NewClient(base, "test-key", WithHTTPClient(hc))
+		if err != nil {
+			t.Fatalf("NewClient(%s): %v", base, err)
+		}
+		_, err = c.CreateChatCompletion(t.Context(), req)
+		return err
+	}
+
+	if err := call("https://api.example.com/same", caller); err != nil {
+		t.Fatalf("same-origin 307 failed: %v", err)
+	}
+	if got := seenAuth["https://api.example.com:443/same-end"]; got != "Bearer test-key" {
+		t.Errorf("same-origin Authorization = %q; want Bearer test-key", got)
+	}
+	if !strings.Contains(seenBody["https://api.example.com:443/same-end"], "secret-prompt") {
+		t.Errorf("same-origin body = %q; want prompt preserved", seenBody["https://api.example.com:443/same-end"])
+	}
+
+	if err := call("https://api.example.com/cross302", caller); err != nil {
+		t.Fatalf("cross-origin 302 failed: %v", err)
+	}
+	if got, ok := seenAuth["https://other.example.com/cross302-end"]; !ok || got != "" {
+		t.Errorf("cross-origin 302 saw=%v Authorization=%q; want seen with empty auth", ok, got)
+	}
+
+	for _, tc := range []struct{ base, blocked string }{
+		{"https://api.example.com/cross307", "https://other.example.com/cross307-end"},
+		{"https://api.example.com/down307", "http://api.example.com/down307-end"},
+		{"https://api.example.com/badscheme", ""},
+	} {
+		err := call(tc.base, caller)
+		if !errors.Is(err, httpclient.ErrDisallowedRedirect) || IsRetryable(err) {
+			t.Errorf("%s error = %v (retryable=%v); want non-retryable %v", tc.base, err, IsRetryable(err), httpclient.ErrDisallowedRedirect)
+		}
+		if tc.blocked != "" {
+			if _, hit := seenAuth[tc.blocked]; hit {
+				t.Errorf("%s reached blocked target %s", tc.base, tc.blocked)
+			}
+		}
+	}
+
+	if caller.Timeout != 0 || caller.CheckRedirect != nil {
+		t.Errorf("WithHTTPClient mutated caller client: Timeout=%v CheckRedirect=%v", caller.Timeout, caller.CheckRedirect != nil)
+	}
+
+	customErr := errors.New("custom redirect refusal")
+	customCaller := &http.Client{
+		Transport:     caller.Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return customErr },
+	}
+	if err := call("https://api.example.com/same", customCaller); !errors.Is(err, customErr) {
+		t.Errorf("custom CheckRedirect error = %v; want %v", err, customErr)
+	}
 }
 
 func TestCreateChatCompletion_TokenUsage(t *testing.T) {
