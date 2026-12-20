@@ -24,11 +24,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
+	"github.com/go-logr/logr"
 	"golang.org/x/oauth2"
 )
 
@@ -108,11 +110,48 @@ func parseRetryAfter(header string, now time.Time) (time.Duration, error) {
 }
 
 // Client interacts with an OpenAI-compatible API endpoint using net/http.
+// Formatting and logging methods emit only the base URL so API keys and OAuth
+// tokens cannot leak into logs or error messages.
 type Client struct {
 	baseURL     string
 	apiKey      string
 	tokenSource oauth2.TokenSource
 	httpClient  *http.Client
+}
+
+var (
+	_ fmt.Stringer   = (*Client)(nil)
+	_ fmt.GoStringer = (*Client)(nil)
+	_ logr.Marshaler = (*Client)(nil)
+)
+
+// String returns a credential-free description of c.
+func (c *Client) String() string {
+	if c == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("llm.Client{baseURL:%q}", c.baseURL)
+}
+
+// GoString returns a Go-syntax representation of c without credentials.
+func (c *Client) GoString() string {
+	if c == nil {
+		return "(*llm.Client)(nil)"
+	}
+	return fmt.Sprintf("&llm.Client{baseURL:%q}", c.baseURL)
+}
+
+// MarshalLog implements logr.Marshaler and returns a credential-free
+// representation of c for structured logging.
+func (c *Client) MarshalLog() any {
+	if c == nil {
+		return nil
+	}
+	return struct {
+		BaseURL string `json:"baseURL"`
+	}{
+		BaseURL: c.baseURL,
+	}
 }
 
 // ClientOption configures a Client.
@@ -238,7 +277,9 @@ func readResponseBody(r io.Reader) ([]byte, error) {
 	return body, nil
 }
 
-// NewClient initializes a new OpenAI-compatible LLM client.
+// NewClient initializes a new OpenAI-compatible LLM client. It requires an
+// http or https base URL with a host and rejects embedded credentials, query
+// parameters, and fragments.
 func NewClient(baseURL, apiKey string, opts ...ClientOption) (*Client, error) {
 	c := &Client{
 		baseURL: baseURL,
@@ -256,6 +297,23 @@ func NewClient(baseURL, apiKey string, opts ...ClientOption) (*Client, error) {
 	}
 	if c.baseURL == "" {
 		c.baseURL = "https://generativelanguage.googleapis.com/v1beta/openai"
+	}
+	u, err := url.Parse(c.baseURL)
+	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return nil, fmt.Errorf("llm: invalid base URL: %w", urlErr.Err)
+		}
+		return nil, fmt.Errorf("llm: invalid base URL: %w", err)
+	}
+	if u.Opaque != "" || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, errors.New("llm: base URL must be an http or https URL with a host")
+	}
+	if u.User != nil {
+		return nil, errors.New("llm: base URL must not contain embedded credentials")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, errors.New("llm: base URL must not contain query parameters or fragments")
 	}
 	c.baseURL = strings.TrimSuffix(c.baseURL, "/")
 
