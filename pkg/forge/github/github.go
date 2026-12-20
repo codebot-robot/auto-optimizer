@@ -88,6 +88,7 @@ type Forge struct {
 	mu                 sync.Mutex
 	cache              map[string]cachedResponse
 	rateLimitRemaining *int
+	rateLimitReset     time.Time
 	rateLimitLogged    bool
 }
 
@@ -310,6 +311,19 @@ func repoPath(owner, name string) string {
 	return fmt.Sprintf("/repos/%s/%s", url.PathEscape(owner), url.PathEscape(name))
 }
 
+func logRateLimitFloor(ctx context.Context, remaining, floor int, reset time.Time) {
+	if !reset.IsZero() {
+		scoped.Log(ctx).Info("github rate limit floor reached, stopping read calls",
+			"remaining", remaining,
+			"floor", floor,
+			"reset", reset)
+		return
+	}
+	scoped.Log(ctx).Info("github rate limit floor reached, stopping read calls",
+		"remaining", remaining,
+		"floor", floor)
+}
+
 func (f *Forge) updateRateLimit(ctx context.Context, resp *http.Response) {
 	headerVal := resp.Header.Get("X-RateLimit-Remaining")
 	if headerVal == "" {
@@ -320,16 +334,22 @@ func (f *Forge) updateRateLimit(ctx context.Context, resp *http.Response) {
 		return
 	}
 
+	var reset time.Time
+	if resetVal := strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset")); resetVal != "" {
+		if epochSec, err := strconv.ParseInt(resetVal, 10, 64); err == nil && epochSec > 0 {
+			reset = time.Unix(epochSec, 0).UTC()
+		}
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.rateLimitRemaining = &val
+	f.rateLimitReset = reset
 	if val >= f.rateLimitFloor {
 		f.rateLimitLogged = false
 	} else if !f.rateLimitLogged {
 		f.rateLimitLogged = true
-		scoped.Log(ctx).Info("github rate limit floor reached, stopping read calls",
-			"remaining", val,
-			"floor", f.rateLimitFloor)
+		logRateLimitFloor(ctx, val, f.rateLimitFloor, reset)
 	}
 }
 
@@ -337,11 +357,16 @@ func (f *Forge) checkRateLimit(ctx context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.rateLimitRemaining != nil && *f.rateLimitRemaining < f.rateLimitFloor {
+		if !f.rateLimitReset.IsZero() && !f.clock().Before(f.rateLimitReset) {
+			f.rateLimitRemaining = nil
+			f.rateLimitReset = time.Time{}
+			f.rateLimitLogged = false
+			scoped.Log(ctx).Info("github rate limit reset window reached, resuming read calls")
+			return nil
+		}
 		if !f.rateLimitLogged {
 			f.rateLimitLogged = true
-			scoped.Log(ctx).Info("github rate limit floor reached, stopping read calls",
-				"remaining", *f.rateLimitRemaining,
-				"floor", f.rateLimitFloor)
+			logRateLimitFloor(ctx, *f.rateLimitRemaining, f.rateLimitFloor, f.rateLimitReset)
 		}
 		return &forge.RateLimitFloorError{
 			Remaining: *f.rateLimitRemaining,

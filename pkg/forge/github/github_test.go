@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -387,6 +388,147 @@ func TestRateLimitFloor_StopsReads(t *testing.T) {
 	if atomic.LoadInt32(&serverRequests) != 1 {
 		t.Errorf("server received %d requests; expected rate-limit floor to stop reads at 1", serverRequests)
 	}
+}
+
+func TestRateLimitFloor_ResumesAfterReset(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	reset1, reset2 := now.Add(time.Hour), now.Add(2*time.Hour)
+
+	var serverRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := serverRequests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			w.Header().Set("X-RateLimit-Remaining", "50")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset1.Unix(), 10))
+			fmt.Fprintln(w, `[]`)
+		case 2:
+			w.Header().Set("X-RateLimit-Remaining", "40")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset2.Unix(), 10))
+			fmt.Fprintln(w, `[{"number": 7, "title": "After reset 1", "head": {"ref": "ao/g/1"}, "base": {"ref": "main"}}]`)
+		default:
+			w.Header().Set("X-RateLimit-Remaining", "5000")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset2.Add(time.Hour).Unix(), 10))
+			fmt.Fprintln(w, `[{"number": 8, "title": "After reset 2", "head": {"ref": "ao/g/2"}, "base": {"ref": "main"}}]`)
+		}
+	}))
+	defer server.Close()
+
+	client := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()), WithRateLimitFloor(100), WithClock(func() time.Time { return now }))
+	ctx, repoURL := t.Context(), "https://github.com/owner/repo"
+
+	if _, err := client.ListPullRequests(ctx, repoURL, ""); err != nil {
+		t.Fatalf("initial read failed: %v", err)
+	}
+
+	// Reads before reset1 remain blocked with RateLimitFloorError.
+	now = reset1.Add(-time.Second)
+	var floorErr *forge.RateLimitFloorError
+	if _, err := client.ListPullRequests(ctx, repoURL, ""); !errors.As(err, &floorErr) || floorErr.Remaining != 50 || floorErr.Floor != 100 {
+		t.Fatalf("before reset1: err = %v; want *forge.RateLimitFloorError{50, 100}", err)
+	}
+	if got := serverRequests.Load(); got != 1 {
+		t.Fatalf("server received %d requests before reset1; want 1", got)
+	}
+
+	// Reaching reset1 clears the block and allows the next read through.
+	now = reset1
+	if prs, err := client.ListPullRequests(ctx, repoURL, ""); err != nil || len(prs) != 1 || prs[0].Number != 7 {
+		t.Fatalf("read at reset1 = (%v, %v); want PR #7", prs, err)
+	}
+
+	// Second floor hit blocks again until reset2.
+	floorErr = nil
+	if _, err := client.ListPullRequests(ctx, repoURL, ""); !errors.As(err, &floorErr) || floorErr.Remaining != 40 || floorErr.Floor != 100 {
+		t.Fatalf("before reset2: err = %v; want *forge.RateLimitFloorError{40, 100}", err)
+	}
+
+	// Advancing past reset2 resumes reads and fresh quota keeps subsequent reads open.
+	now = reset2.Add(time.Second)
+	if prs, err := client.ListPullRequests(ctx, repoURL, ""); err != nil || len(prs) != 1 || prs[0].Number != 8 {
+		t.Fatalf("read after reset2 = (%v, %v); want PR #8", prs, err)
+	}
+	if _, err := client.ListPullRequests(ctx, repoURL, ""); err != nil {
+		t.Fatalf("follow-up read with fresh quota failed: %v", err)
+	}
+	if got := serverRequests.Load(); got != 4 {
+		t.Fatalf("server received %d requests; want 4", got)
+	}
+}
+
+func TestRateLimitFloor_MissingOrMalformedResetStaysBlocked(t *testing.T) {
+	for _, tc := range []struct{ name, resetHeader string }{
+		{"missing", ""},
+		{"non-numeric", "not-a-timestamp"},
+		{"rfc3339", "2026-12-20T13:00:00Z"},
+		{"zero", "0"},
+		{"negative", "-100"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+			var serverRequests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				serverRequests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-RateLimit-Remaining", "50")
+				if tc.resetHeader != "" {
+					w.Header().Set("X-RateLimit-Reset", tc.resetHeader)
+				}
+				fmt.Fprintln(w, `[]`)
+			}))
+			defer server.Close()
+
+			client := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()), WithRateLimitFloor(100), WithClock(func() time.Time { return now }))
+			ctx, repoURL := t.Context(), "https://github.com/owner/repo"
+			if _, err := client.ListPullRequests(ctx, repoURL, ""); err != nil {
+				t.Fatalf("initial read failed: %v", err)
+			}
+
+			now = now.Add(24 * time.Hour)
+			if _, err := client.ListPullRequests(ctx, repoURL, ""); !errors.Is(err, forge.ErrRateLimitExceeded) {
+				t.Fatalf("read after 24h: err = %v; want ErrRateLimitExceeded", err)
+			}
+			if got := serverRequests.Load(); got != 1 {
+				t.Fatalf("server received %d requests; want 1", got)
+			}
+		})
+	}
+
+	t.Run("stale reset cleared when later response omits reset", func(t *testing.T) {
+		now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+		oldReset := now.Add(10 * time.Minute)
+		var serverRequests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if serverRequests.Add(1) == 1 {
+				w.Header().Set("X-RateLimit-Remaining", "500")
+				w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(oldReset.Unix(), 10))
+			} else {
+				w.Header().Set("X-RateLimit-Remaining", "50")
+			}
+			fmt.Fprintln(w, `[]`)
+		}))
+		defer server.Close()
+
+		client := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()), WithRateLimitFloor(100), WithClock(func() time.Time { return now }))
+		ctx, repoURL := t.Context(), "https://github.com/owner/repo"
+		if _, err := client.ListPullRequests(ctx, repoURL, ""); err != nil {
+			t.Fatalf("first read failed: %v", err)
+		}
+
+		// Advance past oldReset, then hit the floor without a reset header.
+		now = oldReset.Add(10 * time.Minute)
+		if _, err := client.ListPullRequests(ctx, repoURL, ""); err != nil {
+			t.Fatalf("second read failed: %v", err)
+		}
+		if _, err := client.ListPullRequests(ctx, repoURL, ""); !errors.Is(err, forge.ErrRateLimitExceeded) {
+			t.Fatalf("third read: err = %v; want ErrRateLimitExceeded", err)
+		}
+		if got := serverRequests.Load(); got != 2 {
+			t.Fatalf("server received %d requests; want 2", got)
+		}
+	})
 }
 
 func TestPushCredentials(t *testing.T) {

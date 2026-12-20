@@ -56,8 +56,9 @@ type appAuth struct {
 	tokens        map[int64]installationToken
 }
 
-// WithClock overrides the clock that [Forge] uses when signing GitHub App JWTs
-// and checking installation token expiry. By default, [Forge] uses [time.Now].
+// WithClock overrides the clock that [Forge] uses when signing GitHub App JWTs,
+// checking installation token expiry, and checking rate-limit reset times. By
+// default, [Forge] uses [time.Now].
 func WithClock(now func() time.Time) Option {
 	return func(f *Forge) { f.now = now }
 }
