@@ -191,51 +191,17 @@ func (p *PRPoller) PollRepo(ctx context.Context, repoURL string) error {
 	if err != nil {
 		return fmt.Errorf("listing pull requests for %s: %w", repoURL, err)
 	}
-
-	checkLister, hasChecks := f.(CheckRunLister)
-	var watched map[int]struct{}
-	if hasChecks {
-		p.mu.RLock()
-		watched = maps.Clone(p.watched[repoURL])
-		p.mu.RUnlock()
+	checksByPR, checkFailed, err := p.fetchWatchedCheckRuns(ctx, f, repoURL, prs)
+	if err != nil {
+		return err
 	}
-
-	type checkFetch struct {
-		checks []CheckRun
-		err    error
-	}
-	checksBySHA := make(map[string]checkFetch)
-	checkFailed := make(map[int]bool)
 
 	now := p.clock().UTC()
 	snaps := make(map[int]PRSnapshot, len(prs))
 	for _, pr := range prs {
-		var checks []CheckRun
-		if hasChecks && isWatchedOpenPR(watched, pr) {
-			res, fetched := checksBySHA[pr.HeadSHA]
-			if !fetched {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				res.checks, res.err = checkLister.ListCheckRuns(ctx, repoURL, pr.HeadSHA)
-				checksBySHA[pr.HeadSHA] = res
-				if res.err != nil {
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					scoped.Log(ctx).V(1).Info("skipping check runs during PR poll",
-						"repo", repoURL, "number", pr.Number, "sha", pr.HeadSHA, "error", res.err)
-				}
-			}
-			if res.err != nil {
-				checkFailed[pr.Number] = true
-			} else {
-				checks = res.checks
-			}
-		}
 		snaps[pr.Number] = PRSnapshot{
 			PullRequest: pr,
-			Version:     pullRequestVersion(pr, checks),
+			Version:     pullRequestVersion(pr, checksByPR[pr.Number]),
 			ObservedAt:  now,
 		}
 	}
@@ -268,6 +234,62 @@ func (p *PRPoller) PollRepo(ctx context.Context, repoURL string) error {
 		}
 	}
 	return nil
+}
+
+func (p *PRPoller) fetchWatchedCheckRuns(ctx context.Context, f Forge, repoURL string, prs []PullRequest) (map[int][]CheckRun, map[int]bool, error) {
+	checkLister, ok := f.(CheckRunLister)
+	if !ok {
+		return nil, nil, nil
+	}
+	p.mu.RLock()
+	watched := maps.Clone(p.watched[repoURL])
+	p.mu.RUnlock()
+	if len(watched) == 0 {
+		return nil, nil, nil
+	}
+
+	type checkFetch struct {
+		checks []CheckRun
+		err    error
+	}
+	checksBySHA := make(map[string]checkFetch)
+	checksByPR := make(map[int][]CheckRun)
+	checkFailed := make(map[int]bool)
+	rateLimited := false
+
+	for _, pr := range prs {
+		if !isWatchedOpenPR(watched, pr) {
+			continue
+		}
+		res, fetched := checksBySHA[pr.HeadSHA]
+		if !fetched {
+			if rateLimited {
+				checkFailed[pr.Number] = true
+				continue
+			}
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
+			res.checks, res.err = checkLister.ListCheckRuns(ctx, repoURL, pr.HeadSHA)
+			checksBySHA[pr.HeadSHA] = res
+			if res.err != nil {
+				if ctx.Err() != nil {
+					return nil, nil, ctx.Err()
+				}
+				if errors.Is(res.err, ErrRateLimitExceeded) {
+					rateLimited = true
+				}
+				scoped.Log(ctx).V(1).Info("skipping check runs during PR poll",
+					"repo", repoURL, "number", pr.Number, "sha", pr.HeadSHA, "error", res.err)
+			}
+		}
+		if res.err != nil {
+			checkFailed[pr.Number] = true
+		} else {
+			checksByPR[pr.Number] = res.checks
+		}
+	}
+	return checksByPR, checkFailed, nil
 }
 
 // PollOnce refreshes all currently watched repositories once.

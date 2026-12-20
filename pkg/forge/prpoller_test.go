@@ -398,4 +398,24 @@ func TestPRPoller_CheckRuns(t *testing.T) {
 	if !slices.Equal(woke, []int{2}) {
 		t.Errorf("woke after transient check error = %v, want [2] only", woke)
 	}
+
+	// Rate-limit floor stops remaining check-run fetches in the sweep and preserves caches.
+	poller.Watch(repoURL, 2)
+	fake.SetPullRequestChecks(repoURL, 2, []CheckRun{{Name: "unit", Status: "completed", Conclusion: "success"}})
+	poll("watch PR #2")
+	snap2, _ := poller.Get(repoURL, 2)
+
+	fake.SetListCheckRunsError(&RateLimitFloorError{Remaining: 50, Floor: 100})
+	if shas := poll("rate limit floor"); len(shas) != 1 {
+		t.Fatalf("rate-limited sweep fetched %d SHAs (%v), want 1", len(shas), shas)
+	}
+	if len(woke) != 0 {
+		t.Errorf("woke after rate limit floor = %v, want none", woke)
+	}
+	if got1, _ := poller.Get(repoURL, 1); got1.Version != snapAnn.Version {
+		t.Errorf("PR #1 version changed on rate limit: %q -> %q", snapAnn.Version, got1.Version)
+	}
+	if got2, _ := poller.Get(repoURL, 2); got2.Version != snap2.Version {
+		t.Errorf("PR #2 version changed on rate limit: %q -> %q", snap2.Version, got2.Version)
+	}
 }

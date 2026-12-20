@@ -140,18 +140,25 @@ func (f *Forge) GetPullRequest(ctx context.Context, repoURL string, number int) 
 	if ghPR.Head.SHA != "" {
 		ghChecks, err := f.fetchCheckRuns(ctx, repoURL, base, ghPR.Head.SHA)
 		if err != nil {
-			return nil, err
-		}
-		for _, cr := range ghChecks {
-			check := checkRunFromGitHub(cr)
-			if cr.Output.AnnotationsCount > 0 && cr.ID > 0 {
-				annotations, err := f.fetchCheckRunAnnotations(ctx, repoURL, base, number, cr.ID)
-				if err != nil {
-					return nil, err
-				}
-				check.Annotations = annotations
+			var statusErr *httpStatusError
+			if errors.As(err, &statusErr) && (statusErr.statusCode == http.StatusForbidden || statusErr.statusCode == http.StatusNotFound) {
+				scoped.Log(ctx).V(1).Info("skipping pull request check runs",
+					"repo", repoURL, "number", number, "status", statusErr.statusCode)
+			} else {
+				return nil, err
 			}
-			details.Checks = append(details.Checks, check)
+		} else {
+			for _, cr := range ghChecks {
+				check := checkRunFromGitHub(cr)
+				if cr.Output.AnnotationsCount > 0 && cr.ID > 0 {
+					annotations, err := f.fetchCheckRunAnnotations(ctx, repoURL, base, number, cr.ID)
+					if err != nil {
+						return nil, err
+					}
+					check.Annotations = annotations
+				}
+				details.Checks = append(details.Checks, check)
+			}
 		}
 	}
 
@@ -184,12 +191,6 @@ func (f *Forge) fetchCheckRuns(ctx context.Context, repoURL, base, commitSHA str
 	var ghChecks githubCheckRunsResponse
 	checksURL := fmt.Sprintf("%s/commits/%s/check-runs?per_page=100", base, url.PathEscape(commitSHA))
 	if err := f.getJSON(ctx, repoURL, checksURL, &ghChecks); err != nil {
-		var statusErr *httpStatusError
-		if errors.As(err, &statusErr) && (statusErr.statusCode == http.StatusForbidden || statusErr.statusCode == http.StatusNotFound) {
-			scoped.Log(ctx).V(1).Info("skipping commit check runs",
-				"repo", repoURL, "sha", commitSHA, "status", statusErr.statusCode)
-			return nil, nil
-		}
 		return nil, err
 	}
 	return ghChecks.CheckRuns, nil

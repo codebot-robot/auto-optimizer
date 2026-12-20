@@ -15,6 +15,7 @@
 package github
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -353,13 +354,21 @@ func TestListCheckRuns(t *testing.T) {
 		t.Errorf("ListCheckRuns made %d annotation requests, want 0", annotationRequests.Load())
 	}
 
-	for _, sha := range []string{"", "forbidden", "missing"} {
-		checks, err := client.ListCheckRuns(t.Context(), "https://github.com/testowner/testrepo", sha)
-		if err != nil || len(checks) != 0 {
-			t.Errorf("ListCheckRuns(%q) = (%+v, %v), want empty slice and nil error", sha, checks, err)
-		}
+	if checks, err := client.ListCheckRuns(t.Context(), "https://github.com/testowner/testrepo", ""); err != nil || len(checks) != 0 {
+		t.Errorf("ListCheckRuns(\"\") = (%+v, %v), want empty slice and nil error", checks, err)
 	}
-	if _, err := client.ListCheckRuns(t.Context(), "https://github.com/testowner/testrepo", "servererr"); err == nil {
-		t.Error("ListCheckRuns(servererr) succeeded, want error")
+	for _, tc := range []struct {
+		sha  string
+		want int
+	}{
+		{sha: "forbidden", want: http.StatusForbidden},
+		{sha: "missing", want: http.StatusNotFound},
+		{sha: "servererr", want: http.StatusInternalServerError},
+	} {
+		_, err := client.ListCheckRuns(t.Context(), "https://github.com/testowner/testrepo", tc.sha)
+		var statusErr *httpStatusError
+		if !errors.As(err, &statusErr) || statusErr.statusCode != tc.want {
+			t.Errorf("ListCheckRuns(%q) err = %v, want HTTP %d", tc.sha, err, tc.want)
+		}
 	}
 }
