@@ -12,7 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package goals finds, parses, and validates goal definitions from Markdown files.
+// Package goals loads, parses, and validates repository goal definitions from
+// Markdown files.
+//
+// Each goal file holds Markdown instructions for the agent and may begin with
+// optional YAML front matter delimited by "---" lines.
+// Front matter configures machine-readable settings such as metric commands,
+// verification commands, budgets, and schedules.
 package goals
 
 import (
@@ -30,31 +36,76 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// Kind identifies whether a goal is a metric goal or a judged goal.
+// Kind identifies whether a goal uses automated metric measurements or
+// maintainer judgment.
 type Kind string
 
 const (
-	// KindMetric indicates a goal with a metric command that is re-measured.
+	// KindMetric marks a goal that defines a [Metric] section for automated
+	// benchmark measurement.
 	KindMetric Kind = "metric"
-	// KindJudged indicates a goal evaluated by maintainer judgement without a metric command.
+
+	// KindJudged marks a goal without a [Metric] section.
+	// Maintainers evaluate pull requests for judged goals without automated
+	// metric scoring.
 	KindJudged Kind = "judged"
 )
 
-// Goal represents a parsed and validated goal definition.
+// Goal holds a parsed and validated goal definition from a Markdown file.
 type Goal struct {
-	Name           string   `json:"name"`
-	Body           string   `json:"body"`
-	Hash           string   `json:"hash"`
-	Metric         *Metric  `json:"metric,omitempty"`
-	Verify         string   `json:"verify,omitempty"`
-	Budget         *Budget  `json:"budget,omitempty"`
-	Schedule       string   `json:"schedule,omitempty"`
-	Agents         []string `json:"agents,omitempty"`
-	Eternal        bool     `json:"eternal,omitempty"`
-	AllowGoalEdits bool     `json:"allowGoalEdits,omitempty"`
+	// Name uniquely identifies the goal within a repository.
+	// [LoadDir] derives Name from the Markdown filename by stripping the .md
+	// suffix.
+	// [Parse] validates that Name is safe for use in a git branch name.
+	Name string `json:"name"`
+
+	// Body holds the Markdown instructions that follow any optional YAML front
+	// matter.
+	// The control plane passes Body to the coding agent as the goal prompt.
+	Body string `json:"body"`
+
+	// Hash holds the hex-encoded SHA-256 digest of the raw goal file bytes.
+	// The scheduler compares Hash against previous runs to detect goal edits.
+	Hash string `json:"hash"`
+
+	// Metric defines benchmark parameters for a [KindMetric] goal.
+	// Metric is nil for [KindJudged] goals.
+	Metric *Metric `json:"metric,omitempty"`
+
+	// Verify holds an optional shell command that checks candidate changes in
+	// the sandbox.
+	// The harness runs this command before pushing or opening or updating a pull
+	// request and requires exit status 0.
+	Verify string `json:"verify,omitempty"`
+
+	// Budget specifies optional duration and cost limits for a run of this goal.
+	Budget *Budget `json:"budget,omitempty"`
+
+	// Schedule controls when the scheduler starts runs for the goal.
+	// Valid values are "daily", "weekly", "on-change", and "manual".
+	// [Parse] defaults Schedule to "on-change" when front matter omits it.
+	Schedule string `json:"schedule,omitempty"`
+
+	// Agents holds an optional allowlist of agent personalities for the goal.
+	// An empty slice allows any configured agent personality.
+	Agents []string `json:"agents,omitempty"`
+
+	// Eternal runs the goal continuously without a finite run deadline or turn
+	// cap.
+	// Eternal mode applies to both metric and judged goals and rotates sessions
+	// as they age.
+	// The scheduler starts a new run whenever an eternal goal has no active run.
+	Eternal bool `json:"eternal,omitempty"`
+
+	// AllowGoalEdits permits candidate commits to create, modify, or delete
+	// other top-level .goals/*.md files.
+	// The harness still rejects changes to the running goal's own file under
+	// .goals/.
+	AllowGoalEdits bool `json:"allowGoalEdits,omitempty"`
 }
 
-// Kind returns KindMetric if the goal has a Metric section, or KindJudged otherwise.
+// Kind returns [KindMetric] when g defines a [Metric] section and [KindJudged]
+// otherwise.
 func (g *Goal) Kind() Kind {
 	if g.Metric != nil {
 		return KindMetric
@@ -62,20 +113,51 @@ func (g *Goal) Kind() Kind {
 	return KindJudged
 }
 
-// Metric defines benchmark measurement parameters for a metric goal.
+// Metric configures benchmark measurement parameters for a [KindMetric] goal.
 type Metric struct {
-	Command        string `json:"command"`
-	Direction      string `json:"direction"`
-	Unit           string `json:"unit,omitempty"`
+	// Command holds the shell command that measures the metric from the
+	// repository root.
+	// The metric protocol parses the last non-empty stdout line as a bare
+	// number, a number with a unit, or JSON.
+	// [Parse] rejects a metric section whose Command is empty or whitespace.
+	Command string `json:"command"`
+
+	// Direction indicates whether smaller or larger metric values are better.
+	// [Parse] requires Direction to be "lower" or "higher".
+	Direction string `json:"direction"`
+
+	// Unit holds an optional display label for metric measurements such as
+	// "ns/op" or "ms".
+	Unit string `json:"unit,omitempty"`
+
+	// MinImprovement specifies an optional minimum change required for a
+	// candidate to beat the baseline.
+	// [Parse] accepts a finite number for an absolute threshold or a finite
+	// number with a "%" suffix for a relative percentage.
+	// An empty value accepts any improvement in [Metric.Direction].
 	MinImprovement string `json:"minImprovement,omitempty"`
-	Runs           int    `json:"runs,omitempty"`
-	Timeout        string `json:"timeout,omitempty"`
+
+	// Runs specifies how many times a metric measurement repeats the command so
+	// callers can take the median.
+	// [Parse] defaults Runs to 1 when omitted and rejects values less than 1.
+	Runs int `json:"runs,omitempty"`
+
+	// Timeout specifies an optional maximum duration for one metric command
+	// execution, such as "10m".
+	Timeout string `json:"timeout,omitempty"`
 }
 
-// Budget defines resource and time limits for a goal run.
+// Budget holds configured duration and cost limits for a goal run.
 type Budget struct {
-	MaxDuration string  `json:"maxDuration,omitempty"`
-	MaxCostUSD  float64 `json:"maxCostUSD,omitempty"`
+	// MaxDuration specifies an optional Go duration string, such as "2h", that
+	// sets the deadline for a non-eternal run.
+	// The scheduler parses MaxDuration when creating a run and falls back to the
+	// default run duration when it is empty.
+	MaxDuration string `json:"maxDuration,omitempty"`
+
+	// MaxCostUSD records an optional spending limit for a run in US dollars.
+	// A zero value leaves the cost limit unset.
+	MaxCostUSD float64 `json:"maxCostUSD,omitempty"`
 }
 
 type rawGoal struct {
@@ -102,9 +184,13 @@ type rawBudget struct {
 	MaxCostUSD  *float64 `json:"maxCostUSD"`
 }
 
-// Parse takes the goal name (the file name without .md) and file contents,
-// parses optional YAML front matter, computes SHA-256 content hash, validates all fields,
-// and returns the Goal.
+// Parse parses and validates a goal definition from raw Markdown file bytes.
+// The name argument must be safe in a git branch name and may contain only
+// lowercase ASCII letters, digits, hyphens, underscores, and dots.
+// Parse computes the SHA-256 hash of data and extracts any optional YAML front
+// matter delimited by "---" lines.
+// It rejects unknown front matter fields, applies default values, and
+// validates the resulting [Goal].
 func Parse(name string, data []byte) (*Goal, error) {
 	if !isSafeGoalName(name) {
 		return nil, fmt.Errorf("goals: invalid goal name %q: must be safe in a branch name (lower-case letters, digits, '-', '_', '.')", name)
@@ -195,8 +281,12 @@ func Parse(name string, data []byte) (*Goal, error) {
 	return g, nil
 }
 
-// LoadDir reads every *.md file in a directory and returns goals sorted by name.
-// Non-Markdown files and directories are ignored.
+// LoadDir reads every top-level .md file in dir from fsys and parses each one
+// with [Parse].
+// An empty dir defaults to ".".
+// LoadDir ignores subdirectories and files without the .md suffix.
+// It derives each goal name by stripping .md from the filename and returns the
+// parsed goals sorted by [Goal.Name] in ascending order.
 func LoadDir(fsys fs.FS, dir string) ([]*Goal, error) {
 	if dir == "" {
 		dir = "."
