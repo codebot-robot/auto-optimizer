@@ -639,6 +639,7 @@ if has_component "ao"; then
       --name "${KIND_CLUSTER_NAME}"
 
     echo "Deploying auto-optimizer manifests with ap deploy..."
+    kubectl delete job ao-spiffe-credentials -n ao-system --ignore-not-found
     # Do not wait for workloads here; ao is patched with --insecure-no-auth and configured below before waiting for rollout.
     (cd "${REPO_ROOT}" && "${REPO_ROOT}/.build/bin/ap" deploy --skip-push --wait=false)
 
@@ -700,6 +701,7 @@ EOF
     (cd "${REPO_ROOT}" && "${REPO_ROOT}/.build/bin/ap" build --push)
 
     echo "Deploying auto-optimizer with ap deploy (pushing to ${IMAGE_PREFIX})..."
+    kubectl delete job ao-spiffe-credentials -n ao-system --ignore-not-found
     # Do not wait for workloads here; ao is configured below before waiting for rollout.
     (cd "${REPO_ROOT}" && "${REPO_ROOT}/.build/bin/ap" deploy --wait=false)
 
@@ -723,6 +725,9 @@ EOF
     SANDBOX_EGRESS_HOSTS="${SANDBOX_EGRESS_HOSTS:-}"
     AO_WORKSPACE_STORAGE_CLASS="${AO_WORKSPACE_STORAGE_CLASS:-}"
     AO_WORKSPACE_SIZE="${AO_WORKSPACE_SIZE:-}"
+    AO_SPIFFE_CERT_FILE="${AO_SPIFFE_CERT_FILE:-/var/run/secrets/spiffe/svid/svid.pem}"
+    AO_SPIFFE_KEY_FILE="${AO_SPIFFE_KEY_FILE:-/var/run/secrets/spiffe/svid/svid_key.pem}"
+    AO_SPIFFE_BUNDLE_FILE="${AO_SPIFFE_BUNDLE_FILE:-/var/run/secrets/spiffe/bundle/bundle.pem}"
 
     if [[ -n "${OPENAI_MODEL:-}" || -n "${SANDBOX_IMAGE:-}" || -n "${VERTEX_PROJECT:-}" || -n "${VERTEX_LOCATION:-}" || -n "${SANDBOXD_IMAGE:-}" || -n "${AO_REPOS:-}" || -n "${AO_PUBLIC_URL:-}" || -n "${AO_PR_PUBLIC_URL:-}" || -n "${AO_GITHUB_ALLOWED_USERS:-}" || -n "${AO_MAX_TURNS:-}" || -n "${AO_GIT_AUTHOR:-}" || -n "${PORTAL_CONTROLLER_ADDR:-}" || -n "${AO_WORKSPACE_STORAGE_CLASS:-}" || -n "${AO_WORKSPACE_SIZE:-}" ]]; then
       echo "Configuring ao-config ConfigMap (OPENAI_MODEL=${OPENAI_MODEL:-}, SANDBOX_IMAGE=${SANDBOX_IMAGE:-}, SANDBOXD_IMAGE=${SANDBOXD_IMAGE:-}, VERTEX_PROJECT=${VERTEX_PROJECT:-}, VERTEX_LOCATION=${VERTEX_LOCATION:-}, AO_REPOS=${AO_REPOS}, AO_PUBLIC_URL=${AO_PUBLIC_URL}, AO_PR_PUBLIC_URL=${AO_PR_PUBLIC_URL}, AO_GITHUB_ALLOWED_USERS=${AO_GITHUB_ALLOWED_USERS}, AO_MAX_TURNS=${AO_MAX_TURNS}, AO_GIT_AUTHOR=${AO_GIT_AUTHOR}, AO_WORKSPACE_STORAGE_CLASS=${AO_WORKSPACE_STORAGE_CLASS}, AO_WORKSPACE_SIZE=${AO_WORKSPACE_SIZE})..."
@@ -735,6 +740,9 @@ metadata:
 data:
   AO_LISTEN: "0.0.0.0:8081"
   AO_HTTP: "0.0.0.0:8080"
+  AO_SPIFFE_CERT_FILE: "${AO_SPIFFE_CERT_FILE}"
+  AO_SPIFFE_KEY_FILE: "${AO_SPIFFE_KEY_FILE}"
+  AO_SPIFFE_BUNDLE_FILE: "${AO_SPIFFE_BUNDLE_FILE}"
   SANDBOX_NAMESPACE: "ao-sandboxes"
   OPENAI_MODEL: "${OPENAI_MODEL:-}"
   SANDBOX_IMAGE: "${SANDBOX_IMAGE:-}"
@@ -765,6 +773,9 @@ EOF
     crd/sessions.auto-optimizer.labs.gke.io \
     crd/sessionmessages.auto-optimizer.labs.gke.io \
     --timeout=60s
+
+  echo "Waiting for SPIFFE credentials job in ao-system..."
+  kubectl wait --for=condition=complete job/ao-spiffe-credentials -n ao-system --timeout=120s
 
   if [[ "${IS_KIND}" != "true" ]] && ! kubectl get secret ao-web-auth -n ao-system >/dev/null 2>&1; then
     echo "WARNING: Secret 'ao-web-auth' was not found in namespace ao-system."
