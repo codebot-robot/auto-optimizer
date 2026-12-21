@@ -18,18 +18,31 @@ import "sync/atomic"
 
 type Nested struct{ Label string }
 
+func (n *Nested) SetLabel(s string) { n.Label = s }
+func (n Nested) GetLabel() string   { return n.Label }
+
+type Embedded struct{ Tag string }
+
+func (e *Embedded) SetTag(s string) { e.Tag = s }
+
 // PodInfo is immutable after creation.
 // +immutable
 type PodInfo struct { // want PodInfo:"immutable"
-	Name   string
-	IP     string
-	Count  int
-	Nested Nested
+	Embedded
+	Name      string
+	IP        string
+	Count     int
+	Nested    Nested
+	NestedPtr *Nested
+	Arr       [2]Nested
 }
 
 type Holder struct{ Info *PodInfo }
 type Wrapper struct{ PodInfo }
 type Mutable struct{ Name string }
+
+// +immutable
+type MutableAlias = Mutable
 
 var (
 	sink    *PodInfo
@@ -189,9 +202,26 @@ func rejectedExternal(p *PodInfo, v PodInfo, h *Holder, w *Wrapper) {
 	valSink.Name = "bad"   // want "cannot mutate immutable struct PodInfo"
 }
 
-func rejectedAddressOfField(p *PodInfo) {
+func rejectedAddressOfField(p *PodInfo, w *Wrapper) {
 	_ = &p.Name         // want "cannot take address of field of immutable struct PodInfo"
 	_ = &p.Nested.Label // want "cannot take address of field of immutable struct PodInfo"
+	_ = p.Nested.GetLabel()
+	p.NestedPtr.SetLabel("ok")
+	_ = p.ReadName()
+	_ = w.ReadName()
+
+	p.Nested.SetLabel("bad") // want "cannot take address of field of immutable struct PodInfo"
+	p.Arr[0].SetLabel("bad") // want "cannot take address of field of immutable struct PodInfo"
+	p.SetTag("bad")          // want "cannot take address of field of immutable struct PodInfo"
+	w.SetTag("bad")          // want "cannot take address of field of immutable struct PodInfo"
+	_ = p.Nested.SetLabel    // want "cannot take address of field of immutable struct PodInfo"
+	s := p.Arr[:]            // want "cannot slice array field of immutable struct PodInfo"
+	s[0].Label = "bad"
+
 	local := &PodInfo{}
-	_ = &local.Name // want "cannot take address of field of immutable struct PodInfo"
+	_ = &local.Name             // want "cannot take address of field of immutable struct PodInfo"
+	fn := local.Nested.SetLabel // want "cannot take address of field of immutable struct PodInfo"
+	_ = fn
+	local.SetTag("bad") // want "cannot take address of field of immutable struct PodInfo"
+	_ = local.Arr[:]    // want "cannot slice array field of immutable struct PodInfo"
 }

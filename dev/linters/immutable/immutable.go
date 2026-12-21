@@ -103,7 +103,7 @@ func exportImmutableTypes(pass *analysis.Pass, insp *inspector.Inspector) {
 			if !hasImmutableMarker(ts.Doc) && (len(decl.Specs) != 1 || !hasImmutableMarker(decl.Doc)) {
 				continue
 			}
-			if tn, ok := pass.TypesInfo.Defs[ts.Name].(*types.TypeName); ok {
+			if tn, ok := pass.TypesInfo.Defs[ts.Name].(*types.TypeName); ok && !tn.IsAlias() {
 				if _, isStruct := tn.Type().Underlying().(*types.Struct); isStruct {
 					pass.ExportObjectFact(tn, &immutableFact{})
 				}
@@ -368,9 +368,35 @@ func (f *funcChecker) walkExpr(root ast.Expr, report bool) {
 			}
 			return false
 		case *ast.SelectorExpr:
-			if sel := f.pass.TypesInfo.Selections[e]; sel != nil && sel.Kind() == types.FieldVal {
-				f.walkFieldReadBase(e.X, report)
-				return false
+			if sel := f.pass.TypesInfo.Selections[e]; sel != nil {
+				if sel.Kind() == types.FieldVal {
+					f.walkFieldReadBase(e.X, report)
+					return false
+				}
+				if sel.Kind() == types.MethodVal {
+					if named := f.implicitFieldAddrTarget(e, sel); named != nil {
+						if report {
+							f.pass.Reportf(e.Pos(), "cannot take address of field of immutable struct %s", named.Obj().Name())
+						}
+						f.walkLHSExprs(e.X, report)
+						return false
+					}
+				}
+			}
+		case *ast.SliceExpr:
+			if t := f.pass.TypesInfo.TypeOf(e.X); t != nil {
+				if _, isArr := t.Underlying().(*types.Array); isArr {
+					if named, _ := f.immutableFieldTarget(e.X); named != nil {
+						if report {
+							f.pass.Reportf(e.Pos(), "cannot slice array field of immutable struct %s", named.Obj().Name())
+						}
+						f.walkLHSExprs(e.X, report)
+						f.walkExpr(e.Low, report)
+						f.walkExpr(e.High, report)
+						f.walkExpr(e.Max, report)
+						return false
+					}
+				}
 			}
 		case *ast.UnaryExpr:
 			if e.Op == token.AND {
@@ -441,6 +467,45 @@ func (f *funcChecker) walkLHSExprs(e ast.Expr, report bool) {
 	default:
 		f.walkExpr(e, report)
 	}
+}
+
+func (f *funcChecker) implicitFieldAddrTarget(e *ast.SelectorExpr, sel *types.Selection) *types.Named {
+	fn, ok := sel.Obj().(*types.Func)
+	if !ok {
+		return nil
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Recv() == nil {
+		return nil
+	}
+	if _, isPtr := types.Unalias(sig.Recv().Type()).(*types.Pointer); !isPtr {
+		return nil
+	}
+
+	cur := sel.Recv()
+	var target *types.Named
+	if _, isPtr := types.Unalias(cur).(*types.Pointer); !isPtr {
+		target, _ = f.immutableFieldTarget(e.X)
+	}
+
+	idx := sel.Index()
+	for _, fieldIdx := range idx[:len(idx)-1] {
+		if target == nil {
+			target = immutableStructOrPtr(f.pass, cur)
+		}
+		if ptr, ok := types.Unalias(cur).(*types.Pointer); ok {
+			cur = ptr.Elem()
+		}
+		st, ok := cur.Underlying().(*types.Struct)
+		if !ok {
+			return nil
+		}
+		cur = st.Field(fieldIdx).Type()
+		if _, isPtr := types.Unalias(cur).(*types.Pointer); isPtr {
+			target = nil
+		}
+	}
+	return target
 }
 
 func (f *funcChecker) immutableWriteTarget(lhs ast.Expr) (*types.Named, ast.Expr) {
