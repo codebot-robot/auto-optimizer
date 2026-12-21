@@ -1415,8 +1415,13 @@ func (s *Session) SnapshotFS(ctx context.Context, sb *Sandbox) error {
 	return nil
 }
 
-// CreateSandbox creates a Sandbox resource for the session using topology B
-// (an init container copies sandboxd into a shared volume, and the worker container runs it with tini as PID 1).
+// CreateSandbox creates a Kubernetes Sandbox resource for session and tracks
+// the returned [Sandbox] in h's [SandboxClient]. It applies any
+// [CreateSandboxOptions] configured on session's [SandboxOwner] and falls back
+// to session's sandbox name when the option name is empty. Like
+// [Harness.CreateSandboxWithOptions], it defaults a zero ShutdownTime to
+// [SandboxInactivityTimeout] from creation time and requires non-empty
+// ControlPlaneNamespace and SigningKey in [RunOptions].
 func (h *Harness) CreateSandbox(ctx context.Context, session *Session) (*Sandbox, error) {
 	return h.createSandboxResource(ctx, session.sandboxID, session)
 }
@@ -1459,8 +1464,13 @@ type CreateSandboxOptions struct {
 	ExtendLifecycle bool
 }
 
-// CreateSandboxWithOptions creates a Sandbox resource with the specified options using topology B.
-// When opts.ShutdownTime is zero, the default inactivity timeout (SandboxInactivityTimeout) is used.
+// CreateSandboxWithOptions creates a Kubernetes Sandbox resource in h's
+// configured namespace using opts and tracks the returned [Sandbox] in h's
+// [SandboxClient]. When opts.ShutdownTime is zero, it sets the shutdown
+// deadline to [SandboxInactivityTimeout] from creation time. If a Sandbox with
+// the same name is terminating, it waits until deletion completes or ctx ends
+// before retrying creation. It requires non-empty ControlPlaneNamespace and
+// SigningKey in [RunOptions].
 func (h *Harness) CreateSandboxWithOptions(ctx context.Context, opts CreateSandboxOptions) (*Sandbox, error) {
 	id := types.NamespacedName{
 		Namespace: h.opts.Namespace,
@@ -1469,8 +1479,10 @@ func (h *Harness) CreateSandboxWithOptions(ctx context.Context, opts CreateSandb
 	return h.createSandboxResourceWithMetadata(ctx, id, opts)
 }
 
-// StartSandbox creates a Sandbox resource with the specified name and waits for it to become ready.
-// If waiting for readiness fails, the created sandbox is deleted and an error is returned.
+// StartSandbox creates a Kubernetes Sandbox resource named sandboxName via
+// [Harness.CreateSandboxWithOptions] and waits for readiness via
+// [Sandbox.WaitForReady]. If waiting fails, it deletes the created sandbox
+// even when ctx is canceled and returns the readiness error.
 func (h *Harness) StartSandbox(ctx context.Context, sandboxName string) (*Sandbox, error) {
 	sb, err := h.CreateSandboxWithOptions(ctx, CreateSandboxOptions{Name: sandboxName})
 	if err != nil {
@@ -1487,7 +1499,8 @@ func (h *Harness) StartSandbox(ctx context.Context, sandboxName string) (*Sandbo
 	return sb, nil
 }
 
-// DeleteSandbox deletes the specified sandbox.
+// DeleteSandbox deletes sb through h's [SandboxClient]. It returns nil without
+// acting when h has no [SandboxClient].
 func (h *Harness) DeleteSandbox(ctx context.Context, sb *Sandbox) error {
 	if h.sandboxClient == nil {
 		return nil
@@ -1495,12 +1508,12 @@ func (h *Harness) DeleteSandbox(ctx context.Context, sb *Sandbox) error {
 	return h.sandboxClient.DeleteSandbox(ctx, sb)
 }
 
-// SandboxClient returns the harness's underlying SandboxClient.
+// SandboxClient returns the [SandboxClient] configured on h.
 func (h *Harness) SandboxClient() *SandboxClient {
 	return h.sandboxClient
 }
 
-// Namespace returns the Kubernetes namespace configured for sandboxes in RunOptions.
+// Namespace returns the Kubernetes namespace from h's [RunOptions].
 func (h *Harness) Namespace() string {
 	return h.opts.Namespace
 }
@@ -2090,8 +2103,9 @@ func (b *TurnBudget) Used() int {
 	return b.used
 }
 
-// Harness wires the LLM, the tool registry, and the sandbox client together
-// into an agentic loop.
+// Harness coordinates an [llm.ChatClient], a [tools.Registry], and a
+// [SandboxClient] to run agentic conversation turns inside Kubernetes
+// sandboxes.
 type Harness struct {
 	// llmClient is the client we use to talk to the llm.
 	llmClient llm.ChatClient
@@ -2119,26 +2133,31 @@ type Harness struct {
 	messageSource MessageSource
 }
 
-// MessageSource delivers pending messages to a session before each model call.
+// MessageSource delivers pending messages to session before each LLM call in
+// [Harness.RunTurn] and [Harness.ContinueTurn]. Returning a non-nil error
+// aborts the turn before the next LLM call.
 type MessageSource func(ctx context.Context, session *Session) error
 
-// SetSandboxOverride allows setting a custom tools.Sandbox implementation
-// (e.g. for testing without a Kubernetes cluster or network).
+// SetSandboxOverride configures sb as a substitute [tools.Sandbox] for tool
+// execution instead of provisioning a Kubernetes sandbox. Tests use it to run
+// turns without a Kubernetes cluster. Passing nil clears the override.
 func (h *Harness) SetSandboxOverride(sb tools.Sandbox) {
 	h.sandboxOverride = sb
 }
 
-// LLMClient returns the LLM client configured on the harness.
+// LLMClient returns the [llm.ChatClient] configured on h.
 func (h *Harness) LLMClient() llm.ChatClient {
 	return h.llmClient
 }
 
-// RunOptions returns the options used to construct the harness.
+// RunOptions returns the [RunOptions] configured on h.
 func (h *Harness) RunOptions() RunOptions {
 	return h.opts
 }
 
-// WithMaxTurns returns a shallow copy of the harness with MaxTurns set.
+// WithMaxTurns returns a shallow copy of h with [RunOptions.MaxTurns] set to
+// maxTurns. It clears any shared [TurnBudget] on the copy so each turn call
+// enforces maxTurns directly.
 func (h *Harness) WithMaxTurns(maxTurns int) *Harness {
 	c := *h
 	c.opts.MaxTurns = maxTurns
@@ -2146,14 +2165,18 @@ func (h *Harness) WithMaxTurns(maxTurns int) *Harness {
 	return &c
 }
 
-// WithModel returns a shallow copy of the harness with ModelName set.
+// WithModel returns a shallow copy of h with [RunOptions.ModelName] set to
+// model.
 func (h *Harness) WithModel(model string) *Harness {
 	c := *h
 	c.opts.ModelName = model
 	return &c
 }
 
-// WithTurnBudget returns a shallow copy of the harness with the given turn budget.
+// WithTurnBudget returns a shallow copy of h configured with budget. When
+// budget is non-nil, it also sets [RunOptions.MaxTurns] on the copy to
+// budget.MaxTurns(). Passing nil clears the shared budget and leaves
+// [RunOptions.MaxTurns] unchanged.
 func (h *Harness) WithTurnBudget(budget *TurnBudget) *Harness {
 	c := *h
 	c.turnBudget = budget
@@ -2163,21 +2186,26 @@ func (h *Harness) WithTurnBudget(budget *TurnBudget) *Harness {
 	return &c
 }
 
-// TurnBudget returns the turn budget configured on the harness, or nil.
+// TurnBudget returns the shared [TurnBudget] configured on h, or nil when h has
+// no shared budget.
 func (h *Harness) TurnBudget() *TurnBudget {
 	return h.turnBudget
 }
 
-// WithExtraTools returns a shallow copy of the harness with the given run-scoped
-// tools. Run-scoped tools run in the control plane, do not require sandbox
-// access, and must not touch the sandbox.
+// WithExtraTools returns a shallow copy of h that replaces any previous extra
+// tools with a clone of extra. During tool execution, extra tools take
+// precedence over tools with the same name in h's [tools.Registry]. Extra tools
+// do not provision a sandbox on demand. When invoked, they receive h's sandbox
+// override or the session's active sandbox, or nil when neither is set.
 func (h *Harness) WithExtraTools(extra ...tools.Tool) *Harness {
 	c := *h
 	c.extraTools = slices.Clone(extra)
 	return &c
 }
 
-// WithMessageSource returns a shallow copy of the harness with the given message source.
+// WithMessageSource returns a shallow copy of h configured with source to
+// deliver pending messages before each LLM call. Passing nil disables message
+// delivery.
 func (h *Harness) WithMessageSource(source MessageSource) *Harness {
 	c := *h
 	c.messageSource = source
@@ -2215,8 +2243,10 @@ func (h *Harness) findExtraTool(name string) tools.Tool {
 	return nil
 }
 
-// GetOrAttachSandbox returns an existing tracked Sandbox or creates a handle
-// to an existing sandbox in Kubernetes.
+// GetOrAttachSandbox returns the tracked [Sandbox] named sandboxName in h's
+// configured namespace, or creates and tracks a local handle for an existing
+// Kubernetes Sandbox resource without calling Kubernetes. It returns nil when
+// h has no [SandboxClient].
 func (h *Harness) GetOrAttachSandbox(sandboxName string) *Sandbox {
 	if h.sandboxClient == nil {
 		return nil
@@ -2242,16 +2272,17 @@ func (h *Harness) GetOrAttachSandbox(sandboxName string) *Sandbox {
 	return sb
 }
 
-// ReleaseSandbox releases the local handle to a sandbox without deleting
-// the underlying Sandbox resource in Kubernetes.
+// ReleaseSandbox closes sb's local connection and untracks it from h's
+// [SandboxClient] without deleting the Kubernetes Sandbox resource. It does
+// nothing when h, its [SandboxClient], or sb is nil.
 func (h *Harness) ReleaseSandbox(sb *Sandbox) {
 	if h != nil && h.sandboxClient != nil {
 		h.sandboxClient.ReleaseSandbox(sb)
 	}
 }
 
-// TrackedSandboxesCount returns the number of active sandboxes tracked by the sandbox client.
-// It exists for tests and metrics.
+// TrackedSandboxesCount returns the number of [Sandbox] handles that h's
+// [SandboxClient] currently tracks, or 0 when h or its [SandboxClient] is nil.
 func (h *Harness) TrackedSandboxesCount() int {
 	if h == nil || h.sandboxClient == nil {
 		return 0
@@ -2259,7 +2290,8 @@ func (h *Harness) TrackedSandboxesCount() int {
 	return h.sandboxClient.TrackedSandboxesCount()
 }
 
-// NewHarness constructs a Harness.
+// NewHarness returns a [Harness] configured with llmClient, sandboxClient,
+// toolsRegistry, and opts.
 func NewHarness(llmClient llm.ChatClient, sandboxClient *SandboxClient, toolsRegistry *tools.Registry, opts RunOptions) *Harness {
 	return &Harness{
 		llmClient:     llmClient,
@@ -2269,9 +2301,11 @@ func NewHarness(llmClient llm.ChatClient, sandboxClient *SandboxClient, toolsReg
 	}
 }
 
-// NewSession creates a new Session named sessionName and persists its
-// metadata to the session store. If metadata.CreatedAt is zero, it is set to
-// the current time.
+// NewSession validates sessionName with [ValidateSessionName], persists a new
+// session and metadata to sessionStore, and returns the initialized [Session].
+// When metadata.CreatedAt is zero, it sets CreatedAt to the current time before
+// persisting. The returned session starts with a standalone [SandboxOwner]
+// targeting a sandbox named sessionName in h's configured namespace.
 func (h *Harness) NewSession(ctx context.Context, sessionStore Store, sessionName string, metadata Metadata) (*Session, error) {
 	// Session names become Kubernetes object names and filesystem path
 	// components, so validate here even though front ends generally do too.
@@ -2303,9 +2337,11 @@ func (h *Harness) NewSession(ctx context.Context, sessionStore Store, sessionNam
 	return sess, nil
 }
 
-// LoadSession loads an existing Session named sessionName (its message
-// history and metadata) from the session store. If the session does not
-// exist, it returns an error wrapping ErrNotFound.
+// LoadSession validates sessionName with [ValidateSessionName] and loads its
+// stored transcript and metadata from sessionStore. It returns an error
+// wrapping [ErrNotFound] when sessionStore has no session with that name. The
+// returned session starts with a standalone [SandboxOwner] targeting a sandbox
+// named sessionName in h's configured namespace.
 func (h *Harness) LoadSession(ctx context.Context, sessionStore Store, sessionName string) (*Session, error) {
 	if err := ValidateSessionName(sessionName); err != nil {
 		return nil, fmt.Errorf("invalid session name %q: %w", sessionName, err)
@@ -2339,8 +2375,10 @@ func (h *Harness) LoadSession(ctx context.Context, sessionStore Store, sessionNa
 	return sess, nil
 }
 
-// EnsureSystemPrompt seeds a new session with the configured system prompt.
-// It is a no-op for resumed sessions that already have history.
+// EnsureSystemPrompt appends [RunOptions.SystemPrompt] as a system message to
+// session when its transcript is empty. It returns nil without acting when
+// session already has messages. It returns an error when
+// [RunOptions.SystemPrompt] is empty.
 func (h *Harness) EnsureSystemPrompt(ctx context.Context, session *Session) error {
 	if len(session.Messages()) > 0 {
 		return nil
@@ -2352,9 +2390,14 @@ func (h *Harness) EnsureSystemPrompt(ctx context.Context, session *Session) erro
 	return session.AddMessages(ctx, llm.Message{Role: "system", Content: &prompt})
 }
 
-// RunTurn processes one user message: it calls the LLM, executes (approved)
-// tool calls in the session's sandbox, and repeats until the LLM produces a
-// final text reply, which is delivered via events.AssistantMessage.
+// RunTurn appends input as a user message to session and drives the
+// conversation loop until the LLM produces a final text reply or a turn limit
+// or control-flow sentinel stops execution. It delivers progress callbacks to
+// events and executes approved tool calls. After a final reply, it snapshots
+// the sandbox filesystem when registry tools ran without a workspace claim. It
+// returns [ErrMaxTurns] when the turn budget reaches its limit, or
+// [ErrSessionFinished], [ErrPullRequestRequested], or [ErrSessionWaiting] when
+// a tool signals session control flow.
 func (h *Harness) RunTurn(ctx context.Context, session *Session, input string, events TurnEvents) error {
 	userMsg := llm.Message{Role: "user", Content: &input}
 	if err := session.AddMessages(ctx, userMsg); err != nil {
@@ -2365,12 +2408,16 @@ func (h *Harness) RunTurn(ctx context.Context, session *Session, input string, e
 	return h.runLoop(ctx, session, events, nil)
 }
 
-// ContinueTurn continues an in-flight turn from the tail of the session's
-// stored transcript without appending a new user message.
+// ContinueTurn resumes an in-flight turn from the tail of session's stored
+// transcript without appending a new user message. It returns nil immediately
+// when the transcript is empty. When the latest assistant message has no
+// subsequent user message and has tool calls missing stored tool results,
+// ContinueTurn executes those pending tool calls before continuing the same
+// loop as [Harness.RunTurn].
 //
-// Retrying a tool call is deliberately naive. A call that finished in the
-// sandbox before the restart, but whose result was not stored, runs a second
-// time. The model sees the second result and recovers.
+// Retrying an interrupted tool call is deliberately naive. A tool call that
+// finished in the sandbox before a restart without persisting its result runs
+// again, and the model recovers from the new result.
 func (h *Harness) ContinueTurn(ctx context.Context, session *Session, events TurnEvents) error {
 	msgs := session.Messages()
 	if len(msgs) == 0 {
