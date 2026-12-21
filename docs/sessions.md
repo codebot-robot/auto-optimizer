@@ -91,15 +91,38 @@ Without `--image` or `SANDBOX_IMAGE`, the `geminicli` toolset defaults to `gemin
 
 ## Running the Session API Server (`ao serve`)
 
-`ao serve` starts the gRPC session service, executing turns and managing sandboxes through a server interface rather than an in-process REPL. For local development without GitHub OAuth configured, pass `--insecure-no-auth`:
+`ao serve` starts the gRPC session service, executing turns and managing sandboxes through a server interface rather than an in-process REPL. For local development without GitHub OAuth and SPIFFE mTLS configured, pass `--insecure-no-auth`:
 
 ```bash
 ./bin/ao serve --insecure-no-auth --listen 127.0.0.1:8081
 ```
 
-The listen address defaults to `127.0.0.1:8081`, configurable via `--listen` or the `AO_LISTEN` environment variable.
+The listen address defaults to `127.0.0.1:8081`, configurable via `--listen` or the `AO_LISTEN` environment variable (set `--listen ""` to disable gRPC).
 
-> **Security Note**: The gRPC session API provides no authentication and listens on `127.0.0.1:8081` by default. Do not expose it to untrusted networks. The HTTP web UI requires GitHub OAuth authentication unless you pass `--insecure-no-auth` for local development or testing.
+> **Security Note**: `ao serve` fails closed when `--listen` is enabled without SPIFFE mTLS credentials, and requires GitHub OAuth for the HTTP web UI, unless `--insecure-no-auth` is explicitly passed for local development or testing. Do not expose `--insecure-no-auth` instances to untrusted networks.
+
+### gRPC SPIFFE mTLS
+
+In Kubernetes (`k8s/ao.yaml`), the `ao-spiffe-credentials` Job runs `ao spiffe-credentials` under a dedicated least-privilege ServiceAccount in `ao-system` to create or renew:
+
+- `spiffe-authority` Secret (cluster trust authority keypair, readable only by `ao-spiffe-credentials`),
+- `ao-svid` Secret (server X.509-SVID for `spiffe://cluster.local/ns/ao-system/sa/ao`), and
+- `spiffe-bundle` ConfigMap (PEM trust bundle).
+
+The `ao` Deployment mounts `ao-svid` at `/var/run/secrets/spiffe/svid` and `spiffe-bundle` at `/var/run/secrets/spiffe/bundle` and reads `AO_SPIFFE_CERT_FILE`, `AO_SPIFFE_KEY_FILE`, and `AO_SPIFFE_BUNDLE_FILE` from `ao-config`. By default the server accepts client SVIDs in the `cluster.local` trust domain (restrictable with `--spiffe-allowed-id` / `AO_SPIFFE_ALLOWED_IDS` or `--spiffe-trust-domain` / `AO_SPIFFE_TRUST_DOMAIN`).
+
+To connect a gRPC client (`ao session`, `ao run`) over SPIFFE mTLS, issue a client SVID (for example `ao spiffe-credentials --authority-namespace=ao-system --identity=namespace=ao-system,service-account=ao-cli`) and pass the client SVID and trust bundle via flags or `AO_SPIFFE_*` environment variables:
+
+```bash
+./bin/ao session list \
+  --server 127.0.0.1:8081 \
+  --spiffe-cert-file /path/to/svid.pem \
+  --spiffe-key-file /path/to/svid_key.pem \
+  --spiffe-bundle-file /path/to/bundle.pem \
+  --spiffe-allowed-id spiffe://cluster.local/ns/ao-system/sa/ao
+```
+
+Local `kind` deployments via `./dev/tasks/deploy-to-kube` run the credentials Job and mount the SVID and bundle, but patch `ao` with `--insecure-no-auth` and omit `AO_SPIFFE_*` in `ao-config` for convenient local development.
 
 ### Admin CLI Subcommands
 

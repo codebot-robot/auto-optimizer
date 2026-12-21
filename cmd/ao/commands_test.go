@@ -1579,10 +1579,41 @@ func TestSessionGRPCMTLS(t *testing.T) {
 	}
 
 	t.Run("rejects partial serve SPIFFE config", func(t *testing.T) {
-		opts := serveOptions{insecureNoAuth: true}
+		opts := serveOptions{listen: "127.0.0.1:8081", insecureNoAuth: true}
 		opts.spiffeTLS.CertFile = svids["ao"][0]
 		if err := opts.Validate(); err == nil {
 			t.Fatal("expected serveOptions.Validate to fail on partial SPIFFE TLS flags")
+		}
+	})
+
+	t.Run("serve fail-closed gRPC auth validation", func(t *testing.T) {
+		t.Setenv("AO_SESSION_KEY", "session-signing-key-32-bytes-long!")
+		validGitHub := auth.GitHubOptions{
+			ClientID:     "id",
+			ClientSecret: "secret",
+			PublicURL:    "https://example.com",
+			AllowedUsers: []string{"octocat"},
+		}
+		validGitHub.InitDefaults()
+
+		opts := serveOptions{listen: "127.0.0.1:8081", github: validGitHub}
+		if err := opts.Validate(); err == nil {
+			t.Fatal("expected error when --listen is enabled without SPIFFE mTLS or --insecure-no-auth")
+		}
+
+		opts.spiffeTLS.TLSOptions = spiffe.TLSOptions{CertFile: svids["ao"][0], KeyFile: svids["ao"][1], BundleFile: bundle}
+		if err := opts.Validate(); err != nil {
+			t.Fatalf("expected valid with SPIFFE mTLS, got %v", err)
+		}
+
+		opts = serveOptions{listen: "127.0.0.1:8081", insecureNoAuth: true}
+		if err := opts.Validate(); err != nil {
+			t.Fatalf("expected valid with --insecure-no-auth, got %v", err)
+		}
+
+		opts = serveOptions{listen: "", github: validGitHub}
+		if err := opts.Validate(); err != nil {
+			t.Fatalf("expected valid when --listen is empty without SPIFFE mTLS, got %v", err)
 		}
 	})
 }

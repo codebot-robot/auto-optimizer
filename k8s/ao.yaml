@@ -97,6 +97,91 @@ roleRef:
   name: ao
 ---
 apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ao-spiffe-credentials
+  namespace: ao-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ao-spiffe-credentials
+  namespace: ao-system
+rules:
+  # Read/update are restricted by resourceNames; Kubernetes RBAC cannot scope
+  # 'create' by resourceName. The Job reads the authority Secret without update
+  # access and reads/updates the server SVID Secret and bundle ConfigMap.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["spiffe-authority"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["ao-svid"]
+    verbs: ["get", "update"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["spiffe-bundle"]
+    verbs: ["get", "update"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ao-spiffe-credentials
+  namespace: ao-system
+subjects:
+  - kind: ServiceAccount
+    name: ao-spiffe-credentials
+    namespace: ao-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ao-spiffe-credentials
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ao-spiffe-credentials
+  namespace: ao-system
+spec:
+  ttlSecondsAfterFinished: 600
+  backoffLimit: 3
+  template:
+    spec:
+      serviceAccountName: ao-spiffe-credentials
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: spiffe-credentials
+          image: ao
+          command: ["/ao", "spiffe-credentials"]
+          args: ["--identity=namespace=$(POD_NAMESPACE),service-account=ao"]
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+---
+apiVersion: v1
 kind: ConfigMap
 metadata:
   name: ao-config
@@ -104,6 +189,9 @@ metadata:
 data:
   AO_LISTEN: "0.0.0.0:8081"
   AO_HTTP: "0.0.0.0:8080"
+  AO_SPIFFE_CERT_FILE: "/var/run/secrets/spiffe/svid/svid.pem"
+  AO_SPIFFE_KEY_FILE: "/var/run/secrets/spiffe/svid/svid_key.pem"
+  AO_SPIFFE_BUNDLE_FILE: "/var/run/secrets/spiffe/bundle/bundle.pem"
   SANDBOX_NAMESPACE: "ao-sandboxes"
   SANDBOX_IMAGE: ""
   SANDBOXD_IMAGE: ""
@@ -220,6 +308,12 @@ spec:
             - name: portal-token
               mountPath: /var/run/secrets/portal
               readOnly: true
+            - name: spiffe-svid
+              mountPath: /var/run/secrets/spiffe/svid
+              readOnly: true
+            - name: spiffe-bundle
+              mountPath: /var/run/secrets/spiffe/bundle
+              readOnly: true
       volumes:
         - name: state
           persistentVolumeClaim:
@@ -237,6 +331,12 @@ spec:
                   path: token
                   expirationSeconds: 3600
                   audience: "https://service-portal-controller"
+        - name: spiffe-svid
+          secret:
+            secretName: ao-svid
+        - name: spiffe-bundle
+          configMap:
+            name: spiffe-bundle
 ---
 apiVersion: v1
 kind: Service

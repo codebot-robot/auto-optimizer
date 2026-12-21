@@ -92,6 +92,9 @@ func (opts *serveOptions) Validate() error {
 			return fmt.Errorf("AO_SESSION_KEY is missing or shorter than %d bytes", auth.MinKeyLength)
 		}
 	}
+	if opts.listen != "" && !opts.spiffeTLS.enabled() && !opts.insecureNoAuth {
+		return errors.New("SPIFFE mTLS credentials are required when --listen is enabled unless --insecure-no-auth is set")
+	}
 	if opts.spiffeTLS.enabled() {
 		if _, err := opts.spiffeTLS.serverTLSConfig(); err != nil {
 			return fmt.Errorf("invalid SPIFFE mTLS configuration: %w", err)
@@ -222,12 +225,12 @@ func newServeCommandWithOptions(opts *serveOptions) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&opts.listen, "listen", defaultListen, "Address and port to listen on; must not be exposed to untrusted networks")
+	cmd.Flags().StringVar(&opts.listen, "listen", defaultListen, "Address and port for the gRPC server (empty to disable); requires SPIFFE mTLS unless --insecure-no-auth is set")
 	cmd.Flags().StringVar(&opts.http, "http", defaultHTTP, "Address and port for the HTTP web UI; must not be exposed to untrusted networks")
 	cmd.Flags().StringVar(&opts.toolset, "toolset", defaultToolset, fmt.Sprintf("Default toolset to expose to the LLM (%s)", strings.Join(toolsets.Names(), ", ")))
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir, "Directory where session state and snapshots are saved")
 	cmd.Flags().StringArrayVar(&opts.repos, "repo", nil, "Repository URL to register with the forge (repeatable, or AO_REPOS env var)")
-	cmd.Flags().BoolVar(&opts.insecureNoAuth, "insecure-no-auth", false, "Disable authentication for the web UI (insecure; for development and testing only)")
+	cmd.Flags().BoolVar(&opts.insecureNoAuth, "insecure-no-auth", false, "Disable authentication for the web UI and gRPC server (insecure; for development and testing only)")
 	cmd.Flags().StringVar(&opts.github.PublicURL, "public-url", opts.github.PublicURL, "Public base URL of the web UI, used for GitHub OAuth callbacks, for example https://ao.example.com")
 
 	opts.sandbox.AddFlags(cmd.Flags())
@@ -271,7 +274,7 @@ func runServe(ctx context.Context, opts serveOptions) error {
 	if err := opts.Validate(); err != nil {
 		return err
 	}
-	if opts.github.ClientID == "" && opts.insecureNoAuth {
+	if opts.insecureNoAuth && (opts.github.ClientID == "" || (opts.listen != "" && !opts.spiffeTLS.enabled())) {
 		log.Info("WARNING: running without authentication (--insecure-no-auth)")
 	}
 
@@ -465,23 +468,27 @@ func runServe(ctx context.Context, opts serveOptions) error {
 		return fmt.Errorf("initializing session service server: %w", err)
 	}
 
-	listener, err := net.Listen("tcp", opts.listen)
-	if err != nil {
-		return fmt.Errorf("failed to listen on %s: %w", opts.listen, err)
-	}
-	defer func() {
-		if closeErr := listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
-			log.V(2).Info("failed to close listener", "error", closeErr)
+	var grpcListener net.Listener
+	var grpcServer *grpc.Server
+	if opts.listen != "" {
+		grpcListener, err = net.Listen("tcp", opts.listen)
+		if err != nil {
+			return fmt.Errorf("failed to listen on %s: %w", opts.listen, err)
 		}
-	}()
+		defer func() {
+			if closeErr := grpcListener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				log.V(2).Info("failed to close listener", "error", closeErr)
+			}
+		}()
 
-	grpcServer, err := newSessionGRPCServer(opts.spiffeTLS)
-	if err != nil {
-		return err
+		grpcServer, err = newSessionGRPCServer(opts.spiffeTLS)
+		if err != nil {
+			return err
+		}
+		sessionv1.RegisterSessionServiceServer(grpcServer, srv)
+
+		log.Info("session server listening", "listen", opts.listen, "stateDir", stateDir, "mtls", opts.spiffeTLS.enabled())
 	}
-	sessionv1.RegisterSessionServiceServer(grpcServer, srv)
-
-	log.Info("session server listening", "listen", opts.listen, "stateDir", stateDir, "mtls", opts.spiffeTLS.enabled())
 
 	var httpListener net.Listener
 	var httpServer *http.Server
@@ -523,7 +530,9 @@ func runServe(ctx context.Context, opts serveOptions) error {
 	svcMgr.Add("pr-poller", prPoller)
 	svcMgr.Add("scheduler", scheduler)
 	svcMgr.Add("controller-manager", service.Func(mgr.Start))
-	svcMgr.Add("grpc-server", serveGRPC(grpcServer, listener))
+	if grpcServer != nil {
+		svcMgr.Add("grpc-server", serveGRPC(grpcServer, grpcListener))
+	}
 	if httpServer != nil {
 		svcMgr.Add("http-server", service.HTTPServer(httpServer, httpListener))
 	}
