@@ -1365,19 +1365,41 @@ func (h *Harness) CreateSandbox(ctx context.Context, session *Session) (*Sandbox
 	return h.createSandboxResource(ctx, session.sandboxID, session)
 }
 
-// CreateSandboxOptions contains configuration options for creating a Sandbox.
+// CreateSandboxOptions configures a Kubernetes Sandbox resource created via
+// [Harness.CreateSandboxWithOptions], [Session.SetCreateSandboxOptions], or
+// [SandboxOwner.SetCreateSandboxOptions].
 type CreateSandboxOptions struct {
-	Name               string
-	Labels             map[string]string
-	Annotations        map[string]string
-	OwnerReferences    []metav1.OwnerReference
-	ShutdownTime       time.Time
-	WorkspaceClaimName string
-	PortalIntercept    bool
+	// Name names the Kubernetes Sandbox resource to create.
+	Name string
 
-	// ExtendLifecycle indicates whether tool calls should extend the sandbox's
-	// shutdown time past inactivity timeouts. For runs, this is false: the
-	// sandbox lifetime is bounded by the run deadline and never extended.
+	// Labels sets metadata labels on the Kubernetes Sandbox resource.
+	Labels map[string]string
+
+	// Annotations sets metadata annotations on the Kubernetes Sandbox resource.
+	Annotations map[string]string
+
+	// OwnerReferences attaches Kubernetes owner references to the Sandbox
+	// resource so garbage collection removes it with its owner.
+	OwnerReferences []metav1.OwnerReference
+
+	// ShutdownTime sets when Kubernetes deletes the sandbox.
+	// A zero value defaults to [SandboxInactivityTimeout] from creation time.
+	ShutdownTime time.Time
+
+	// WorkspaceClaimName names a PersistentVolumeClaim to mount for /workspace
+	// and the sandbox home directory. An empty value uses ephemeral emptyDir
+	// volumes instead.
+	WorkspaceClaimName string
+
+	// PortalIntercept opts the sandbox pod into service-portals network
+	// interception by setting [PortalInterceptLabel] to "true" on the pod
+	// template.
+	PortalIntercept bool
+
+	// ExtendLifecycle controls whether [SandboxOwner.EnsureSandbox] and
+	// registry tool execution reset the active sandbox shutdown deadline to
+	// [SandboxInactivityTimeout] from now. Runs leave this false so the sandbox
+	// expires at the run deadline.
 	ExtendLifecycle bool
 }
 
@@ -1817,45 +1839,64 @@ func (c *SandboxClient) DeleteAllSandboxes(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// RunOptions are the options for running the agent.
+// RunOptions configures the sandbox environment, model, and execution limits
+// for a [Harness].
 type RunOptions struct {
-	StateDir              string
-	Namespace             string
-	ControlPlaneNamespace string
-	Image                 string
-	SandboxdImage         string
+	// StateDir names the root directory for session filesystem snapshots.
+	// An empty value falls back to $HOME/.local/auto-optimizer.
+	StateDir string
 
-	// HomeDir is the home directory inside the sandbox.
-	// This is currently the only path that we persist between execs in the sandbox.
+	// Namespace names the Kubernetes namespace where the harness creates
+	// Sandbox resources.
+	Namespace string
+
+	// ControlPlaneNamespace names the Kubernetes namespace running the control
+	// plane. Sandbox creation requires a non-empty value.
+	ControlPlaneNamespace string
+
+	// Image names the worker container image for sandbox pods.
+	// An empty value falls back to [DefaultImage] when creating a sandbox.
+	Image string
+
+	// SandboxdImage names the init container image that supplies the sandboxd
+	// binary. An empty value falls back to [DefaultSandboxdImage].
+	SandboxdImage string
+
+	// HomeDir names the home directory inside the sandbox.
+	// Without a workspace claim, snapshot and restore operations persist only
+	// this directory across sandbox restarts.
 	HomeDir string
 
-	// ModelName is the name of the model to use with the LLM.
+	// ModelName names the model that the harness requests from the LLM.
 	ModelName string
 
-	// SystemPrompt seeds every new session. It is provided by the selected
-	// toolset, so the prompt always matches the registered tools.
+	// SystemPrompt seeds every new session with instructions from the selected
+	// toolset so the prompt matches the registered tools.
 	SystemPrompt string
 
-	// ToolTimeout bounds how long a single tool invocation may run before it
-	// is cancelled. <= 0 disables the timeout. Default: DefaultToolTimeout.
+	// ToolTimeout bounds how long a single tool execution may run before
+	// cancellation. A non-positive duration disables the timeout.
+	// [RunOptions.InitDefaults] sets this field to [DefaultToolTimeout].
 	ToolTimeout time.Duration
 
-	// MaxTurns bounds the number of LLM turns in a session.
-	// <= 0 means unlimited turns.
+	// MaxTurns bounds the number of LLM turns in a session when the harness has
+	// no shared [TurnBudget]. A non-positive value allows unlimited turns.
 	MaxTurns int
 
-	// SigningKey is the ed25519 private key used to sign per-call tokens for sandboxd.
+	// SigningKey holds the Ed25519 private key that signs per-call bearer
+	// tokens for sandboxd. Sandbox creation requires a non-empty key.
 	SigningKey ed25519.PrivateKey
 }
 
-// DefaultImage is the sandbox image used when neither the flags, the
-// environment, nor the selected toolset specify one.
+// DefaultImage names the fallback sandbox container image when flags,
+// environment variables, and the selected toolset do not specify one.
 const DefaultImage = "auto-optimizer.local/geminicli-toolbox:dev"
 
-// InitDefaults populates the options from environment variables and defaults.
-// Image is left empty when SANDBOX_IMAGE is unset, so callers can
-// distinguish "unset" from an explicit choice and apply the toolset's
-// default image (falling back to DefaultImage).
+// InitDefaults populates Image, Namespace, ControlPlaneNamespace,
+// SandboxdImage, HomeDir, ModelName, and ToolTimeout from environment variables
+// and built-in defaults. It sets Image directly from SANDBOX_IMAGE so callers
+// can distinguish an empty or unset variable from a non-empty override and fall
+// back to the toolset default or [DefaultImage].
 func (o *RunOptions) InitDefaults() {
 	o.Image = os.Getenv("SANDBOX_IMAGE")
 
@@ -1891,46 +1932,48 @@ func (o *RunOptions) InitDefaults() {
 	o.ToolTimeout = DefaultToolTimeout
 }
 
-// TurnEvents receives progress callbacks while RunTurn processes a user
-// message. Implementations render them to a local console, or stream them
-// to a remote client (e.g. as ACP session/update notifications).
+// TurnEvents receives progress callbacks while [Harness.RunTurn] or
+// [Harness.ContinueTurn] runs. Implementations render events to a local console
+// or stream them to a remote client.
 type TurnEvents interface {
-	// AssistantMessage is called with the assistant's final text reply for
-	// the turn.
+	// AssistantMessage receives the assistant's final text reply for the turn.
 	AssistantMessage(ctx context.Context, text string)
 
 	// ApproveToolCall reports whether a requested tool call may execute.
-	// Returning false sends a denial to the LLM instead of running the
-	// tool; returning an error aborts the turn (for example, if the
-	// approver has disconnected).
+	// Returning false sends a denial message to the LLM instead of running the
+	// tool. Returning an error aborts the turn.
 	ApproveToolCall(ctx context.Context, call llm.ToolCall) (bool, error)
 
-	// ToolCallStarted is called immediately before an approved tool executes.
+	// ToolCallStarted runs immediately before an approved tool call starts.
 	ToolCallStarted(ctx context.Context, call llm.ToolCall)
 
-	// ToolCallFinished is called after a tool executes; err is non-nil if
-	// the tool failed.
+	// ToolCallFinished runs after an approved tool call completes.
+	// A non-nil err reports a tool failure or a session control-flow sentinel
+	// such as [ErrSessionFinished] or [ErrSessionWaiting].
 	ToolCallFinished(ctx context.Context, call llm.ToolCall, err error)
 
-	// MessageAppended is called whenever a message is added to the session history.
+	// MessageAppended runs after a turn persists a user, assistant, or tool
+	// message to the session transcript.
 	MessageAppended(ctx context.Context, msg llm.Message)
 }
 
-// TurnBudget coordinates turn limits across one or more sessions.
+// TurnBudget coordinates LLM turn limits across one or more sessions.
+// All methods are safe for concurrent use and accept a nil receiver.
 type TurnBudget struct {
 	mu       sync.Mutex
 	maxTurns int
 	used     int
 }
 
-// NewTurnBudget creates a new TurnBudget with the given maximum turns limit.
-// A limit <= 0 means unlimited turns.
+// NewTurnBudget returns a [TurnBudget] with maxTurns as its turn limit.
+// A non-positive maxTurns allows unlimited turns.
 func NewTurnBudget(maxTurns int) *TurnBudget {
 	return &TurnBudget{maxTurns: maxTurns}
 }
 
-// Take attempts to consume one turn from the budget.
-// It returns true if the turn is allowed, or false if the budget is exhausted.
+// Take consumes one turn from the budget and reports whether the turn is
+// allowed. It returns true for a nil receiver or an unlimited budget, and false
+// when the budget is exhausted.
 func (b *TurnBudget) Take() bool {
 	if b == nil {
 		return true
@@ -1944,8 +1987,9 @@ func (b *TurnBudget) Take() bool {
 	return true
 }
 
-// Release returns a previously taken turn to the budget when an LLM call fails
-// before completing a turn.
+// Release returns one previously consumed turn to the budget. Callers use it
+// when a retryable LLM call fails before completing a turn. It does nothing
+// when b is nil or no turns are consumed.
 func (b *TurnBudget) Release() {
 	if b == nil {
 		return
@@ -1957,7 +2001,7 @@ func (b *TurnBudget) Release() {
 	}
 }
 
-// MaxTurns returns the maximum turns limit configured for this budget.
+// MaxTurns returns the configured turn limit, or 0 when b is nil.
 func (b *TurnBudget) MaxTurns() int {
 	if b == nil {
 		return 0
@@ -1967,7 +2011,8 @@ func (b *TurnBudget) MaxTurns() int {
 	return b.maxTurns
 }
 
-// Used returns the number of turns consumed from the budget so far.
+// Used returns the number of turns consumed from the budget, or 0 when b is
+// nil.
 func (b *TurnBudget) Used() int {
 	if b == nil {
 		return 0
