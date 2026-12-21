@@ -46,6 +46,7 @@ proposal and the maintainer judges the result.
 
 | Date | Topic | Decision |
 |---|---|---|
+| 2026-12-21 | gRPC session API authentication | The gRPC session API requires TLS 1.3 mutual TLS with SPIFFE X.509-SVIDs. A separate least-privilege `ao-spiffe-credentials` Job provisions the trust authority and server SVID so the `ao` control plane holds no Secret RBAC. The server reloads credentials from disk on each handshake and fails closed without SPIFFE credentials unless an operator passes `--insecure-no-auth` for local development. |
 | 2026-11-22 | HeroRun as workflow state | `HeroRun` in `kube-apiserver` is the authoritative source of truth for a run's workflow state. The web UI and CLI read `HeroRun` through the Kubernetes client. Transcripts, tool outputs, and event logs stay on the state volume to respect etcd size limits and avoid write churn. Disk exports exist only for human inspection. An aggregated API server can replace etcd storage later if scale requires it. See [Workflows architecture](architecture/workflows.md). |
 | 2026-11-17 | Web UI authentication | Users sign in with GitHub through the OAuth authorization-code flow. The server keeps a signed `Secure` session cookie and stores no GitHub token. An allowlist of GitHub logins controls access. The gRPC session API has no authentication and must stay on a trusted network. |
 | 2026-11-09 | Sandbox lifetime | Each run sandbox receives one expiration time at creation equal to the run deadline plus a grace period. Nothing extends that expiration afterwards, and the orchestrator deletes the sandbox when the run ends. |
@@ -91,7 +92,7 @@ proposal and the maintainer judges the result.
 
 | Component | Responsibility |
 |---|---|
-| `cmd/ao` | Provides the single binary for the `ao serve` control plane and CLI commands for sessions, repositories, goals, and runs. |
+| `cmd/ao` | Provides the single binary for the `ao serve` control plane, `ao spiffe-credentials` provisioning, and CLI commands for sessions, repositories, goals, and runs. |
 | `api/herorun`, `api/session` | Define the `HeroRun`, `Session`, and `SessionMessage` Kubernetes custom resource APIs and the gRPC session service contract. |
 | `pkg/forge` | Abstracts repository refs, shallow tree fetches, branch pushes, and pull requests across GitHub, plain git remotes, and an in-memory fake. |
 | `pkg/syncer` | Polls registered repositories, discovers goals under `.goals/`, and writes repository and goal metadata. |
@@ -106,6 +107,7 @@ proposal and the maintainer judges the result.
 | `pkg/service` | Coordinates the lifecycle of long-lived background loops and servers through the `Service` interface and `Manager`. |
 | `pkg/state` | Manages the state directory layout, atomic JSON persistence, and append-only event logs. |
 | `pkg/web` | Renders the HTML web UI and enforces GitHub OAuth sign-in. |
+| `spiffe` | Provisions Secret-backed SPIFFE trust authorities and X.509-SVIDs and builds file-backed TLS 1.3 mutual-TLS configurations with SPIFFE ID verification. |
 
 Inside `ao serve`, every long-lived background loop and server implements
 `pkg/service.Service` with a `Run(ctx context.Context) error` method instead
@@ -220,17 +222,19 @@ session is already terminal.
 
 The `Session` controller records each session's latest prompt token count and
 cumulative prompt and completion tokens on `Session` status. Sessions can check
-their own context usage with `get_context_size` and inspect token counts across
-the run's sessions with `list_sessions`. For eternal goals, the orchestrator
-sends context-size notifications to the root session at 50% and 75% of the
-configured prompt-token rotation ceiling. When a root session reaches either the
-wall-clock rotation interval or the prompt-token ceiling, the orchestrator
-requests rotation and cancels the session after a grace period.
+their own context usage with `get_context_size` and inspect each session's
+latest prompt token count and rotation ceiling with `list_sessions`. For eternal
+goals, the orchestrator sends context-size notifications to the root session at
+50% and 75% of the configured prompt-token rotation ceiling. When a root session
+reaches either the wall-clock rotation interval or the prompt-token ceiling, the
+orchestrator requests rotation and cancels the session after a grace period.
 
 The control plane also exposes a gRPC session API for CLI and programmatic
-clients. It runs one active turn per session at a time, creates sandboxes lazily
-on the first tool call, and stays on a trusted network without authentication
-until App-backed authorization lands.
+clients. It runs one active turn per session at a time and creates sandboxes
+lazily on the first tool call. The server requires TLS 1.3 mutual TLS with
+SPIFFE X.509-SVIDs and verifies peer SPIFFE IDs against the configured trust
+domain or allowlist. Without SPIFFE credentials, `ao serve` fails closed unless
+an operator passes `--insecure-no-auth` for local development.
 
 In the future, inner sessions will support pluggable agent personalities. Native
 personalities will reuse the control-plane loop with different models, prompts,
@@ -349,8 +353,13 @@ scratch if an operator deletes them.
   orchestrator enforces budgets and verification gates outside the model prompt.
 - **Control-plane surfaces.** The web UI authenticates users through GitHub
   OAuth with signed `Secure` cookies and a login allowlist, storing no GitHub
-  tokens. The gRPC session API has no authentication and must stay on a trusted
-  network. Webhook handlers hold no credentials and only enqueue events.
+  tokens. The gRPC session API enforces TLS 1.3 mutual TLS with SPIFFE
+  X.509-SVIDs and verifies peer SPIFFE IDs against the configured trust domain
+  or allowlist. A separate least-privilege `ao-spiffe-credentials` Job
+  provisions the trust authority and server SVID so the `ao` control plane holds
+  no Secret RBAC. Both surfaces fail closed unless an operator passes
+  `--insecure-no-auth` for local development. Webhook handlers hold no
+  credentials and only enqueue events.
 
 ## Metering and budgets
 
