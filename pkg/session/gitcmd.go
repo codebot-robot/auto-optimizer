@@ -24,45 +24,66 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/tools"
 )
 
-// ErrAuthorMismatch reports that a commit author or committer email does not match the expected git author.
+// ErrAuthorMismatch reports that a commit author or committer email does not
+// match the expected git author.
 var ErrAuthorMismatch = errors.New("commit author or committer email does not match expected git author")
 
-// StatusKind identifies the category of entry in git status porcelain v2.
+// StatusKind identifies the category of an entry from git status porcelain v2.
 type StatusKind string
 
 const (
-	StatusOrdinary  StatusKind = "ordinary"
-	StatusRenamed   StatusKind = "renamed"
-	StatusUnmerged  StatusKind = "unmerged"
+	// StatusOrdinary marks a tracked file with ordinary staged or unstaged
+	// changes.
+	StatusOrdinary StatusKind = "ordinary"
+
+	// StatusRenamed marks a renamed or copied tracked file.
+	StatusRenamed StatusKind = "renamed"
+
+	// StatusUnmerged marks a file with unresolved merge conflicts.
+	StatusUnmerged StatusKind = "unmerged"
+
+	// StatusUntracked marks an untracked file in the working tree.
 	StatusUntracked StatusKind = "untracked"
 )
 
-// StatusEntry represents a file in the working tree or index reported by git status.
+// StatusEntry describes a file entry from git status in the working tree or
+// index.
 type StatusEntry struct {
-	Path     string
-	Kind     StatusKind
-	Staged   bool
+	// Path is the repository-relative file path.
+	// For [StatusRenamed] entries, Path holds the destination path.
+	Path string
+
+	// Kind classifies the entry according to its git status porcelain v2 record
+	// type.
+	Kind StatusKind
+
+	// Staged reports whether the entry has changes in the git index.
+	Staged bool
+
+	// Unstaged reports whether the entry has changes in the working tree.
 	Unstaged bool
 }
 
-// Git runs git commands in a sandbox bound to a repository directory.
+// Git executes git commands inside a sandbox for a single repository directory.
 type Git struct {
 	sandbox tools.Sandbox
 	repoDir string
 }
 
-// NewGit creates a Git helper bound to sandbox and repoDir.
+// NewGit returns a [Git] helper bound to sandbox and repoDir.
 func NewGit(sandbox tools.Sandbox, repoDir string) *Git {
 	return &Git{sandbox: sandbox, repoDir: repoDir}
 }
 
-// Git returns a Git helper bound to this sandbox and repoDir.
+// Git returns a [Git] helper bound to s and repoDir.
 func (s *Sandbox) Git(repoDir string) *Git {
 	return NewGit(s, repoDir)
 }
 
-// RunWithOptions executes a git command in the repository with the given options.
-// It fails with an error carrying stderr on non-zero exit codes.
+// RunWithOptions runs git -C repoDir with opts in the bound sandbox.
+// It returns an error when g or its sandbox is nil.
+// When git exits with a non-zero status, it returns an error that includes
+// trimmed stderr if present.
 func (g *Git) RunWithOptions(ctx context.Context, opts tools.ExecCommandOptions) (*tools.ExecCommandResult, error) {
 	if g == nil || g.sandbox == nil {
 		return nil, errors.New("sandbox is required")
@@ -81,12 +102,14 @@ func (g *Git) RunWithOptions(ctx context.Context, opts tools.ExecCommandOptions)
 	return res, nil
 }
 
-// Run executes a git command with args in the repository.
+// Run executes git with args in the bound repository via [Git.RunWithOptions].
 func (g *Git) Run(ctx context.Context, args ...string) (*tools.ExecCommandResult, error) {
 	return g.RunWithOptions(ctx, tools.ExecCommandOptions{Command: args})
 }
 
-// Status runs git status in machine-readable porcelain v2 format and returns parsed entries.
+// Status runs git status in NUL-delimited porcelain v2 format with all
+// untracked files included.
+// It parses the command output with [ParseStatus].
 func (g *Git) Status(ctx context.Context) ([]StatusEntry, error) {
 	res, err := g.Run(ctx, "status", "--porcelain=v2", "-z", "--untracked-files=all")
 	if err != nil {
@@ -95,12 +118,13 @@ func (g *Git) Status(ctx context.Context) ([]StatusEntry, error) {
 	return ParseStatus(res.Stdout)
 }
 
-// Clean returns true if there are no status entries.
+// Clean reports whether entries contains no status records.
 func Clean(entries []StatusEntry) bool {
 	return len(entries) == 0
 }
 
-// Clean returns true if the repository working tree is clean.
+// Clean queries [Git.Status] and reports whether the working tree and index
+// have no entries.
 func (g *Git) Clean(ctx context.Context) (bool, error) {
 	entries, err := g.Status(ctx)
 	return len(entries) == 0, err
@@ -114,9 +138,11 @@ func validateRevision(name, rev string) error {
 	return nil
 }
 
-// ChangedPaths returns file paths changed between from and to revisions.
-// It disables rename detection and replace refs so callers see every original
-// and destination path in the actual commit trees.
+// ChangedPaths returns repository-relative file paths that differ between from
+// and to.
+// It rejects empty or flag-like revisions.
+// It disables rename detection and replace refs so callers observe every
+// original and destination path in the actual commit trees.
 func (g *Git) ChangedPaths(ctx context.Context, from, to string) ([]string, error) {
 	if err := validateRevision("from", from); err != nil {
 		return nil, err
@@ -140,7 +166,10 @@ func (g *Git) ChangedPaths(ctx context.Context, from, to string) ([]string, erro
 	return paths, nil
 }
 
-// RevParse verifies a commit revision and returns the full commit SHA.
+// RevParse resolves rev as a commit object using rev^{commit} and returns its
+// full commit SHA.
+// It rejects empty or flag-like revisions and fails when git produces empty
+// output.
 func (g *Git) RevParse(ctx context.Context, rev string) (string, error) {
 	if err := validateRevision("target", rev); err != nil {
 		return "", err
@@ -156,9 +185,12 @@ func (g *Git) RevParse(ctx context.Context, rev string) (string, error) {
 	return sha, nil
 }
 
-// VerifyCommitAuthors verifies that every commit in base..HEAD has an author
-// email and committer email matching expectedAuthor. It compares email
-// addresses case-insensitively and ignores replace refs.
+// VerifyCommitAuthors verifies that every commit in base..HEAD has both an
+// author email and a committer email matching expectedAuthor.
+// It parses expectedAuthor as an RFC 5322 address and compares email addresses
+// case-insensitively.
+// It ignores git replace refs and returns an error wrapping [ErrAuthorMismatch]
+// when any commit does not match.
 func (g *Git) VerifyCommitAuthors(ctx context.Context, base, expectedAuthor string) error {
 	addr, err := mail.ParseAddress(expectedAuthor)
 	if err != nil {
@@ -197,7 +229,11 @@ func (g *Git) VerifyCommitAuthors(ctx context.Context, base, expectedAuthor stri
 	return nil
 }
 
-// ParseStatus parses git status --porcelain=v2 -z output into StatusEntry slices.
+// ParseStatus parses NUL-delimited git status --porcelain=v2 -z output into
+// [StatusEntry] values.
+// It skips header lines starting with # and ignored-file entries starting with
+// !.
+// It returns an error on malformed or unrecognized records.
 func ParseStatus(stdout string) ([]StatusEntry, error) {
 	if stdout == "" {
 		return nil, nil

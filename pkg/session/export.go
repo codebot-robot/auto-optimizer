@@ -30,37 +30,68 @@ import (
 
 var validCommitSHA = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
 
-// ExportOptions holds options for exporting commits from the sandbox.
+// ExportOptions configures how [ExportCommits] validates and packs sandbox
+// commits.
 type ExportOptions struct {
-	RepoDir        string // default /workspace/repo
-	Base           string // base commit SHA
-	DestDir        string // local directory for the packfile
-	ExpectedAuthor string // optional expected git author ("Name <email>")
-	AllowGoalEdits bool   // allow creating or modifying other .goals/*.md files
-	GoalName       string // running goal name; .goals/<GoalName>.md is always forbidden
+	// RepoDir is the path to the git repository inside the sandbox.
+	// When empty, [ExportCommits] defaults it to /workspace/repo.
+	RepoDir string
+
+	// Base is the required base commit SHA against which [ExportCommits] diffs
+	// HEAD and builds the packfile.
+	// It must contain 7 to 64 lowercase hexadecimal characters.
+	Base string
+
+	// DestDir is the required local directory where [ExportCommits] writes the
+	// generated packfile.
+	// [ExportCommits] creates missing parent directories with mode 0700.
+	DestDir string
+
+	// ExpectedAuthor holds an optional RFC 5322 git identity for verifying
+	// commit author and committer emails.
+	// When non-empty, [ExportCommits] checks every commit in Base..HEAD with
+	// [Git.VerifyCommitAuthors].
+	ExpectedAuthor string
+
+	// AllowGoalEdits permits commits to create or modify top-level .goals/*.md
+	// files other than the running goal.
+	// When GoalName is empty, [ExportCommits] rejects all changes under .goals/
+	// even if AllowGoalEdits is true.
+	AllowGoalEdits bool
+
+	// GoalName names the running goal without its .md suffix.
+	// [ExportCommits] always rejects edits to .goals/<GoalName>.md using
+	// case-insensitive matching so a run cannot modify its own goal definition.
+	GoalName string
 }
 
-// ExportResult holds the result of exporting commits from the sandbox.
+// ExportResult holds the commit tip and packfile path that [ExportCommits]
+// produces.
 type ExportResult struct {
-	Tip          string
+	// Tip is the validated full commit SHA of HEAD in the sandbox repository.
+	Tip string
+
+	// PackfilePath is the local filesystem path to the pack-<Tip>.pack file
+	// inside [ExportOptions.DestDir].
 	PackfilePath string
 }
 
 var (
-	// ErrNoChanges is returned when the sandbox's git diff against base is empty.
+	// ErrNoChanges reports that the sandbox repository has no file changes
+	// between [ExportOptions.Base] and HEAD.
 	ErrNoChanges = errors.New("no changes against base commit")
 
-	// ErrGoalsChanged is returned when the sandbox made a disallowed change under .goals/.
+	// ErrGoalsChanged reports that exported commits include a disallowed change
+	// under .goals/.
 	ErrGoalsChanged = errors.New("changes under .goals/ are not allowed")
 
-	// ErrUncommittedChanges is returned when the sandbox repository has uncommitted changes.
+	// ErrUncommittedChanges reports that the sandbox repository has uncommitted
+	// or untracked working tree changes.
 	ErrUncommittedChanges = errors.New("uncommitted changes in repository")
 )
 
-// ExportCommits verifies that there are no uncommitted changes, checks that
-// changes against Base exist and obey the .goals/ edit policy, verifies commit
-// authors when ExpectedAuthor is set, and streams a git packfile containing
-// all objects between Base and HEAD to a local file in DestDir.
+// ExportCommits delegates to [ExportCommits] using s as the target sandbox.
+// It returns an error when s is nil.
 func (s *Sandbox) ExportCommits(ctx context.Context, opts ExportOptions) (*ExportResult, error) {
 	if s == nil {
 		return nil, errors.New("sandbox is required")
@@ -68,10 +99,15 @@ func (s *Sandbox) ExportCommits(ctx context.Context, opts ExportOptions) (*Expor
 	return ExportCommits(ctx, s, opts)
 }
 
-// ExportCommits verifies that there are no uncommitted changes, checks that
-// changes against Base exist and obey the .goals/ edit policy, verifies commit
-// authors when ExpectedAuthor is set, and streams a git packfile containing
-// all objects between Base and HEAD to a local file in DestDir.
+// ExportCommits validates sandbox commits in opts.Base..HEAD and writes a
+// self-contained git packfile to opts.DestDir.
+// It returns [ErrUncommittedChanges] for dirty working trees, [ErrNoChanges]
+// when no paths differ from opts.Base, and [ErrGoalsChanged] for disallowed
+// edits under .goals/.
+// When opts.ExpectedAuthor is non-empty, it checks commit author and committer
+// emails with [Git.VerifyCommitAuthors].
+// It disables git replace refs and rename detection during inspection.
+// It publishes the packfile atomically through a temporary file rename.
 func ExportCommits(ctx context.Context, sb tools.Sandbox, opts ExportOptions) (*ExportResult, error) {
 	log := scoped.Log(ctx)
 	if sb == nil {
