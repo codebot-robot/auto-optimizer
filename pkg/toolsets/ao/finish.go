@@ -27,6 +27,8 @@ var _ tools.Tool = &FinishTool{}
 // FinishTool signals that the calling session has completed its work and
 // records a summary for repository maintainers.
 type FinishTool struct {
+	onFinish func(summary string)
+
 	// Summary describes the completed work and current status for maintainers.
 	Summary string `json:"summary"`
 }
@@ -34,6 +36,13 @@ type FinishTool struct {
 // NewFinishTool returns a FinishTool that ends a session with a summary.
 func NewFinishTool() *FinishTool {
 	return &FinishTool{}
+}
+
+// WithOnFinish sets an optional callback that Run calls with Summary before
+// returning [session.ErrSessionFinished]. It returns t for chaining.
+func (t *FinishTool) WithOnFinish(fn func(summary string)) *FinishTool {
+	t.onFinish = fn
+	return t
 }
 
 // Schema returns the LLM tool definition for the finish tool.
@@ -57,9 +66,13 @@ func (t *FinishTool) Schema() llm.Tool {
 	}
 }
 
-// Run records Summary and returns [session.ErrSessionFinished] so the harness
-// ends the session. It substitutes a default message when Summary is empty.
+// Run reports Summary to the configured callback and returns
+// [session.ErrSessionFinished] so the harness ends the session. It substitutes
+// a default message when Summary is empty.
 func (t *FinishTool) Run(_ context.Context, _ tools.Sandbox) (llm.Message, error) {
+	if t.onFinish != nil {
+		t.onFinish(t.Summary)
+	}
 	content := t.Summary
 	if content == "" {
 		content = "Session finished."

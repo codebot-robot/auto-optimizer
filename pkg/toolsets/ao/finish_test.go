@@ -55,8 +55,9 @@ func TestFinishTool_Schema(t *testing.T) {
 func TestFinishTool_Run(t *testing.T) {
 	ctx := t.Context()
 
-	// 1. Run with Summary populated
-	tool := NewFinishTool()
+	// 1. Run with Summary populated reports it to WithOnFinish
+	var gotSummary string
+	tool := NewFinishTool().WithOnFinish(func(summary string) { gotSummary = summary })
 	tool.Summary = "Implemented cache optimization"
 
 	msg, err := tool.Run(ctx, nil)
@@ -68,6 +69,9 @@ func TestFinishTool_Run(t *testing.T) {
 	}
 	if msg.Role != "tool" {
 		t.Errorf("msg.Role = %q, want 'tool'", msg.Role)
+	}
+	if gotSummary != "Implemented cache optimization" {
+		t.Errorf("onFinish summary = %q, want 'Implemented cache optimization'", gotSummary)
 	}
 
 	// 2. Run with empty Summary defaults content
