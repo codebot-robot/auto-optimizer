@@ -26,7 +26,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"strings"
+	"sync"
 
 	"github.com/gke-labs/auto-optimizer/pkg/llm"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
@@ -39,15 +42,82 @@ import (
 // as images/geminicli-toolbox/Dockerfile does.
 const ToolboxBinary = "geminicli-toolbox"
 
-// maxToolboxOutputSize limits the maximum captured bytes per output stream from
-// a toolbox invocation.
-const maxToolboxOutputSize = 8 * (1 << 20) // 8 MiB
+// limitedFileWriter spools up to limit bytes to a temporary file and discards
+// excess bytes so callers can drain streams without unbounded memory or disk usage.
+type limitedFileWriter struct {
+	mu        sync.Mutex
+	file      *os.File
+	limit     int64
+	written   int64
+	truncated bool
+	closed    bool
+}
 
-// runToolbox executes one toolbox tool inside the sandbox. It sends the tool
-// parameters as JSON on stdin to `geminicli-toolbox <name>` and caps each
-// output stream at [maxToolboxOutputSize] bytes. It reports non-zero exit codes
-// to the model as message content so the model can adjust its arguments and
-// retry.
+func newLimitedFileWriter(pattern string, limit int64) (*limitedFileWriter, error) {
+	f, err := os.CreateTemp("", pattern)
+	if err != nil {
+		return nil, err
+	}
+	return &limitedFileWriter{file: f, limit: limit}, nil
+}
+
+func (w *limitedFileWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(p) == 0 || w.truncated {
+		return len(p), nil
+	}
+	remaining := w.limit - w.written
+	chunk := p
+	if int64(len(chunk)) > remaining {
+		chunk = chunk[:max(remaining, 0)]
+	}
+	if len(chunk) > 0 {
+		n, err := w.file.Write(chunk)
+		w.written += int64(n)
+		if err != nil {
+			return n, err
+		}
+	}
+	w.truncated = len(chunk) < len(p)
+	return len(p), nil
+}
+
+func (w *limitedFileWriter) Truncated() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.truncated
+}
+
+func (w *limitedFileWriter) ReadAll() (string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, err := w.file.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	data, err := io.ReadAll(w.file)
+	return string(data), err
+}
+
+func (w *limitedFileWriter) Close(ctx context.Context) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	w.closed = true
+	if err := w.file.Close(); err != nil {
+		scoped.Log(ctx).V(2).Info("failed to close toolbox output file", "path", w.file.Name(), "error", err)
+	}
+	if err := os.Remove(w.file.Name()); err != nil && !os.IsNotExist(err) {
+		scoped.Log(ctx).V(2).Info("failed to remove toolbox output file", "path", w.file.Name(), "error", err)
+	}
+}
+
+// runToolbox executes one toolbox tool inside the sandbox: it sends the tool
+// parameters as JSON on stdin to `geminicli-toolbox <name>` and returns the tool
+// result. Tool failures (non-zero exit) are reported to the model as content,
+// so the model can correct its arguments and retry.
 func runToolbox(ctx context.Context, sandbox tools.Sandbox, name string, params any) (llm.Message, error) {
 	log := scoped.Log(ctx)
 	log.Info("running toolbox tool in sandbox", "tool.name", name)
@@ -57,8 +127,17 @@ func runToolbox(ctx context.Context, sandbox tools.Sandbox, name string, params 
 		return llm.Message{}, fmt.Errorf("failed to encode tool parameters: %w", err)
 	}
 
-	stdout := tools.NewLimitedWriter(maxToolboxOutputSize)
-	stderr := tools.NewLimitedWriter(maxToolboxOutputSize)
+	stdout, err := newLimitedFileWriter("ao-toolbox-stdout-*", maxShellOutputSize)
+	if err != nil {
+		return llm.Message{}, fmt.Errorf("creating toolbox stdout file: %w", err)
+	}
+	defer stdout.Close(ctx)
+
+	stderr, err := newLimitedFileWriter("ao-toolbox-stderr-*", maxShellOutputSize)
+	if err != nil {
+		return llm.Message{}, fmt.Errorf("creating toolbox stderr file: %w", err)
+	}
+	defer stderr.Close(ctx)
 
 	res, err := sandbox.ExecCommand(ctx, tools.ExecCommandOptions{
 		Command: []string{ToolboxBinary, name},
@@ -70,25 +149,27 @@ func runToolbox(ctx context.Context, sandbox tools.Sandbox, name string, params 
 		return llm.Message{}, err
 	}
 
-	if stdout.Truncated() || stderr.Truncated() {
-		log.Info("truncated toolbox output",
-			"tool.name", name,
-			"exit_code", res.ExitCode,
-			"stdout.truncated", stdout.Truncated(),
-			"stderr.truncated", stderr.Truncated(),
-		)
+	stdoutTrunc, stderrTrunc := stdout.Truncated(), stderr.Truncated()
+	if stdoutTrunc || stderrTrunc {
+		log.Info("truncated toolbox output", "tool.name", name, "exit_code", res.ExitCode, "stdout.truncated", stdoutTrunc, "stderr.truncated", stderrTrunc)
 	}
 
-	stdoutStr := stdout.String()
-	if stdout.Truncated() {
-		stdoutStr += fmt.Sprintf("\n[Output truncated at %d bytes]", stdout.Len())
+	stdoutStr, err := stdout.ReadAll()
+	if err != nil {
+		return llm.Message{}, fmt.Errorf("reading toolbox stdout: %w", err)
+	}
+	if stdoutTrunc {
+		stdoutStr += fmt.Sprintf("\n[Output truncated at %d bytes]", len(stdoutStr))
 	}
 
 	content := stdoutStr
 	if res.ExitCode != 0 {
-		stderrStr := stderr.String()
-		if stderr.Truncated() {
-			stderrStr += fmt.Sprintf("\n[Output truncated at %d bytes]", stderr.Len())
+		stderrStr, err := stderr.ReadAll()
+		if err != nil {
+			return llm.Message{}, fmt.Errorf("reading toolbox stderr: %w", err)
+		}
+		if stderrTrunc {
+			stderrStr += fmt.Sprintf("\n[Output truncated at %d bytes]", len(stderrStr))
 		}
 		detail := strings.TrimSpace(strings.Join([]string{stderrStr, stdoutStr}, "\n"))
 		content = fmt.Sprintf("Error: tool %q failed (exit code %d): %s", name, res.ExitCode, detail)
