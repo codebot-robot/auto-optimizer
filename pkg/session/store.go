@@ -52,7 +52,7 @@ type Metadata struct {
 
 	// Toolset names the toolset that defines the tools and system prompt for
 	// this session. Persisting it lets a resumed session run with the same
-	// tools its transcript recorded.
+	// tools its transcript was recorded against.
 	Toolset string `json:"toolset,omitempty"`
 
 	// Repo identifies the repository that owns this session when a run created

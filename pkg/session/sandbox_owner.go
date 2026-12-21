@@ -98,9 +98,9 @@ func (o *SandboxOwner) SetSandboxRestorer(fn func(ctx context.Context, sb *Sandb
 	o.restoreSandbox = fn
 }
 
-// ExtendLifecycle extends the active sandbox shutdown deadline by
-// [SandboxInactivityTimeout]. It returns nil when lifecycle extension is
-// disabled or no sandbox is active.
+// ExtendLifecycle sets the active sandbox shutdown deadline to
+// [SandboxInactivityTimeout] from now. It returns nil when lifecycle extension
+// is disabled or no sandbox is active.
 func (o *SandboxOwner) ExtendLifecycle(ctx context.Context) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
