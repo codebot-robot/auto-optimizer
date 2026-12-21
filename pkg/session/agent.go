@@ -1365,8 +1365,9 @@ func (h *Harness) CreateSandbox(ctx context.Context, session *Session) (*Sandbox
 	return h.createSandboxResource(ctx, session.sandboxID, session)
 }
 
-// CreateSandboxOptions configures a Kubernetes Sandbox resource created by
-// [Harness.CreateSandboxWithOptions].
+// CreateSandboxOptions configures a Kubernetes Sandbox resource created via
+// [Harness.CreateSandboxWithOptions], [Session.SetCreateSandboxOptions], or
+// [SandboxOwner.SetCreateSandboxOptions].
 type CreateSandboxOptions struct {
 	// Name names the Kubernetes Sandbox resource to create.
 	Name string
@@ -1395,8 +1396,10 @@ type CreateSandboxOptions struct {
 	// template.
 	PortalIntercept bool
 
-	// ExtendLifecycle reports whether tool execution extends the sandbox shutdown
-	// deadline. Runs leave this false so the sandbox expires at the run deadline.
+	// ExtendLifecycle controls whether [SandboxOwner.EnsureSandbox] and
+	// registry tool execution reset the active sandbox shutdown deadline to
+	// [SandboxInactivityTimeout] from now. Runs leave this false so the sandbox
+	// expires at the run deadline.
 	ExtendLifecycle bool
 }
 
@@ -1892,8 +1895,8 @@ const DefaultImage = "auto-optimizer.local/geminicli-toolbox:dev"
 // InitDefaults populates Image, Namespace, ControlPlaneNamespace,
 // SandboxdImage, HomeDir, ModelName, and ToolTimeout from environment variables
 // and built-in defaults. It sets Image directly from SANDBOX_IMAGE so callers
-// can distinguish an unset variable from an explicit override and fall back to
-// the toolset default or [DefaultImage].
+// can distinguish an empty or unset variable from a non-empty override and fall
+// back to the toolset default or [DefaultImage].
 func (o *RunOptions) InitDefaults() {
 	o.Image = os.Getenv("SANDBOX_IMAGE")
 
@@ -1941,10 +1944,10 @@ type TurnEvents interface {
 	// tool. Returning an error aborts the turn.
 	ApproveToolCall(ctx context.Context, call llm.ToolCall) (bool, error)
 
-	// ToolCallStarted runs immediately before an approved tool executes.
+	// ToolCallStarted runs immediately before an approved tool call starts.
 	ToolCallStarted(ctx context.Context, call llm.ToolCall)
 
-	// ToolCallFinished runs after an approved tool finishes executing.
+	// ToolCallFinished runs after an approved tool call completes.
 	// A non-nil err reports a tool failure or a session control-flow sentinel
 	// such as [ErrSessionFinished] or [ErrSessionWaiting].
 	ToolCallFinished(ctx context.Context, call llm.ToolCall, err error)
