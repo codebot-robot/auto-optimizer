@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package session implements the agentic loop of the sandboxed-tools example:
-// it sends the conversation to an LLM, and executes the tool calls the LLM
-// requests inside an Agent Sandbox, creating (and re-creating) the sandbox
-// on demand. It is shared by the interactive CLI (cmd/ao) and other front ends.
-// Forked from kubernetes-sigs/agent-sandbox/examples/sandboxed-tools (commit f83f2d87c1aeeb90407d8cfe9a0c1fad74044304).
+// Package session runs the agentic conversation loop between an LLM and an
+// Agent Sandbox. It sends messages to the LLM, executes requested tool calls
+// inside a Kubernetes sandbox, and persists session transcripts and filesystem
+// snapshots. Both the interactive CLI and background controllers use this
+// package. This package derives from
+// kubernetes-sigs/agent-sandbox/examples/sandboxed-tools at commit
+// f83f2d87c1aeeb90407d8cfe9a0c1fad74044304.
 package session
 
 import (
@@ -65,43 +67,57 @@ import (
 )
 
 var (
-	// ErrMaxTurns is returned when a session reaches its configured maximum turns limit.
+	// ErrMaxTurns reports that a turn cannot start another LLM call because the
+	// session or shared [TurnBudget] reached its configured turn limit.
 	ErrMaxTurns = errors.New("maximum turns reached")
 
-	// ErrSandboxExpired is returned when a sandbox has expired or been deleted.
+	// ErrSandboxExpired reports that a Kubernetes Sandbox resource no longer
+	// exists or passed its configured shutdown time. [Sandbox.CheckAlive] and
+	// [Sandbox.CheckAliveAndExtendLifecycle] wrap this sentinel.
 	ErrSandboxExpired = errors.New("sandbox expired or deleted")
 
-	// ErrSessionFinished is returned when a tool signals that the session should end.
+	// ErrSessionFinished reports that a tool requested the session to stop. The
+	// session loop appends the tool response and returns this sentinel to end
+	// the current turn instead of retrying or reporting a tool failure.
 	ErrSessionFinished = errors.New("session finished")
 
-	// ErrSessionWaiting is returned when a tool yields control so the session can wait durably.
+	// ErrSessionWaiting reports that a tool yielded control so the session can
+	// wait durably. The session loop returns this sentinel immediately without
+	// appending a tool response so the caller can suspend and resume the turn
+	// later.
 	ErrSessionWaiting = errors.New("session waiting")
 
-	// ErrPodNotFound is returned when a sandbox pod does not exist yet.
+	// ErrPodNotFound reports that the pod backing a [Sandbox] has no known name
+	// or does not exist yet in Kubernetes. [Sandbox.PodUID] wraps this sentinel.
 	ErrPodNotFound = errors.New("sandbox pod not found")
 )
 
-// SandboxInactivityTimeout is how long we keep sandboxes around after we last used them.
+// SandboxInactivityTimeout sets the default lifetime from creation or last
+// activity before Kubernetes deletes an idle sandbox.
 const SandboxInactivityTimeout = 5 * time.Minute
 
-// DefaultToolTimeout bounds how long a single tool invocation may run before
-// it is cancelled, so a hung command (e.g. "sleep 99999") fails fast instead
-// of blocking the agent loop indefinitely.
+// DefaultToolTimeout sets the default maximum duration for a single tool
+// invocation so hung commands fail fast instead of blocking the agent loop.
 const DefaultToolTimeout = 2 * time.Minute
 
-// DefaultSandboxdImage is the default container image containing the sandboxd binary.
-// It matches the image built and loaded into kind by dev/tasks/deploy-to-kube.
+// DefaultSandboxdImage names the fallback init container image that supplies
+// the sandboxd binary when [RunOptions.SandboxdImage] is empty. It matches the
+// image that dev/tasks/deploy-to-kube builds and loads into kind.
 const DefaultSandboxdImage = "auto-optimizer.local/sandboxd:dev"
 
-// PortalInterceptLabel is the pod template label key that opts a sandbox pod into
-// service-portals transparent network interception.
+// PortalInterceptLabel names the pod template label key that opts a sandbox
+// pod into service-portals transparent network interception. Setting this label
+// to "true" enables interception.
 const PortalInterceptLabel = "service-portal.gke.io/intercept"
 
-// ProcessClientFactory is a function that creates a processv1.ProcessServiceClient for a sandbox.
-// Used in tests to connect to mock/fake sandboxd servers without network port-forwarding.
+// ProcessClientFactory creates a [processv1.ProcessServiceClient] for sb and
+// returns an optional cleanup function that [Sandbox.Close] invokes. Tests pass
+// a custom factory to [SandboxClient.SetProcessClientFactory] to connect to
+// fake sandboxd servers without cluster networking or port-forwarding.
 type ProcessClientFactory func(ctx context.Context, sb *Sandbox) (processv1.ProcessServiceClient, func(), error)
 
-// SandboxClient is a simple low-level client for managing Sandbox resources directly.
+// SandboxClient manages Kubernetes Sandbox resources and tracks active
+// [Sandbox] handles in the current process.
 type SandboxClient struct {
 	agentsClient agentsclientset.Interface
 	coreClient   corev1client.CoreV1Interface
@@ -117,16 +133,19 @@ type SandboxClient struct {
 	sandboxes map[types.NamespacedName]*Sandbox
 }
 
-// SetProcessClientFactory configures a custom factory for creating ProcessServiceClient connections.
-// Primarily used in tests to connect to mock/fake sandboxd servers.
+// SetProcessClientFactory installs f as the factory that [Sandbox] instances
+// use when initializing their sandboxd client. Passing nil restores default
+// cluster connectivity over pod IP or port-forwarding.
 func (c *SandboxClient) SetProcessClientFactory(f ProcessClientFactory) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	c.processClientFactory = f
 }
 
-// NewSandboxClientWithClients creates a SandboxClient with explicit Kubernetes clients,
-// primarily for testing with fake clientsets.
+// NewSandboxClientWithClients returns a [SandboxClient] using the given
+// agent-sandbox and core Kubernetes clients. Tests use it to inject fake
+// clientsets without a [rest.Config], SPDY port-forwarding, or environment
+// connectivity overrides.
 func NewSandboxClientWithClients(agentsClient agentsclientset.Interface, coreClient corev1client.CoreV1Interface) *SandboxClient {
 	return &SandboxClient{
 		agentsClient: agentsClient,
@@ -135,9 +154,9 @@ func NewSandboxClientWithClients(agentsClient agentsclientset.Interface, coreCli
 	}
 }
 
-// GetRESTConfig loads the kubernetes client configuration, preferring
-// local kubeconfig (or KUBECONFIG) if present, and falling back to
-// in-cluster configuration.
+// GetRESTConfig loads a Kubernetes [rest.Config] for cluster access. It tries
+// standard kubeconfig loading rules such as KUBECONFIG first and falls back to
+// in-cluster service account configuration when kubeconfig loading fails.
 func GetRESTConfig() (*rest.Config, error) {
 	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
 	configOverrides := &clientcmd.ConfigOverrides{}
@@ -153,7 +172,10 @@ func GetRESTConfig() (*rest.Config, error) {
 	return nil, fmt.Errorf("failed to load kubeconfig (%v) or in-cluster config (%w)", err, inClusterErr)
 }
 
-// NewSandboxClient initializes a new SandboxClient using the provided rest.Config.
+// NewSandboxClient returns a [SandboxClient] with Kubernetes clients built from
+// restConfig. It reads AO_SANDBOX_CONNECTIVITY from the environment to control
+// whether sandboxes connect via pod IP, SPDY port-forwarding, or automatic
+// fallback.
 func NewSandboxClient(restConfig *rest.Config) (*SandboxClient, error) {
 	httpClient, err := rest.HTTPClientFor(restConfig)
 	if err != nil {
@@ -1736,7 +1758,10 @@ func (h *Harness) createSandboxResourceWithMetadata(ctx context.Context, id type
 	return sandbox, nil
 }
 
-// DeleteSandbox deletes the Sandbox resource.
+// DeleteSandbox closes sb, deletes its Kubernetes Sandbox resource, and removes
+// it from c's tracked sandboxes. When sb does not track a live Sandbox
+// resource, DeleteSandbox closes its local connection and returns nil without
+// calling Kubernetes. It treats a Kubernetes NotFound error as success.
 func (c *SandboxClient) DeleteSandbox(ctx context.Context, sb *Sandbox) error {
 	if closeErr := sb.Close(); closeErr != nil {
 		scoped.Log(ctx).V(2).Info("error closing sandbox connection", "error", closeErr)
@@ -1761,8 +1786,9 @@ func (c *SandboxClient) DeleteSandbox(ctx context.Context, sb *Sandbox) error {
 	return nil
 }
 
-// ReleaseSandbox releases the local handle to a sandbox without deleting
-// the underlying Sandbox resource in Kubernetes.
+// ReleaseSandbox closes sb's local connection and removes it from c's tracked
+// sandboxes without deleting the Kubernetes Sandbox resource. It does nothing
+// when c or sb is nil.
 func (c *SandboxClient) ReleaseSandbox(sb *Sandbox) {
 	if c == nil || sb == nil {
 		return
@@ -1775,8 +1801,8 @@ func (c *SandboxClient) ReleaseSandbox(sb *Sandbox) {
 	c.mutex.Unlock()
 }
 
-// TrackedSandboxesCount returns the number of active sandboxes tracked by this client.
-// It exists for tests and metrics.
+// TrackedSandboxesCount returns the number of [Sandbox] handles that c
+// currently tracks, or 0 when c is nil.
 func (c *SandboxClient) TrackedSandboxesCount() int {
 	if c == nil {
 		return 0
@@ -1786,7 +1812,10 @@ func (c *SandboxClient) TrackedSandboxesCount() int {
 	return len(c.sandboxes)
 }
 
-// DeleteSandboxByName deletes a sandbox by namespace and name.
+// DeleteSandboxByName deletes the Kubernetes Sandbox resource matching
+// namespace and name. When c tracks a matching [Sandbox], it delegates to
+// [SandboxClient.DeleteSandbox] to close local connections and untrack the
+// handle. It treats a Kubernetes NotFound error as success.
 func (c *SandboxClient) DeleteSandboxByName(ctx context.Context, namespace, name string) error {
 	id := types.NamespacedName{Namespace: namespace, Name: name}
 	c.mutex.Lock()
@@ -1803,7 +1832,8 @@ func (c *SandboxClient) DeleteSandboxByName(ctx context.Context, namespace, name
 	return nil
 }
 
-// AgentsClient returns the underlying agentsclientset.Interface.
+// AgentsClient returns the underlying [agentsclientset.Interface] for c, or nil
+// when c is nil.
 func (c *SandboxClient) AgentsClient() agentsclientset.Interface {
 	if c == nil {
 		return nil
@@ -1811,7 +1841,9 @@ func (c *SandboxClient) AgentsClient() agentsclientset.Interface {
 	return c.agentsClient
 }
 
-// GetSandboxResource fetches the Sandbox custom resource from Kubernetes.
+// GetSandboxResource fetches the Kubernetes [sandboxv1beta1.Sandbox] resource
+// matching namespace and name. It returns an error when c or its agent-sandbox
+// client is nil.
 func (c *SandboxClient) GetSandboxResource(ctx context.Context, namespace, name string) (*sandboxv1beta1.Sandbox, error) {
 	if c == nil || c.agentsClient == nil {
 		return nil, errors.New("no agentsClient available")
@@ -1819,7 +1851,9 @@ func (c *SandboxClient) GetSandboxResource(ctx context.Context, namespace, name 
 	return c.agentsClient.AgentsV1beta1().Sandboxes(namespace).Get(ctx, name, metav1.GetOptions{})
 }
 
-// DeleteAllSandboxes deletes all active Sandboxes tracked by this client.
+// DeleteAllSandboxes calls [SandboxClient.DeleteSandbox] on every [Sandbox]
+// that c currently tracks. It attempts to delete every tracked sandbox even
+// when one fails and returns all errors combined with [errors.Join].
 func (c *SandboxClient) DeleteAllSandboxes(ctx context.Context) error {
 	var errs []error
 
