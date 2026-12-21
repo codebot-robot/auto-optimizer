@@ -27,22 +27,26 @@ import (
 
 var _ tools.Tool = &GetPullRequestTool{}
 
-// GetPullRequestFunc fetches pull request details for a number in the session's repository.
+// GetPullRequestFunc fetches pull request details for number in the session's
+// repository.
 type GetPullRequestFunc func(ctx context.Context, number int) (*forge.PullRequestDetails, error)
 
-// GetPullRequestTool reads pull request metadata, comments, reviews, and check runs in the control plane.
+// GetPullRequestTool reads pull request metadata, comments, reviews, and check
+// runs through the control plane.
 type GetPullRequestTool struct {
 	getter GetPullRequestFunc
 
+	// Number is the positive pull request number in the session's repository.
 	Number int `json:"number"`
 }
 
-// NewGetPullRequestTool returns a new GetPullRequestTool instance.
+// NewGetPullRequestTool returns a GetPullRequestTool that fetches pull request
+// details through getter.
 func NewGetPullRequestTool(getter GetPullRequestFunc) *GetPullRequestTool {
 	return &GetPullRequestTool{getter: getter}
 }
 
-// Schema implements tools.Tool.
+// Schema returns the LLM tool definition for the get_pull_request tool.
 func (t *GetPullRequestTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -64,7 +68,10 @@ func (t *GetPullRequestTool) Schema() llm.Tool {
 	}
 }
 
-// Run implements tools.Tool.
+// Run clears Number for reuse, validates that Number is positive, calls the
+// configured [GetPullRequestFunc], and returns the details as indented JSON. It
+// returns an error when the session belongs to no run, Number is not positive,
+// or the callback returns nil details.
 func (t *GetPullRequestTool) Run(ctx context.Context, _ tools.Sandbox) (llm.Message, error) {
 	number := t.Number
 	t.Number = 0

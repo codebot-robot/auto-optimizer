@@ -36,34 +36,49 @@ var _ tools.Tool = &ListPullRequestsTool{}
 
 // PullRequestSummary describes a pull request without its body.
 type PullRequestSummary struct {
-	Number    int       `json:"number"`
-	Title     string    `json:"title"`
-	State     string    `json:"state"`
-	Merged    bool      `json:"merged"`
-	Head      string    `json:"head"`
-	URL       string    `json:"url"`
+	// Number is the forge-assigned pull request number.
+	Number int `json:"number"`
+	// Title is the pull request title.
+	Title string `json:"title"`
+	// State is the lifecycle state from the forge, such as "open" or "closed".
+	State string `json:"state"`
+	// Merged reports whether the forge merged the pull request.
+	Merged bool `json:"merged"`
+	// Head is the source branch name.
+	Head string `json:"head"`
+	// URL is the web URL of the pull request.
+	URL string `json:"url"`
+	// UpdatedAt is the timestamp when the forge last updated the pull request.
 	UpdatedAt time.Time `json:"updatedAt,omitempty"`
 }
 
-// ListPullRequestsFunc lists pull requests in the session's repository,
-// optionally filtered by head branch prefix.
+// ListPullRequestsFunc lists pull requests in the session's repository. When
+// headPrefix is non-empty, implementations may filter results to pull requests
+// whose head branch starts with headPrefix.
 type ListPullRequestsFunc func(ctx context.Context, headPrefix string) ([]forge.PullRequest, error)
 
-// ListPullRequestsTool lists recent pull requests in the session's repository through the control plane.
+// ListPullRequestsTool lists recent pull requests in the session's repository
+// through the control plane.
 type ListPullRequestsTool struct {
 	lister ListPullRequestsFunc
 
-	State      string `json:"state"`
+	// State filters pull requests by lifecycle state. Valid values are "open",
+	// "closed", and "all". An empty value defaults to "all".
+	State string `json:"state"`
+	// HeadPrefix filters pull requests to those whose head branch starts with
+	// this prefix.
 	HeadPrefix string `json:"head_prefix"`
-	Limit      *int   `json:"limit,omitempty"`
+	// Limit caps the number of pull request summaries that Run returns. Run
+	// defaults a nil Limit to 20 and clamps values above 100 to 100.
+	Limit *int `json:"limit,omitempty"`
 }
 
-// NewListPullRequestsTool returns a new ListPullRequestsTool instance.
+// NewListPullRequestsTool returns a ListPullRequestsTool that queries lister.
 func NewListPullRequestsTool(lister ListPullRequestsFunc) *ListPullRequestsTool {
 	return &ListPullRequestsTool{lister: lister}
 }
 
-// Schema implements tools.Tool.
+// Schema returns the LLM tool definition for the list_pull_requests tool.
 func (t *ListPullRequestsTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -93,7 +108,10 @@ func (t *ListPullRequestsTool) Schema() llm.Tool {
 	}
 }
 
-// Run implements tools.Tool.
+// Run clears the input fields for reuse, validates State and Limit, calls the
+// configured [ListPullRequestsFunc], filters the results, and returns compact
+// [PullRequestSummary] records as indented JSON. It returns an error when the
+// session belongs to no run, State is unrecognized, or Limit is not positive.
 func (t *ListPullRequestsTool) Run(ctx context.Context, _ tools.Sandbox) (llm.Message, error) {
 	stateFilter, headPrefix, limitPtr := strings.ToLower(strings.TrimSpace(t.State)), t.HeadPrefix, t.Limit
 	t.State, t.HeadPrefix, t.Limit = "", "", nil
