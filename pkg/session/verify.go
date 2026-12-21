@@ -36,24 +36,27 @@ const (
 	verifyLogTruncatedNotice = "\n[output truncated at 10 MiB]\n"
 )
 
-// VerifyResult contains the exit code and the output tail of a verify command.
+// VerifyResult holds the exit code and bounded output tail from a goal verify
+// command.
 type VerifyResult struct {
+	// ExitCode records the process exit status returned by the sandbox command.
+	// It stays zero when the command fails to complete and returns an execution
+	// error.
 	ExitCode int
-	Tail     string // last tailLines lines of combined stdout and stderr, capped at 64 KiB
+
+	// Tail holds the final lines of combined stdout and stderr from the verify
+	// command, capped at 64 KiB.
+	Tail string
 }
 
-// RunVerify runs a goal's verify command in the sandbox at repoDir and keeps
-// the last tailLines lines of combined stdout and stderr, capped at 64 KiB.
-// When tailLines is zero or negative, RunVerify defaults to 50 lines.
-// If the command fails to complete after producing output, RunVerify returns a
-// partial VerifyResult with the captured tail alongside the error.
+// RunVerify runs a goal verify command inside the sandbox through
+// [Sandbox.RunVerifyTo] without streaming to a separate log writer.
 func (s *Sandbox) RunVerify(ctx context.Context, repoDir, command string, tailLines int) (*VerifyResult, error) {
 	return s.RunVerifyTo(ctx, repoDir, command, tailLines, nil)
 }
 
-// RunVerifyTo runs a goal's verify command in the sandbox at repoDir, keeps
-// the bounded output tail in [VerifyResult], and tees combined stdout and
-// stderr to logOut when non-nil up to a 10 MiB cap.
+// RunVerifyTo runs a goal verify command inside the sandbox through
+// [RunVerifyTo]. It returns an error when the receiver is nil.
 func (s *Sandbox) RunVerifyTo(ctx context.Context, repoDir, command string, tailLines int, logOut io.Writer) (*VerifyResult, error) {
 	if s == nil {
 		return nil, errors.New("sandbox is nil")
@@ -61,16 +64,24 @@ func (s *Sandbox) RunVerifyTo(ctx context.Context, repoDir, command string, tail
 	return RunVerifyTo(ctx, s, repoDir, command, tailLines, logOut)
 }
 
-// RunVerify runs a goal's verify command in sb at repoDir and keeps the last
-// tailLines lines of combined stdout and stderr, capped at 64 KiB.
+// RunVerify runs a goal verify command in sb through [RunVerifyTo] without
+// streaming to a separate log writer.
 func RunVerify(ctx context.Context, sb tools.Sandbox, repoDir, command string, tailLines int) (*VerifyResult, error) {
 	return RunVerifyTo(ctx, sb, repoDir, command, tailLines, nil)
 }
 
-// RunVerifyTo runs a goal's verify command in sb at repoDir, keeps the bounded
-// output tail in [VerifyResult], and tees combined stdout and stderr to logOut
-// when non-nil up to a 10 MiB cap.
-// Write errors on logOut are logged and do not abort the verify command.
+// RunVerifyTo runs command under "sh -c" in sb and returns its exit status and
+// bounded output tail. When repoDir is non-empty, it changes into the
+// shell-quoted repoDir before running command. It retains the last tailLines
+// lines of combined stdout and stderr, capped at 64 KiB, and defaults to 50
+// lines when tailLines is zero or negative. When logOut is non-nil, it tees
+// combined stdout and stderr to logOut up to 10 MiB and appends a truncation
+// notice once output exceeds that limit. It logs write errors on logOut and
+// keeps the verify command running. When the command completes with a non-zero
+// exit status, RunVerifyTo returns a populated [VerifyResult] and a nil error.
+// When command execution fails after producing output, RunVerifyTo returns a
+// partial [VerifyResult] containing the captured tail alongside the error. It
+// returns an error when sb is nil.
 func RunVerifyTo(ctx context.Context, sb tools.Sandbox, repoDir, command string, tailLines int, logOut io.Writer) (*VerifyResult, error) {
 	if sb == nil {
 		return nil, errors.New("sandbox is nil")
@@ -106,7 +117,11 @@ func RunVerifyTo(ctx context.Context, sb tools.Sandbox, repoDir, command string,
 	}, nil
 }
 
-// VerifyEventData builds the event data payload for verify_passed and verify_failed events.
+// VerifyEventData builds the event payload map for verify_passed and
+// verify_failed run events. When res is non-nil, it includes "exitCode" if
+// includeExitCode is true and "tail" if res.Tail is non-empty. When logName is
+// non-empty, it includes "logFile". It returns nil when no fields qualify for
+// inclusion.
 func VerifyEventData(res *VerifyResult, includeExitCode bool, logName string) map[string]any {
 	data := make(map[string]any, 3)
 	if res != nil {

@@ -16,9 +16,10 @@ package session
 
 import "fmt"
 
-// ValidateSessionName validates that the session name is valid.
-// We use session names in kubernetes and in filesystem paths,
-// so we limit the characters allowed (lowercase alphanumeric) and the length (max 40 characters).
+// ValidateSessionName validates a session name for use in Kubernetes resource
+// names and filesystem paths. It returns an error when sessionName is empty,
+// exceeds 40 characters, or contains any character outside ASCII lowercase
+// letters and digits.
 func ValidateSessionName(sessionName string) error {
 	if !isLowerAlphaNumeric(sessionName) {
 		return fmt.Errorf("session name must be lowercase alphanumeric")
