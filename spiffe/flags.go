@@ -77,13 +77,27 @@ func ParseIdentity(specification string) (Identity, error) {
 		}
 	}
 
-	if identity.Namespace == "" {
-		return Identity{}, errors.New("identity requires namespace")
-	}
-	if identity.ServiceAccount == "" {
-		return Identity{}, errors.New("identity requires service-account")
+	if err := validateIdentity(identity); err != nil {
+		return Identity{}, err
 	}
 	return identity, nil
+}
+
+func formatIdentity(identity Identity) string {
+	parts := []string{
+		"namespace=" + identity.Namespace,
+		"service-account=" + identity.ServiceAccount,
+	}
+	if identity.SecretName != "" {
+		parts = append(parts, "secret="+identity.SecretName)
+	}
+	if identity.BundleConfigMapName != "" {
+		parts = append(parts, "bundle-configmap="+identity.BundleConfigMapName)
+	}
+	if identity.ServiceName != "" {
+		parts = append(parts, "service="+identity.ServiceName)
+	}
+	return strings.Join(parts, ",")
 }
 
 type identityListFlag struct {
@@ -96,16 +110,20 @@ func (f *identityListFlag) String() string {
 	}
 	parts := make([]string, len(*f.identities))
 	for i, identity := range *f.identities {
-		parts[i] = fmt.Sprintf("namespace=%s,service-account=%s", identity.Namespace, identity.ServiceAccount)
+		parts[i] = formatIdentity(identity)
 	}
 	return strings.Join(parts, ";")
 }
 
 func (f *identityListFlag) Set(value string) error {
-	identity, err := ParseIdentity(value)
-	if err != nil {
-		return err
+	var parsed []Identity
+	for spec := range strings.SplitSeq(value, ";") {
+		identity, err := ParseIdentity(spec)
+		if err != nil {
+			return err
+		}
+		parsed = append(parsed, identity)
 	}
-	*f.identities = append(*f.identities, identity)
+	*f.identities = append(*f.identities, parsed...)
 	return nil
 }
