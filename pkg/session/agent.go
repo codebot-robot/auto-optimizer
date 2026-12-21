@@ -201,32 +201,38 @@ func NewSandboxClient(restConfig *rest.Config) (*SandboxClient, error) {
 	}, nil
 }
 
-// TokenUsage tracks LLM token counts observed across a session.
+// TokenUsage tracks LLM token counts observed across a [Session].
 type TokenUsage struct {
-	// LastPromptTokens is the prompt_tokens count from the most recent LLM
-	// response that reported prompt tokens.
+	// LastPromptTokens holds the prompt token count from the most recent LLM
+	// response that reported a positive prompt count.
 	LastPromptTokens int64
 
-	// TotalPromptTokens is the cumulative prompt_tokens reported across LLM calls.
+	// TotalPromptTokens holds the cumulative prompt token count reported across
+	// LLM calls in the session.
 	TotalPromptTokens int64
 
-	// TotalCompletionTokens is the cumulative completion_tokens reported across LLM calls.
+	// TotalCompletionTokens holds the cumulative completion token count
+	// reported across LLM calls in the session.
 	TotalCompletionTokens int64
 }
 
-// Session represents an agentic "chat" session (a stream of messages / tools calls etc).
+// Session holds the conversation transcript, token usage, and sandbox binding
+// for one agentic session. [Harness.NewSession] and [Harness.LoadSession]
+// construct sessions backed by a [Store] and a [SandboxOwner].
 type Session struct {
-	// Name is the identifier for the session
+	// Name uniquely identifies the session in its [Store] and names its
+	// default sandbox and snapshot directory.
 	Name string
 
 	// client is the sandbox client to use to interact with the cluster
 	client *SandboxClient
 
-	// HomeDir is the home directory inside the sandbox.
-	// For interactive sessions without a workspace claim, an emptyDir volume
-	// is mounted here and persisted across sandbox restarts via snapshot/restore.
-	// For runs and sessions backed by a workspace claim, this directory is mounted
-	// on the claim so files persist across sandboxes with no snapshot or restore step.
+	// HomeDir names the home directory inside the sandbox. Without a workspace
+	// claim, Kubernetes mounts an emptyDir volume at HomeDir and
+	// [Session.SnapshotFS] and [Session.RestoreFS] persist its contents across
+	// sandbox restarts. With a workspace claim, Kubernetes mounts the claim's
+	// home subpath at HomeDir so files persist across sandboxes without
+	// snapshot or restore steps.
 	HomeDir string
 
 	// stateDir is the root directory for session state and snapshots.
@@ -235,9 +241,9 @@ type Session struct {
 	// sessionStore is the store for session state.
 	sessionStore Store
 
-	// Metadata records where the session came from (its parent, if any) and
-	// which toolset it runs with. It is persisted when the session is
-	// created; sessions recorded before metadata existed have zero values.
+	// Metadata records the session's lineage, toolset, and run association.
+	// The store persists Metadata when it creates the session. Legacy sessions
+	// recorded before metadata existed leave Metadata at its zero value.
 	Metadata Metadata
 
 	// messagesMu protects messages against concurrent reads (e.g. Messages())
@@ -259,7 +265,8 @@ type Session struct {
 	harness      *Harness
 }
 
-// SetSandboxOwner assigns the shared or owned SandboxOwner to this session.
+// SetSandboxOwner assigns owner as s's [SandboxOwner]. When owner is non-nil
+// and has no harness yet, SetSandboxOwner binds owner to s's [Harness].
 func (s *Session) SetSandboxOwner(owner *SandboxOwner) {
 	s.ownerMu.Lock()
 	defer s.ownerMu.Unlock()
@@ -269,7 +276,9 @@ func (s *Session) SetSandboxOwner(owner *SandboxOwner) {
 	}
 }
 
-// SandboxOwner returns the session's SandboxOwner, creating one if not yet set.
+// SandboxOwner returns s's [SandboxOwner]. When none is assigned yet, it lazily
+// creates a standalone owner named after s.Name with lifecycle extension
+// enabled and [Session.RestoreFS] configured as its restorer.
 func (s *Session) SandboxOwner() *SandboxOwner {
 	s.ownerMu.Lock()
 	defer s.ownerMu.Unlock()
@@ -292,28 +301,33 @@ func (s *Session) newAloneSandboxOwner() *SandboxOwner {
 	return owner
 }
 
-// ActiveSandbox returns the current active sandbox, or nil if none is provisioned.
+// ActiveSandbox returns the currently bound [Sandbox] from
+// [Session.SandboxOwner], or nil when no sandbox is active.
 func (s *Session) ActiveSandbox() *Sandbox {
 	return s.SandboxOwner().ActiveSandbox()
 }
 
-// SetCreateSandboxOptions configures the options used when creating a sandbox on demand.
+// SetCreateSandboxOptions forwards opts to
+// [SandboxOwner.SetCreateSandboxOptions] on s's [SandboxOwner].
 func (s *Session) SetCreateSandboxOptions(opts CreateSandboxOptions) {
 	s.SandboxOwner().SetCreateSandboxOptions(opts)
 }
 
-// SetSandboxPreparer configures the preparation step executed on a ready sandbox
-// before any tool call runs in it.
+// SetSandboxPreparer forwards fn to [SandboxOwner.SetSandboxPreparer] on s's
+// [SandboxOwner].
 func (s *Session) SetSandboxPreparer(fn func(ctx context.Context, sb *Sandbox) error) {
 	s.SandboxOwner().SetSandboxPreparer(fn)
 }
 
-// HasWorkspaceClaim reports whether the session's sandbox is backed by a workspace claim.
+// HasWorkspaceClaim reports whether s's [SandboxOwner] configures a workspace
+// claim for sandbox creation.
 func (s *Session) HasWorkspaceClaim() bool {
 	return s.SandboxOwner().HasWorkspaceClaim()
 }
 
-// SetActiveSandbox binds an existing sandbox to the session.
+// SetActiveSandbox binds sb on s's [SandboxOwner] via
+// [SandboxOwner.SetActiveSandbox]. When sb is non-nil, it also updates s's
+// target sandbox identifier to match sb.
 func (s *Session) SetActiveSandbox(sb *Sandbox) {
 	s.SandboxOwner().SetActiveSandbox(sb)
 	if sb != nil {
@@ -335,7 +349,8 @@ func (s *Session) TokenUsage() TokenUsage {
 	return s.usage
 }
 
-// SetTokenUsage initializes the session's observed LLM token counts.
+// SetTokenUsage replaces s's recorded [TokenUsage] counters. Callers use it
+// when resuming a session whose token counts come from external state.
 func (s *Session) SetTokenUsage(usage TokenUsage) {
 	s.usageMu.Lock()
 	defer s.usageMu.Unlock()
@@ -357,7 +372,9 @@ func (s *Session) recordTokenUsage(u *llm.TokenUsage) {
 	}
 }
 
-// AddMessages appends messages to the session, persisting them to the session store.
+// AddMessages persists messages to s's [Store] and then appends them to s's
+// in-memory transcript. When persistence fails, it returns an error without
+// modifying the in-memory transcript.
 func (s *Session) AddMessages(ctx context.Context, messages ...llm.Message) error {
 	if err := s.sessionStore.AppendMessages(ctx, s.Name, messages...); err != nil {
 		return fmt.Errorf("failed to persist messages: %w", err)
@@ -1229,7 +1246,9 @@ func (s *Sandbox) ExecCommand(ctx context.Context, opts tools.ExecCommandOptions
 	return res, err
 }
 
-// SetStateDir configures the state directory for this session.
+// SetStateDir sets the root directory where s stores filesystem snapshots under
+// <dir>/<session-name>/fs. Leaving it empty defaults to
+// $HOME/.local/auto-optimizer.
 func (s *Session) SetStateDir(dir string) {
 	s.stateDir = dir
 }
@@ -1255,7 +1274,10 @@ func (s *Session) getBackupDir() (string, error) {
 	return dir, nil
 }
 
-// FindLatestBackup searches for the latest backup tarball in the session's backup directory.
+// FindLatestBackup returns the path to the newest backup-*.tar.gz archive in
+// s's backup directory, creating that directory and any missing parents with
+// mode 0700 if needed. It selects the last archive in lexicographical order and
+// returns an empty string with a nil error when no backups exist.
 func (s *Session) FindLatestBackup() (string, error) {
 	dir, err := s.getBackupDir()
 	if err != nil {
@@ -1274,7 +1296,11 @@ func (s *Session) FindLatestBackup() (string, error) {
 	return matches[len(matches)-1], nil
 }
 
-// PruneBackups deletes older backups, keeping only the most recent keepCount backups.
+// PruneBackups deletes the oldest backup-*.tar.gz archives in s's backup
+// directory so at most keepCount newest archives remain. It logs individual
+// file removal errors instead of returning them so pruning continues across
+// remaining files. It returns an error only when preparing or globbing the
+// backup directory fails.
 func (s *Session) PruneBackups(ctx context.Context, keepCount int) error {
 	log := scoped.Log(ctx)
 	dir, err := s.getBackupDir()
@@ -1303,7 +1329,10 @@ func (s *Session) PruneBackups(ctx context.Context, keepCount int) error {
 	return nil
 }
 
-// RestoreFS restores the filesystem in the sandbox from the latest local backup tarball, if one exists.
+// RestoreFS extracts the latest local backup archive into s.HomeDir inside sb
+// using tar. It returns nil immediately when s or sb is nil or when
+// [Session.FindLatestBackup] finds no backup. It returns an error when locating
+// or opening the archive fails, command execution fails, or tar exits non-zero.
 func (s *Session) RestoreFS(ctx context.Context, sb *Sandbox) error {
 	if s == nil || sb == nil {
 		return nil
@@ -1345,7 +1374,13 @@ func (s *Session) RestoreFS(ctx context.Context, sb *Sandbox) error {
 	return nil
 }
 
-// SnapshotFS archives the filesystem in the sandbox and saves it to a new timestamped backup inside the session's backup directory.
+// SnapshotFS archives s.HomeDir inside sb with tar and writes a timestamped
+// backup-*.tar.gz file in s's backup directory. It streams into a temporary
+// file, syncs it, and renames it into place so interrupted snapshots never
+// leave partial archives behind. After saving the snapshot, it calls
+// [Session.PruneBackups] to retain the 5 newest backups and logs any pruning
+// error without failing the snapshot. It returns nil immediately when s or sb
+// is nil.
 func (s *Session) SnapshotFS(ctx context.Context, sb *Sandbox) error {
 	if s == nil || sb == nil {
 		return nil
