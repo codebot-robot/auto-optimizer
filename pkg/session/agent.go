@@ -2167,6 +2167,9 @@ type Harness struct {
 	// extraTools holds run-scoped tools attached to this harness instance.
 	extraTools []tools.Tool
 
+	// extraToolHook observes each extra tool invocation after it runs.
+	extraToolHook func(ctx context.Context, tool tools.Tool, err error)
+
 	// messageSource delivers pending messages to the session before each model call.
 	messageSource MessageSource
 }
@@ -2240,6 +2243,17 @@ func (h *Harness) TurnBudget() *TurnBudget {
 func (h *Harness) WithExtraTools(extra ...tools.Tool) *Harness {
 	c := *h
 	c.extraTools = slices.Clone(extra)
+	return &c
+}
+
+// WithExtraToolHook returns a shallow copy of h configured with fn. After an
+// extra tool runs, h calls fn with the final per-call [tools.Tool] invocation
+// and its error. It skips fn when argument parsing fails, and on a dead-sandbox
+// retry it calls fn once with the retried invocation. Passing nil clears the
+// hook.
+func (h *Harness) WithExtraToolHook(fn func(ctx context.Context, tool tools.Tool, err error)) *Harness {
+	c := *h
+	c.extraToolHook = fn
 	return &c
 }
 
@@ -2604,13 +2618,18 @@ func (h *Harness) executeToolCalls(ctx context.Context, session *Session, events
 			} else if active := session.ActiveSandbox(); active != nil {
 				sb = active
 			}
+			var lastInvocation tools.Tool
 			toolMsg, callErr = h.callWithSandboxRetry(ctx, session, tc.Function.Name, sb, func(s tools.Sandbox) (llm.Message, error) {
 				invocation, err := parseToolInvocation(extraTool, tc.Function.Arguments)
 				if err != nil {
 					return llm.Message{}, err
 				}
+				lastInvocation = invocation
 				return invocation.Run(ctx, s)
 			})
+			if h.extraToolHook != nil && lastInvocation != nil {
+				h.extraToolHook(ctx, lastInvocation, callErr)
+			}
 			events.ToolCallFinished(ctx, tc, callErr)
 		} else {
 			sandbox, err := h.ensureSandbox(ctx, session)

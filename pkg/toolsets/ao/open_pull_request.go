@@ -37,7 +37,7 @@ type OpenPullRequestExpectation struct {
 }
 
 // OpenPullRequestRequest holds the validated parameters that
-// [OpenPullRequestTool] passes to its request or inline opener callback.
+// [OpenPullRequestTool] passes to an [OpenPullRequestFunc] for inline creation.
 type OpenPullRequestRequest struct {
 	// Repository is the target remote repository URL.
 	Repository string
@@ -75,9 +75,8 @@ type OpenPullRequestFunc func(ctx context.Context, req OpenPullRequestRequest) (
 // records the request and returns [session.ErrPullRequestRequested] so the
 // control plane ends the session and pushes the commits.
 type OpenPullRequestTool struct {
-	expected  OpenPullRequestExpectation
-	opener    OpenPullRequestFunc
-	onRequest func(OpenPullRequestRequest)
+	expected OpenPullRequestExpectation
+	opener   OpenPullRequestFunc
 
 	// Repository is the target repository URL. Run defaults it when empty.
 	Repository string `json:"repository,omitempty"`
@@ -101,14 +100,6 @@ func NewOpenPullRequestTool(expected OpenPullRequestExpectation) *OpenPullReques
 // request inline while keeping the session running. It returns t for chaining.
 func (t *OpenPullRequestTool) WithOpener(fn OpenPullRequestFunc) *OpenPullRequestTool {
 	t.opener = fn
-	return t
-}
-
-// WithOnRequest sets an optional callback that Run calls with the validated
-// pull request parameters before returning [session.ErrPullRequestRequested].
-// It returns t for chaining.
-func (t *OpenPullRequestTool) WithOnRequest(fn func(OpenPullRequestRequest)) *OpenPullRequestTool {
-	t.onRequest = fn
 	return t
 }
 
@@ -159,19 +150,23 @@ func (t *OpenPullRequestTool) Schema() llm.Tool {
 // Branch fields to the expected values and rejects mismatched values or a
 // blank title. When [OpenPullRequestTool.WithOpener] sets a callback, Run
 // invokes the callback inline and keeps the session running. Otherwise Run
-// reports the validated request to any callback configured by
-// [OpenPullRequestTool.WithOnRequest] and returns
-// [session.ErrPullRequestRequested] so the control plane ends the session,
-// pushes commits, and opens the pull request.
+// returns [session.ErrPullRequestRequested] so the control plane ends the
+// session, pushes commits, and opens the pull request.
 func (t *OpenPullRequestTool) Run(ctx context.Context, sandbox tools.Sandbox) (llm.Message, error) {
 	repo, branch, title, body := t.Repository, t.Branch, t.Title, t.Body
 	if repo == "" {
 		repo = t.expected.Repository
+		if t.opener == nil {
+			t.Repository = repo
+		}
 	} else if !repoMatches(repo, t.expected.Repository) {
 		return llm.Message{}, fmt.Errorf("unexpected repository %q, expected %q", repo, t.expected.Repository)
 	}
 	if branch == "" {
 		branch = t.expected.Branch
+		if t.opener == nil {
+			t.Branch = branch
+		}
 	} else if branch != t.expected.Branch {
 		return llm.Message{}, fmt.Errorf("unexpected branch %q, expected %q", branch, t.expected.Branch)
 	}
@@ -183,16 +178,7 @@ func (t *OpenPullRequestTool) Run(ctx context.Context, sandbox tools.Sandbox) (l
 		return llm.Message{}, err
 	}
 
-	req := OpenPullRequestRequest{
-		Repository: repo,
-		Branch:     branch,
-		Title:      title,
-		Body:       body,
-	}
 	if t.opener == nil {
-		if t.onRequest != nil {
-			t.onRequest(req)
-		}
 		content := "Pull request recorded. The control plane will review and push your changes."
 		return llm.Message{
 			Role:    "tool",
@@ -200,7 +186,12 @@ func (t *OpenPullRequestTool) Run(ctx context.Context, sandbox tools.Sandbox) (l
 		}, session.ErrPullRequestRequested
 	}
 
-	res, err := t.opener(ctx, req)
+	res, err := t.opener(ctx, OpenPullRequestRequest{
+		Repository: repo,
+		Branch:     branch,
+		Title:      title,
+		Body:       body,
+	})
 	if err != nil {
 		return llm.Message{}, err
 	}

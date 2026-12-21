@@ -471,9 +471,7 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 		prRequest     *ao.OpenPullRequestRequest
 	)
 	extra := []tools.Tool{
-		ao.NewFinishTool().WithOnFinish(func(summary string) {
-			finishSummary = summary
-		}),
+		ao.NewFinishTool(),
 		ao.NewGetContextSizeTool(func(context.Context) (ao.ContextSize, error) {
 			return r.contextSizeFor(sess), nil
 		}),
@@ -483,10 +481,6 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 		if obj.Spec.RunID != "" && r.opts.OpenPullRequest != nil {
 			prTool = prTool.WithOpener(func(toolCtx context.Context, req ao.OpenPullRequestRequest) (*ao.OpenPullRequestResult, error) {
 				return r.opts.OpenPullRequest(toolCtx, obj, req)
-			})
-		} else {
-			prTool = prTool.WithOnRequest(func(req ao.OpenPullRequestRequest) {
-				prRequest = &req
 			})
 		}
 		extra = append(extra, prTool)
@@ -528,7 +522,23 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 			return r.deliverPendingMessages(msgCtx, obj, s)
 		})
 	}
-	harness = harness.WithExtraTools(extra...)
+	harness = harness.WithExtraTools(extra...).WithExtraToolHook(func(_ context.Context, tool tools.Tool, toolErr error) {
+		switch t := tool.(type) {
+		case *ao.FinishTool:
+			if errors.Is(toolErr, session.ErrSessionFinished) {
+				finishSummary = t.Summary
+			}
+		case *ao.OpenPullRequestTool:
+			if errors.Is(toolErr, session.ErrPullRequestRequested) {
+				prRequest = &ao.OpenPullRequestRequest{
+					Repository: t.Repository,
+					Branch:     t.Branch,
+					Title:      t.Title,
+					Body:       t.Body,
+				}
+			}
+		}
+	})
 	maxTurns := cmp.Or(obj.Spec.MaxTurns, r.opts.DefaultMaxTurns, harness.RunOptions().MaxTurns)
 	if maxTurns < 0 {
 		harness = harness.WithTurnBudget(session.NewTurnBudget(0))

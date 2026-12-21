@@ -162,8 +162,7 @@ func TestOneShot_FakeEliza(t *testing.T) {
 }
 
 type fakeFinishTool struct {
-	onFinish func(summary string)
-	Summary  string `json:"summary"`
+	Summary string `json:"summary"`
 }
 
 func (f *fakeFinishTool) Schema() llm.Tool {
@@ -176,9 +175,6 @@ func (f *fakeFinishTool) Schema() llm.Tool {
 }
 
 func (f *fakeFinishTool) Run(_ context.Context, _ tools.Sandbox) (llm.Message, error) {
-	if f.onFinish != nil {
-		f.onFinish(f.Summary)
-	}
 	content := f.Summary
 	return llm.Message{Content: &content}, ErrSessionFinished
 }
@@ -303,10 +299,12 @@ func TestHarness_WithExtraTools_RunScopedTool_FinishesSession(t *testing.T) {
 	baseHarness := NewHarness(scripted, nil, baseRegistry, RunOptions{})
 
 	var gotSummary string
-	finishTool := &fakeFinishTool{
-		onFinish: func(summary string) { gotSummary = summary },
-	}
-	runHarness := baseHarness.WithExtraTools(finishTool)
+	finishTool := &fakeFinishTool{}
+	runHarness := baseHarness.WithExtraTools(finishTool).WithExtraToolHook(func(_ context.Context, tool tools.Tool, err error) {
+		if f, ok := tool.(*fakeFinishTool); ok && errors.Is(err, ErrSessionFinished) {
+			gotSummary = f.Summary
+		}
+	})
 
 	// Verify original harness was not mutated
 	if len(baseHarness.extraTools) != 0 {
@@ -338,7 +336,7 @@ func TestHarness_WithExtraTools_RunScopedTool_FinishesSession(t *testing.T) {
 		t.Fatalf("RunTurn err = %v, want ErrSessionFinished", err)
 	}
 
-	// Verify finishTool callback captured arguments without mutating the registered template.
+	// Verify extraToolHook captured arguments without mutating the registered template.
 	if gotSummary != "session completed" {
 		t.Errorf("gotSummary = %q, want 'session completed'", gotSummary)
 	}
@@ -513,7 +511,10 @@ func TestHarness_WithExtraTools_FreshInvocationPerCall(t *testing.T) {
 		Title:  &staleTitle,
 	}
 
-	h := NewHarness(scripted, nil, tools.NewRegistry(), RunOptions{}).WithExtraTools(template)
+	var hookCalls int
+	h := NewHarness(scripted, nil, tools.NewRegistry(), RunOptions{}).WithExtraTools(template).WithExtraToolHook(func(_ context.Context, _ tools.Tool, _ error) {
+		hookCalls++
+	})
 	sess, err := h.NewSession(ctx, NewFileStore(t.TempDir()), "freshtool", Metadata{})
 	if err != nil {
 		t.Fatalf("NewSession: %v", err)
@@ -522,8 +523,8 @@ func TestHarness_WithExtraTools_FreshInvocationPerCall(t *testing.T) {
 		t.Fatalf("RunTurn: %v", err)
 	}
 
-	if len(calls) != 2 {
-		t.Fatalf("calls = %d, want 2 (call-1 and call-3)", len(calls))
+	if len(calls) != 2 || hookCalls != 2 {
+		t.Fatalf("calls = %d, hookCalls = %d, want 2 each (call-1 and call-3)", len(calls), hookCalls)
 	}
 	if calls[0].prefix != "cfg" || calls[0].number != 42 || calls[0].title == nil || *calls[0].title != "New title" || calls[0].body == nil || *calls[0].body != "New body" {
 		t.Errorf("call 1 = %+v, want prefix=cfg number=42 title='New title' body='New body'", calls[0])

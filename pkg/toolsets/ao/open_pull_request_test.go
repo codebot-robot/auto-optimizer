@@ -236,9 +236,8 @@ func TestOpenPullRequestTool_Run(t *testing.T) {
 		t.Errorf("jsonMsg.Content = %v, want non-nil containing 'recorded'", jsonMsg.Content)
 	}
 
-	// 8. Omitted repository and branch succeed and default to expected values via onRequest
-	var gotOmittedReq OpenPullRequestRequest
-	omittedTool := NewOpenPullRequestTool(expected).WithOnRequest(func(req OpenPullRequestRequest) { gotOmittedReq = req })
+	// 8. Omitted repository and branch succeed and default to expected values
+	omittedTool := NewOpenPullRequestTool(expected)
 	omittedTool.Title = "Optimize database index queries"
 	omittedTool.Body = "Adds compound index on (repo, goal, run_id)."
 	omittedMsg, err := omittedTool.Run(ctx, &fakeSandbox{})
@@ -248,40 +247,41 @@ func TestOpenPullRequestTool_Run(t *testing.T) {
 	if omittedMsg.Content == nil || !strings.Contains(*omittedMsg.Content, "recorded") {
 		t.Errorf("omittedMsg.Content = %v, want non-nil containing 'recorded'", omittedMsg.Content)
 	}
-	wantOmitted := OpenPullRequestRequest{
-		Repository: expected.Repository,
-		Branch:     expected.Branch,
-		Title:      "Optimize database index queries",
-		Body:       "Adds compound index on (repo, goal, run_id).",
+	if omittedTool.Repository != expected.Repository {
+		t.Errorf("omittedTool.Repository = %q, want %q", omittedTool.Repository, expected.Repository)
 	}
-	if diff := cmp.Diff(wantOmitted, gotOmittedReq); diff != "" {
-		t.Errorf("onRequest diff (-want +got):\n%s", diff)
+	if omittedTool.Branch != expected.Branch {
+		t.Errorf("omittedTool.Branch = %q, want %q", omittedTool.Branch, expected.Branch)
+	}
+	if omittedTool.Title != "Optimize database index queries" {
+		t.Errorf("omittedTool.Title = %q, want 'Optimize database index queries'", omittedTool.Title)
+	}
+	if omittedTool.Body != "Adds compound index on (repo, goal, run_id)." {
+		t.Errorf("omittedTool.Body = %q, want 'Adds compound index on (repo, goal, run_id).'", omittedTool.Body)
 	}
 
 	// 9. Omitted repository with valid branch succeeds and defaults repository
-	var gotOmitRepoReq OpenPullRequestRequest
-	omitRepoTool := NewOpenPullRequestTool(expected).WithOnRequest(func(req OpenPullRequestRequest) { gotOmitRepoReq = req })
+	omitRepoTool := NewOpenPullRequestTool(expected)
 	omitRepoTool.Branch = expected.Branch
 	omitRepoTool.Title = "Valid title"
 	omitRepoTool.Body = "Valid body"
 	if _, err := omitRepoTool.Run(ctx, &fakeSandbox{}); !errors.Is(err, session.ErrPullRequestRequested) {
 		t.Fatalf("Run with omitted repo err = %v, want ErrPullRequestRequested", err)
 	}
-	if gotOmitRepoReq.Repository != expected.Repository {
-		t.Errorf("gotOmitRepoReq.Repository = %q, want %q", gotOmitRepoReq.Repository, expected.Repository)
+	if omitRepoTool.Repository != expected.Repository {
+		t.Errorf("omitRepoTool.Repository = %q, want %q", omitRepoTool.Repository, expected.Repository)
 	}
 
 	// 10. Omitted branch with valid repository succeeds and defaults branch
-	var gotOmitBranchReq OpenPullRequestRequest
-	omitBranchTool := NewOpenPullRequestTool(expected).WithOnRequest(func(req OpenPullRequestRequest) { gotOmitBranchReq = req })
+	omitBranchTool := NewOpenPullRequestTool(expected)
 	omitBranchTool.Repository = expected.Repository
 	omitBranchTool.Title = "Valid title"
 	omitBranchTool.Body = "Valid body"
 	if _, err := omitBranchTool.Run(ctx, &fakeSandbox{}); !errors.Is(err, session.ErrPullRequestRequested) {
 		t.Fatalf("Run with omitted branch err = %v, want ErrPullRequestRequested", err)
 	}
-	if gotOmitBranchReq.Branch != expected.Branch {
-		t.Errorf("gotOmitBranchReq.Branch = %q, want %q", gotOmitBranchReq.Branch, expected.Branch)
+	if omitBranchTool.Branch != expected.Branch {
+		t.Errorf("omitBranchTool.Branch = %q, want %q", omitBranchTool.Branch, expected.Branch)
 	}
 
 	// 11. Wrong repository with omitted branch is refused with same error text
@@ -302,24 +302,38 @@ func TestOpenPullRequestTool_Run(t *testing.T) {
 		t.Errorf("Run with wrong branch (omitted repo) err = %v, want %q", err, wantErrBranch)
 	}
 
-	// 13. Unmarshal JSON without repository and branch defaults them in onRequest without mutating fields
-	var gotUnmarshalOmitted OpenPullRequestRequest
-	unmarshalOmitted := NewOpenPullRequestTool(expected).WithOnRequest(func(req OpenPullRequestRequest) { gotUnmarshalOmitted = req })
+	// 13. Unmarshal JSON without repository and branch defaults them on Run and preserves title and body
+	unmarshalOmitted := NewOpenPullRequestTool(expected)
 	jsonOmitted := `{"title":"Refactor cache layer","body":"Replaces map with sync.Map."}`
 	if err := json.Unmarshal([]byte(jsonOmitted), unmarshalOmitted); err != nil {
 		t.Fatalf("json.Unmarshal failed: %v", err)
 	}
+	if unmarshalOmitted.Repository != "" {
+		t.Errorf("Repository before Run = %q, want empty", unmarshalOmitted.Repository)
+	}
+	if unmarshalOmitted.Branch != "" {
+		t.Errorf("Branch before Run = %q, want empty", unmarshalOmitted.Branch)
+	}
+	if unmarshalOmitted.Title != "Refactor cache layer" {
+		t.Errorf("Title = %q, want 'Refactor cache layer'", unmarshalOmitted.Title)
+	}
+	if unmarshalOmitted.Body != "Replaces map with sync.Map." {
+		t.Errorf("Body = %q, want 'Replaces map with sync.Map.'", unmarshalOmitted.Body)
+	}
 	if _, err := unmarshalOmitted.Run(ctx, &fakeSandbox{}); !errors.Is(err, session.ErrPullRequestRequested) {
 		t.Fatalf("unmarshalOmitted.Run err = %v, want ErrPullRequestRequested", err)
 	}
-	wantUnmarshalOmitted := OpenPullRequestRequest{
-		Repository: expected.Repository,
-		Branch:     expected.Branch,
-		Title:      "Refactor cache layer",
-		Body:       "Replaces map with sync.Map.",
+	if unmarshalOmitted.Repository != expected.Repository {
+		t.Errorf("Repository after Run = %q, want %q", unmarshalOmitted.Repository, expected.Repository)
 	}
-	if diff := cmp.Diff(wantUnmarshalOmitted, gotUnmarshalOmitted); diff != "" {
-		t.Errorf("unmarshalOmitted onRequest diff (-want +got):\n%s", diff)
+	if unmarshalOmitted.Branch != expected.Branch {
+		t.Errorf("Branch after Run = %q, want %q", unmarshalOmitted.Branch, expected.Branch)
+	}
+	if unmarshalOmitted.Title != "Refactor cache layer" {
+		t.Errorf("Title after Run = %q, want 'Refactor cache layer'", unmarshalOmitted.Title)
+	}
+	if unmarshalOmitted.Body != "Replaces map with sync.Map." {
+		t.Errorf("Body after Run = %q, want 'Replaces map with sync.Map.'", unmarshalOmitted.Body)
 	}
 }
 
