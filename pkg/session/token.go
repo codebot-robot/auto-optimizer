@@ -27,27 +27,40 @@ import (
 	"time"
 )
 
-// DefaultTokenTTL is the default lifetime for signed sandboxd bearer tokens.
+// DefaultTokenTTL sets the default lifetime for signed sandboxd bearer tokens
+// when a caller passes a non-positive duration.
 const DefaultTokenTTL = 5 * time.Minute
 
-// SignedTokenPayload is the JSON payload contained in an asymmetric bearer token.
+// SignedTokenPayload holds the JSON claims signed inside a sandboxd bearer
+// token.
 type SignedTokenPayload struct {
-	Aud   string `json:"aud"`
-	Iat   int64  `json:"iat"`
-	Exp   int64  `json:"exp"`
+	// Aud identifies the intended sandbox audience, typically formatted as
+	// "<namespace>/<name>".
+	Aud string `json:"aud"`
+
+	// Iat records the token issuance time in Unix seconds.
+	Iat int64 `json:"iat"`
+
+	// Exp records the token expiration time in Unix seconds.
+	Exp int64 `json:"exp"`
+
+	// Nonce holds 16 random bytes encoded as lowercase hex so each token is
+	// unique.
 	Nonce string `json:"nonce"`
 }
 
-// MintSandboxToken signs a fresh bearer token for sandboxd in the v1 format:
-//
-//	v1.<base64url(payload)>.<base64url(signature)>
-//
-// with payload {"aud":aud,"iat":now,"exp":now+ttl,"nonce":<random hex>}.
+// MintSandboxToken signs a fresh v1 bearer token for sandboxd at the current
+// time. It calls [MintSandboxTokenAt] with [time.Now].
 func MintSandboxToken(priv ed25519.PrivateKey, aud string, ttl time.Duration) (string, error) {
 	return MintSandboxTokenAt(priv, aud, ttl, time.Now())
 }
 
-// MintSandboxTokenAt mints a signed bearer token with an explicit reference time.
+// MintSandboxTokenAt signs a v1 bearer token for sandboxd using now as the
+// issuance timestamp. It marshals a [SignedTokenPayload], signs the raw JSON
+// bytes with priv, and encodes the payload and signature with unpadded
+// base64url as "v1.<payload>.<signature>". When ttl is zero or negative, it
+// defaults to [DefaultTokenTTL]. It returns an error when priv is not
+// [ed25519.PrivateKeySize] bytes long.
 func MintSandboxTokenAt(priv ed25519.PrivateKey, aud string, ttl time.Duration, now time.Time) (string, error) {
 	if len(priv) != ed25519.PrivateKeySize {
 		return "", fmt.Errorf("private key must be %d bytes, got %d", ed25519.PrivateKeySize, len(priv))
@@ -84,10 +97,13 @@ func MintSandboxTokenAt(priv ed25519.PrivateKey, aud string, ttl time.Duration, 
 	return fmt.Sprintf("v1.%s.%s", encodedPayload, encodedSig), nil
 }
 
-// LoadOrGenerateSigningKey loads a raw 64-byte ed25519 private key from path.
-// If path does not exist, it generates a new ed25519 keypair, syncs the raw
-// private key to a mode-0600 temporary file, and publishes it atomically at
-// path without overwriting an existing file.
+// LoadOrGenerateSigningKey reads a raw Ed25519 private key from path. When path
+// does not exist, it generates a new keypair, creates missing parent
+// directories, and publishes the private key at path through a synced mode-0600
+// temporary file and hard link. If another caller publishes path first,
+// LoadOrGenerateSigningKey reads and returns that key instead of overwriting
+// it. It returns an error when an existing file is not [ed25519.PrivateKeySize]
+// bytes long.
 func LoadOrGenerateSigningKey(path string) (ed25519.PrivateKey, error) {
 	data, err := os.ReadFile(path)
 	if err == nil {

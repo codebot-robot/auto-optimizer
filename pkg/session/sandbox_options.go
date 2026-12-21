@@ -21,21 +21,37 @@ import (
 	"github.com/spf13/pflag"
 )
 
-// DefaultNamespace is the default Kubernetes namespace where sandbox pods are created.
+// DefaultNamespace names the default Kubernetes namespace for sandbox pods.
 const DefaultNamespace = "ao-sandboxes"
 
-// DefaultHomeDir is the default home directory inside the sandbox persisted via snapshot/restore.
+// DefaultHomeDir names the default home directory inside a sandbox that
+// snapshot and restore operations persist across sandbox restarts.
 const DefaultHomeDir = "/home/auto-optimizer"
 
-// SandboxOptions configures a sandbox container environment.
+// SandboxOptions configures the sandbox container environment for CLI and
+// server commands.
 type SandboxOptions struct {
-	Namespace   string
-	Image       string
-	HomeDir     string
+	// Namespace names the Kubernetes namespace for sandbox pods.
+	Namespace string
+
+	// Image overrides the sandbox container image. An empty value lets
+	// [SandboxOptions.ResolveImage] fall back to the toolset default or
+	// [DefaultImage].
+	Image string
+
+	// HomeDir names the home directory inside the sandbox that snapshot and
+	// restore operations persist.
+	HomeDir string
+
+	// ToolTimeout bounds how long a single tool execution may run before
+	// cancellation.
 	ToolTimeout time.Duration
 }
 
-// InitDefaults fills zero-valued fields with default constants.
+// InitDefaults populates zero-valued Namespace, HomeDir, and ToolTimeout fields
+// with [DefaultNamespace], [DefaultHomeDir], and [DefaultToolTimeout]. It
+// leaves Image empty so callers can distinguish an explicit override from a
+// fallback. It does nothing when the receiver is nil.
 func (o *SandboxOptions) InitDefaults() {
 	if o == nil {
 		return
@@ -51,7 +67,9 @@ func (o *SandboxOptions) InitDefaults() {
 	}
 }
 
-// AddFlags binds the sandbox flags to fs.
+// AddFlags initializes default values with [SandboxOptions.InitDefaults] and
+// registers the --namespace, --image, --homedir, and --tool-timeout flags on
+// fs.
 func (o *SandboxOptions) AddFlags(fs *pflag.FlagSet) {
 	o.InitDefaults()
 	fs.StringVar(&o.Namespace, "namespace", o.Namespace, "Kubernetes namespace where sandbox pods are created")
@@ -60,7 +78,7 @@ func (o *SandboxOptions) AddFlags(fs *pflag.FlagSet) {
 	fs.DurationVar(&o.ToolTimeout, "tool-timeout", o.ToolTimeout, "Maximum duration for a single tool execution")
 }
 
-// Validate checks that the options are valid.
+// Validate returns an error when the receiver is nil or HomeDir is empty.
 func (o *SandboxOptions) Validate() error {
 	if o == nil {
 		return errors.New("sandbox options are required")
@@ -71,7 +89,9 @@ func (o *SandboxOptions) Validate() error {
 	return nil
 }
 
-// ResolveImage returns o.Image if set, else toolsetDefault if set, else DefaultImage.
+// ResolveImage selects the sandbox container image in precedence order. It
+// returns Image when non-empty, then toolsetDefault when non-empty, and
+// finally [DefaultImage].
 func (o SandboxOptions) ResolveImage(toolsetDefault string) string {
 	if o.Image != "" {
 		return o.Image
@@ -82,7 +102,8 @@ func (o SandboxOptions) ResolveImage(toolsetDefault string) string {
 	return DefaultImage
 }
 
-// ApplySandbox applies sandbox options to the harness RunOptions.
+// ApplySandbox copies non-zero fields from s onto the receiver. Zero-valued
+// fields in s leave the corresponding [RunOptions] fields unchanged.
 func (o *RunOptions) ApplySandbox(s SandboxOptions) {
 	if s.Namespace != "" {
 		o.Namespace = s.Namespace

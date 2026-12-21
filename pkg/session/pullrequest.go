@@ -16,6 +16,8 @@ package session
 
 import "errors"
 
-// ErrPullRequestRequested is the sentinel returned when a tool signals that
-// the model asks the control plane to review and push its changes.
+// ErrPullRequestRequested reports that a tool asked the control plane to review
+// and push the session's commits as a pull request. The session loop appends
+// the tool response and returns this sentinel to stop the current turn instead
+// of retrying or reporting a tool failure.
 var ErrPullRequestRequested = errors.New("pull request requested")
