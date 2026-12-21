@@ -369,14 +369,22 @@ func (s *Session) AddMessages(ctx context.Context, messages ...llm.Message) erro
 	return nil
 }
 
-// PodInfo holds cached metadata for the pod backing a Sandbox.
-// Instances stored in Sandbox.podInfo are immutable once published.
+// PodInfo holds cached metadata for the Kubernetes pod backing a [Sandbox].
+// [Sandbox] publishes immutable snapshots so concurrent readers never block
+// gRPC connection setup.
 type PodInfo struct {
+	// Name holds the Kubernetes pod name backing the sandbox.
 	Name string
-	IP   string
+
+	// IP holds the IP address of the backing pod for direct sandboxd
+	// connections.
+	IP string
 }
 
-// Sandbox represents an active sandbox instance.
+// Sandbox manages a handle to a Kubernetes Sandbox resource and its lazy gRPC
+// connection to sandboxd. It implements [tools.Sandbox] by executing commands
+// inside the sandbox container. Callers should release local connections with
+// [Sandbox.Close] or delete the resource through [SandboxClient.DeleteSandbox].
 type Sandbox struct {
 	client *SandboxClient
 
@@ -401,17 +409,19 @@ type Sandbox struct {
 	created bool
 }
 
-// NamespacedName returns the namespace and name of the Sandbox resource.
+// NamespacedName returns the Kubernetes namespace and name of the Sandbox
+// resource.
 func (s *Sandbox) NamespacedName() types.NamespacedName {
 	return s.id
 }
 
-// SandboxName returns the name of the sandbox.
+// SandboxName returns the Kubernetes name of the Sandbox resource.
 func (s *Sandbox) SandboxName() string {
 	return s.id.Name
 }
 
-// PodInfo returns the cached metadata for the pod backing the Sandbox.
+// PodInfo returns the cached metadata for the pod backing s. It returns a zero
+// [PodInfo] when s has no cached pod metadata yet.
 func (s *Sandbox) PodInfo() PodInfo {
 	if info := s.podInfo.Load(); info != nil {
 		return *info
@@ -419,7 +429,9 @@ func (s *Sandbox) PodInfo() PodInfo {
 	return PodInfo{}
 }
 
-// PodNamespacedName returns the namespace and name of the underlying Pod.
+// PodNamespacedName returns the namespace of s paired with the cached backing
+// pod name from [Sandbox.PodInfo]. The returned Name is empty until
+// [Sandbox.SetPodInfo] or [Sandbox.WaitForReady] records a pod name.
 func (s *Sandbox) PodNamespacedName() types.NamespacedName {
 	return types.NamespacedName{
 		Namespace: s.id.Namespace,
@@ -427,8 +439,12 @@ func (s *Sandbox) PodNamespacedName() types.NamespacedName {
 	}
 }
 
-// PodUID reads the Sandbox's pod through the core client the Sandbox already holds
-// and returns its UID, or an error if the pod does not exist yet.
+// PodUID fetches the backing Kubernetes pod through s's core client and returns
+// its UID. It looks up the cached pod name from [Sandbox.PodNamespacedName] and
+// falls back to [Sandbox.SandboxName] when the cached name is empty. It wraps
+// [ErrPodNotFound] when both names are empty or Kubernetes reports NotFound. It
+// also returns an error when s or its core client is nil or the pod has an
+// empty UID.
 func (s *Sandbox) PodUID(ctx context.Context) (types.UID, error) {
 	if s == nil {
 		return "", errors.New("sandbox is nil")
@@ -460,7 +476,9 @@ func (s *Sandbox) PodUID(ctx context.Context) (types.UID, error) {
 	return pod.UID, nil
 }
 
-// Close closes any active gRPC connection and stops any port-forward associated with the sandbox.
+// Close closes any active gRPC connection to sandboxd, clears the cached
+// process client, and stops any active port-forward or custom cleanup function.
+// It leaves the Kubernetes Sandbox resource running.
 func (s *Sandbox) Close() error {
 	s.grpcMu.Lock()
 	defer s.grpcMu.Unlock()
@@ -480,7 +498,9 @@ func (s *Sandbox) Close() error {
 	return errors.Join(errs...)
 }
 
-// ExtendLifecycle updates the ShutdownTime of the Sandbox in Kubernetes to now + inactivityTimeout.
+// ExtendLifecycle sets Spec.ShutdownTime on the Kubernetes Sandbox resource to
+// inactivityTimeout from the current time. It retries Kubernetes update
+// conflicts and returns an error when s has no agent-sandbox client.
 func (s *Sandbox) ExtendLifecycle(ctx context.Context, inactivityTimeout time.Duration) error {
 	agentsClient := s.agentsClient()
 	if agentsClient == nil {
@@ -506,8 +526,10 @@ func (s *Sandbox) ExtendLifecycle(ctx context.Context, inactivityTimeout time.Du
 	})
 }
 
-// CheckAlive verifies that the sandbox exists in Kubernetes and has not expired past now.
-// If the sandbox is missing or its ShutdownTime is in the past relative to now, it returns ErrSandboxExpired.
+// CheckAlive verifies that the Kubernetes Sandbox resource still exists and
+// that now is not after its Spec.ShutdownTime. It wraps [ErrSandboxExpired]
+// when Kubernetes reports NotFound or now is after Spec.ShutdownTime. It also
+// returns an error when s has no agent-sandbox client.
 func (s *Sandbox) CheckAlive(ctx context.Context, now time.Time) error {
 	_, err := s.getAliveSandbox(ctx, now)
 	return err
@@ -534,9 +556,11 @@ func (s *Sandbox) getAliveSandbox(ctx context.Context, now time.Time) (*sandboxv
 	return latest, nil
 }
 
-// CheckAliveAndExtendLifecycle verifies that the sandbox exists and has not expired past now,
-// and updates the shutdownTime to now + inactivityTimeout.
-// It is kept for interactive CLI sessions where a user may walk away between turns.
+// CheckAliveAndExtendLifecycle checks that the Kubernetes Sandbox resource is
+// alive at now and sets its Spec.ShutdownTime to now plus inactivityTimeout. It
+// wraps [ErrSandboxExpired] when Kubernetes reports NotFound or now is after
+// Spec.ShutdownTime. It retries Kubernetes update conflicts and returns an
+// error when s has no agent-sandbox client.
 func (s *Sandbox) CheckAliveAndExtendLifecycle(ctx context.Context, now time.Time, inactivityTimeout time.Duration) error {
 	agentsClient := s.agentsClient()
 	if agentsClient == nil {
@@ -569,7 +593,12 @@ func (s *Sandbox) agentsClient() agentsclientset.Interface {
 	return nil
 }
 
-// WaitForReady polls the Sandbox resource until it becomes ready and resolves the underlying Pod name.
+// WaitForReady polls the Kubernetes Sandbox resource until its Ready condition
+// becomes True or a 3-minute timeout elapses. Once ready, it caches the pod
+// name and first reported pod IP via [Sandbox.SetPodInfo]. While waiting, it
+// inspects pod container statuses on each poll to fail fast on image pull
+// errors. It returns an error when s has no agent-sandbox client, ctx ends,
+// polling fails, or the timeout elapses.
 func (s *Sandbox) WaitForReady(ctx context.Context) error {
 	agentsClient := s.agentsClient()
 	if agentsClient == nil {
@@ -632,8 +661,9 @@ readyLoop:
 	return nil
 }
 
-// SetPodInfo updates the pod name and IP cached on the Sandbox.
-// Empty arguments preserve any previously cached value for that field.
+// SetPodInfo atomically updates the pod name and IP cached on s. Empty
+// arguments leave the corresponding cached field unchanged so callers can
+// update either value independently.
 func (s *Sandbox) SetPodInfo(podName, podIP string) {
 	if podName == "" && podIP == "" {
 		return
@@ -659,8 +689,11 @@ func (s *Sandbox) SetPodInfo(podName, podIP string) {
 	}
 }
 
-// CheckPodImagePullStatus inspects the backing Pod's container statuses to fail fast
-// if any container is stuck in ImagePullBackOff or ErrImagePull.
+// CheckPodImagePullStatus inspects the backing pod's init, regular, and
+// ephemeral container statuses for ImagePullBackOff or ErrImagePull. When a
+// container fails to pull its image, it returns an error enriched with details
+// from pod events when available. It returns nil when s has no core client, the
+// pod lookup fails, or no container reports an image pull failure.
 func (s *Sandbox) CheckPodImagePullStatus(ctx context.Context) error {
 	return s.checkPodImagePullStatus(ctx)
 }
@@ -1167,13 +1200,14 @@ func (s *Sandbox) execStart(ctx context.Context, opts tools.ExecCommandOptions) 
 	return res, nil
 }
 
-// ExecCommand executes a command inside the sandbox container with specified options.
-// If Stdout or Stderr are nil in tools.ExecCommandOptions, they are captured internally and returned in the tools.ExecCommandResult.
-// If the command returns a non-zero exit code, that is _not_ treated as an error; the exit code is returned in the result.
-// When the caller's context is cancelled, ExecCommand returns ctx.Err() even if the exit event arrives first,
-// because the caller asked to stop and the exit code is a consequence of the signal, not a result.
-// When gRPC reports codes.DeadlineExceeded before the local context deadline fires, ExecCommand wraps
-// context.DeadlineExceeded so callers can detect timeouts reliably with errors.Is.
+// ExecCommand runs a command inside the sandbox container via sandboxd,
+// connecting lazily on first use. When opts omits Stdout or Stderr, it captures
+// those streams and returns them in [tools.ExecCommandResult]. It returns
+// non-zero process exit codes in the result rather than as errors. When ctx
+// ends, it returns ctx.Err() even if an exit event arrives first because the
+// cancellation signal caused the exit. When gRPC reports
+// [codes.DeadlineExceeded] before ctx expires locally, it wraps
+// [context.DeadlineExceeded] so callers can match timeouts with [errors.Is].
 func (s *Sandbox) ExecCommand(ctx context.Context, opts tools.ExecCommandOptions) (*tools.ExecCommandResult, error) {
 	if err := s.ensureClient(ctx); err != nil {
 		return nil, err
@@ -2609,7 +2643,13 @@ func (h *Harness) ensureSandbox(ctx context.Context, session *Session) (tools.Sa
 	return owner.EnsureSandbox(ctx)
 }
 
-// IsSandboxFailed inspects sandbox status conditions to detect failure conditions.
+// IsSandboxFailed reports whether sb has a terminal failure condition and
+// returns a diagnostic message describing the failure. It treats Finished=True
+// with reason PodFailed and Ready=False with reason InvalidConfiguration,
+// MultiplePods, Expired, or PodFailed as terminal failures. When the matching
+// condition has an empty Message, it synthesizes a message from the condition
+// reason. It returns an empty string and false when sb is nil or has no
+// terminal failure condition.
 func IsSandboxFailed(sb *sandboxv1beta1.Sandbox) (string, bool) {
 	if sb == nil {
 		return "", false
