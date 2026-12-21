@@ -39,10 +39,15 @@ import (
 // as images/geminicli-toolbox/Dockerfile does.
 const ToolboxBinary = "geminicli-toolbox"
 
-// runToolbox executes one toolbox tool inside the sandbox: it sends the tool
-// parameters as JSON on stdin to `geminicli-toolbox <name>` and returns the tool
-// result. Tool failures (non-zero exit) are reported to the model as content,
-// so the model can correct its arguments and retry.
+// maxToolboxOutputSize limits the maximum captured bytes per output stream from
+// a toolbox invocation.
+const maxToolboxOutputSize = 8 * (1 << 20) // 8 MiB
+
+// runToolbox executes one toolbox tool inside the sandbox. It sends the tool
+// parameters as JSON on stdin to `geminicli-toolbox <name>` and caps each
+// output stream at [maxToolboxOutputSize] bytes. It reports non-zero exit codes
+// to the model as message content so the model can adjust its arguments and
+// retry.
 func runToolbox(ctx context.Context, sandbox tools.Sandbox, name string, params any) (llm.Message, error) {
 	log := scoped.Log(ctx)
 	log.Info("running toolbox tool in sandbox", "tool.name", name)
@@ -52,17 +57,40 @@ func runToolbox(ctx context.Context, sandbox tools.Sandbox, name string, params 
 		return llm.Message{}, fmt.Errorf("failed to encode tool parameters: %w", err)
 	}
 
+	stdout := tools.NewLimitedWriter(maxToolboxOutputSize)
+	stderr := tools.NewLimitedWriter(maxToolboxOutputSize)
+
 	res, err := sandbox.ExecCommand(ctx, tools.ExecCommandOptions{
 		Command: []string{ToolboxBinary, name},
 		Stdin:   bytes.NewReader(payload),
+		Stdout:  stdout,
+		Stderr:  stderr,
 	})
 	if err != nil {
 		return llm.Message{}, err
 	}
 
-	content := res.Stdout
+	if stdout.Truncated() || stderr.Truncated() {
+		log.Info("truncated toolbox output",
+			"tool.name", name,
+			"exit_code", res.ExitCode,
+			"stdout.truncated", stdout.Truncated(),
+			"stderr.truncated", stderr.Truncated(),
+		)
+	}
+
+	stdoutStr := stdout.String()
+	if stdout.Truncated() {
+		stdoutStr += fmt.Sprintf("\n[Output truncated at %d bytes]", stdout.Len())
+	}
+
+	content := stdoutStr
 	if res.ExitCode != 0 {
-		detail := strings.TrimSpace(strings.Join([]string{res.Stderr, res.Stdout}, "\n"))
+		stderrStr := stderr.String()
+		if stderr.Truncated() {
+			stderrStr += fmt.Sprintf("\n[Output truncated at %d bytes]", stderr.Len())
+		}
+		detail := strings.TrimSpace(strings.Join([]string{stderrStr, stdoutStr}, "\n"))
 		content = fmt.Sprintf("Error: tool %q failed (exit code %d): %s", name, res.ExitCode, detail)
 	}
 	return llm.Message{Content: &content}, nil

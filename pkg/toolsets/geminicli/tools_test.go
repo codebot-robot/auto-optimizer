@@ -16,6 +16,7 @@ package geminicli
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -55,9 +56,26 @@ func (f *fakeToolboxSandbox) ExecCommand(ctx context.Context, opts tools.ExecCom
 		}
 		content, err := toolbox.Run(ctx, f.root, opts.Command[1], params)
 		if err != nil {
-			return &tools.ExecCommandResult{ExitCode: 1, Stderr: err.Error() + "\n"}, nil
+			errMsg := err.Error() + "\n"
+			res := &tools.ExecCommandResult{ExitCode: 1}
+			if opts.Stderr != nil {
+				if _, wErr := opts.Stderr.Write([]byte(errMsg)); wErr != nil {
+					return nil, wErr
+				}
+			} else {
+				res.Stderr = errMsg
+			}
+			return res, nil
 		}
-		return &tools.ExecCommandResult{Stdout: content}, nil
+		res := &tools.ExecCommandResult{}
+		if opts.Stdout != nil {
+			if _, wErr := opts.Stdout.Write([]byte(content)); wErr != nil {
+				return nil, wErr
+			}
+		} else {
+			res.Stdout = content
+		}
+		return res, nil
 	}
 
 	if opts.Stdout != nil && f.execStdout != "" {
@@ -69,6 +87,39 @@ func (f *fakeToolboxSandbox) ExecCommand(ctx context.Context, opts tools.ExecCom
 		return f.execResult, nil
 	}
 	return &tools.ExecCommandResult{}, nil
+}
+
+// stubExecSandbox returns fixed stdout, stderr, and exit code values while
+// honoring [tools.ExecCommandOptions] writer semantics.
+type stubExecSandbox struct {
+	stdout   string
+	stderr   string
+	exitCode int
+	calls    []tools.ExecCommandOptions
+}
+
+func (s *stubExecSandbox) ExecCommand(_ context.Context, opts tools.ExecCommandOptions) (*tools.ExecCommandResult, error) {
+	s.calls = append(s.calls, opts)
+	res := &tools.ExecCommandResult{ExitCode: s.exitCode}
+	if s.stdout != "" {
+		if opts.Stdout != nil {
+			if _, err := opts.Stdout.Write([]byte(s.stdout)); err != nil {
+				return nil, err
+			}
+		} else {
+			res.Stdout = s.stdout
+		}
+	}
+	if s.stderr != "" {
+		if opts.Stderr != nil {
+			if _, err := opts.Stderr.Write([]byte(s.stderr)); err != nil {
+				return nil, err
+			}
+		} else {
+			res.Stderr = s.stderr
+		}
+	}
+	return res, nil
 }
 
 func TestToolsetRegisteredTools(t *testing.T) {
@@ -146,6 +197,67 @@ func TestToolboxToolsEndToEnd(t *testing.T) {
 	if !strings.Contains(*msg.Content, "Error: tool \"read_file\" failed") {
 		t.Errorf("read_file missing content = %q", *msg.Content)
 	}
+}
+
+func TestRunToolboxOutputBounds(t *testing.T) {
+	notice := fmt.Sprintf("\n[Output truncated at %d bytes]", maxToolboxOutputSize)
+
+	t.Run("exact limit preserved", func(t *testing.T) {
+		want := strings.Repeat("a", maxToolboxOutputSize)
+		sb := &stubExecSandbox{stdout: want}
+
+		msg, err := runToolbox(t.Context(), sb, toolbox.ReadFileToolName, &ReadFileTool{})
+		if err != nil {
+			t.Fatalf("runToolbox: %v", err)
+		}
+		if len(sb.calls) != 1 || sb.calls[0].Stdout == nil || sb.calls[0].Stderr == nil {
+			t.Fatalf("ExecCommand calls = %d, Stdout/Stderr must both be non-nil", len(sb.calls))
+		}
+		if *msg.Content != want {
+			t.Errorf("content length = %d, want %d without truncation", len(*msg.Content), len(want))
+		}
+	})
+
+	t.Run("oversized stdout truncated on exit 0", func(t *testing.T) {
+		sb := &stubExecSandbox{stdout: strings.Repeat("a", maxToolboxOutputSize+4096)}
+
+		msg, err := runToolbox(t.Context(), sb, toolbox.ReadFileToolName, &ReadFileTool{})
+		if err != nil {
+			t.Fatalf("runToolbox: %v", err)
+		}
+		if len(sb.calls) != 1 || sb.calls[0].Stdout == nil || sb.calls[0].Stderr == nil {
+			t.Fatalf("ExecCommand calls = %d, Stdout/Stderr must both be non-nil", len(sb.calls))
+		}
+		want := strings.Repeat("a", maxToolboxOutputSize) + notice
+		if *msg.Content != want {
+			t.Errorf("content length = %d (suffix %q), want length %d (suffix %q)",
+				len(*msg.Content), (*msg.Content)[max(0, len(*msg.Content)-64):], len(want), notice)
+		}
+	})
+
+	t.Run("oversized stderr and stdout truncated on non-zero exit", func(t *testing.T) {
+		sb := &stubExecSandbox{
+			stdout:   strings.Repeat("o", maxToolboxOutputSize+4096),
+			stderr:   strings.Repeat("e", maxToolboxOutputSize+4096),
+			exitCode: 2,
+		}
+
+		msg, err := runToolbox(t.Context(), sb, toolbox.ReadFileToolName, &ReadFileTool{})
+		if err != nil {
+			t.Fatalf("runToolbox: %v", err)
+		}
+		if len(sb.calls) != 1 || sb.calls[0].Stdout == nil || sb.calls[0].Stderr == nil {
+			t.Fatalf("ExecCommand calls = %d, Stdout/Stderr must both be non-nil", len(sb.calls))
+		}
+		want := fmt.Sprintf("Error: tool %q failed (exit code 2): %s%s\n%s%s",
+			toolbox.ReadFileToolName,
+			strings.Repeat("e", maxToolboxOutputSize), notice,
+			strings.Repeat("o", maxToolboxOutputSize), notice,
+		)
+		if *msg.Content != want {
+			t.Errorf("content length = %d, want %d", len(*msg.Content), len(want))
+		}
+	})
 }
 
 func TestRunShellCommandTool(t *testing.T) {
