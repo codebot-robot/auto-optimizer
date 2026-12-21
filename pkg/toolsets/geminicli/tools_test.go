@@ -16,6 +16,8 @@ package geminicli
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -26,6 +28,15 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/tools"
 	"github.com/gke-labs/auto-optimizer/pkg/toolsets/geminicli/toolbox"
 )
+
+func writeStream(w io.Writer, data string, fallback *string) error {
+	if w != nil {
+		_, err := io.WriteString(w, data)
+		return err
+	}
+	*fallback = data
+	return nil
+}
 
 // fakeToolboxSandbox is a test double for tools.Sandbox that executes
 // geminicli-toolbox invocations in-process against a local directory, mirroring
@@ -55,9 +66,11 @@ func (f *fakeToolboxSandbox) ExecCommand(ctx context.Context, opts tools.ExecCom
 		}
 		content, err := toolbox.Run(ctx, f.root, opts.Command[1], params)
 		if err != nil {
-			return &tools.ExecCommandResult{ExitCode: 1, Stderr: err.Error() + "\n"}, nil
+			res := &tools.ExecCommandResult{ExitCode: 1}
+			return res, writeStream(opts.Stderr, err.Error()+"\n", &res.Stderr)
 		}
-		return &tools.ExecCommandResult{Stdout: content}, nil
+		res := &tools.ExecCommandResult{}
+		return res, writeStream(opts.Stdout, content, &res.Stdout)
 	}
 
 	if opts.Stdout != nil && f.execStdout != "" {
@@ -69,6 +82,27 @@ func (f *fakeToolboxSandbox) ExecCommand(ctx context.Context, opts tools.ExecCom
 		return f.execResult, nil
 	}
 	return &tools.ExecCommandResult{}, nil
+}
+
+type stubExecSandbox struct {
+	stdout, stderr string
+	exitCode       int
+	err            error
+	afterWrite     func()
+}
+
+func (s *stubExecSandbox) ExecCommand(_ context.Context, opts tools.ExecCommandOptions) (*tools.ExecCommandResult, error) {
+	res := &tools.ExecCommandResult{ExitCode: s.exitCode}
+	if err := writeStream(opts.Stdout, s.stdout, &res.Stdout); err != nil {
+		return nil, err
+	}
+	if err := writeStream(opts.Stderr, s.stderr, &res.Stderr); err != nil {
+		return nil, err
+	}
+	if s.afterWrite != nil {
+		s.afterWrite()
+	}
+	return res, s.err
 }
 
 func TestToolsetRegisteredTools(t *testing.T) {
@@ -145,6 +179,73 @@ func TestToolboxToolsEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(*msg.Content, "Error: tool \"read_file\" failed") {
 		t.Errorf("read_file missing content = %q", *msg.Content)
+	}
+}
+
+func TestRunToolboxOutputBounds(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	inspectTmp := func(t *testing.T) (count int, stdoutSize, stderrSize int64) {
+		t.Helper()
+		entries, err := os.ReadDir(tmpDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%q): %v", tmpDir, err)
+		}
+		for _, entry := range entries {
+			info, err := entry.Info()
+			if err != nil {
+				t.Fatalf("Info(%q): %v", entry.Name(), err)
+			}
+			switch {
+			case strings.HasPrefix(entry.Name(), "ao-toolbox-stdout-"):
+				stdoutSize = info.Size()
+			case strings.HasPrefix(entry.Name(), "ao-toolbox-stderr-"):
+				stderrSize = info.Size()
+			}
+		}
+		return len(entries), stdoutSize, stderrSize
+	}
+	notice := fmt.Sprintf("\n[Output truncated at %d bytes]", maxShellOutputSize)
+	execErr := errors.New("sandbox exec failed")
+	exactA, exactO, exactE := strings.Repeat("a", maxShellOutputSize), strings.Repeat("o", maxShellOutputSize), strings.Repeat("e", maxShellOutputSize)
+	pad := strings.Repeat("x", 4096)
+
+	tests := []struct {
+		name        string
+		sb          stubExecSandbox
+		wantContent string
+		wantErr     error
+	}{
+		{"exact limit preserved", stubExecSandbox{stdout: exactA}, exactA, nil},
+		{"oversized stdout truncated on exit 0", stubExecSandbox{stdout: exactA + pad, stderr: "ignored"}, exactA + notice, nil},
+		{"oversized stderr and stdout truncated on non-zero exit", stubExecSandbox{stdout: exactO + pad, stderr: exactE + pad, exitCode: 2},
+			fmt.Sprintf("Error: tool %q failed (exit code 2): %s%s\n%s%s", toolbox.ReadFileToolName, exactE, notice, exactO, notice), nil},
+		{"exec error cleans up temp files", stubExecSandbox{stdout: "partial", err: execErr}, "", execErr},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sb := tc.sb
+			var filesDuringExec int
+			var stdoutSize, stderrSize int64
+			sb.afterWrite = func() {
+				filesDuringExec, stdoutSize, stderrSize = inspectTmp(t)
+			}
+			msg, err := runToolbox(t.Context(), &sb, toolbox.ReadFileToolName, &ReadFileTool{})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("runToolbox error = %v, want %v", err, tc.wantErr)
+			}
+			after, _, _ := inspectTmp(t)
+			if filesDuringExec != 2 || after != 0 {
+				t.Errorf("temp files during/after exec = %d/%d, want 2/0", filesDuringExec, after)
+			}
+			if stdoutSize != int64(len(sb.stdout)) || stderrSize != int64(len(sb.stderr)) {
+				t.Errorf("spooled file sizes stdout/stderr = %d/%d, want %d/%d", stdoutSize, stderrSize, len(sb.stdout), len(sb.stderr))
+			}
+			if tc.wantErr == nil && *msg.Content != tc.wantContent {
+				t.Errorf("content length = %d, want %d", len(*msg.Content), len(tc.wantContent))
+			}
+		})
 	}
 }
 
