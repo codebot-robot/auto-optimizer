@@ -21,13 +21,17 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	herorunv1alpha1 "github.com/gke-labs/auto-optimizer/api/herorun/v1alpha1"
@@ -41,12 +45,13 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/sessionapi"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
 	"github.com/gke-labs/auto-optimizer/pkg/web/auth"
+	"github.com/gke-labs/auto-optimizer/spiffe"
 )
 
 func TestCommandHierarchy(t *testing.T) {
 	root := newRootCommand()
 
-	expectedSubcommands := []string{"serve", "session", "repo", "goal", "run"}
+	expectedSubcommands := []string{"serve", "session", "repo", "goal", "run", "spiffe-credentials"}
 	for _, name := range expectedSubcommands {
 		cmd, _, err := root.Find([]string{name})
 		if err != nil || cmd == nil || cmd.Name() != name {
@@ -1409,6 +1414,175 @@ func TestNewWebHTTPServer(t *testing.T) {
 		var netErr net.Error
 		if errors.As(err, &netErr) && netErr.Timeout() {
 			t.Fatalf("stalled connection remained open until client read deadline: %v", err)
+		}
+	})
+}
+
+func TestSPIFFECredentialsCommand(t *testing.T) {
+	t.Run("parses flags via spiffe.BindFlags", func(t *testing.T) {
+		t.Setenv("POD_NAMESPACE", "ao-system")
+		opts := spiffe.DefaultOptions()
+		cmd := newSPIFFECredentialsCommandWithOptions(&opts)
+		if err := cmd.ParseFlags([]string{
+			"--renew-before", "24h",
+			"--identity", "namespace=ao-system,service-account=ao",
+			"--identity", "namespace=ao-system,service-account=ao-cli",
+		}); err != nil {
+			t.Fatalf("ParseFlags: %v", err)
+		}
+		if opts.AuthorityNamespace != "ao-system" || opts.RenewBefore != 24*time.Hour || len(opts.Identities) != 2 {
+			t.Fatalf("unexpected parsed options: %+v", opts)
+		}
+	})
+
+	t.Run("requires authority namespace and identity", func(t *testing.T) {
+		t.Setenv("POD_NAMESPACE", "")
+		for _, args := range [][]string{{}, {"--authority-namespace", "ao-system"}} {
+			cmd := newSPIFFECredentialsCommand()
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs(args)
+			if err := cmd.ExecuteContext(t.Context()); err == nil {
+				t.Fatalf("expected error for args %v", args)
+			}
+		}
+	})
+}
+
+func TestSessionGRPCMTLS(t *testing.T) {
+	ctx := t.Context()
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme: %v", err)
+	}
+	writeFile := func(path string, data []byte) string {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", path, err)
+		}
+		return path
+	}
+	writeCreds := func(authorityNS string, names ...string) (string, map[string][2]string) {
+		t.Helper()
+		fc := fake.NewClientBuilder().WithScheme(scheme).Build()
+		opts := spiffe.DefaultOptions()
+		opts.AuthorityNamespace = authorityNS
+		for _, sa := range names {
+			opts.Identities = append(opts.Identities, spiffe.Identity{Namespace: authorityNS, ServiceAccount: sa})
+		}
+		if err := spiffe.EnsureCredentials(ctx, fc, opts); err != nil {
+			t.Fatalf("EnsureCredentials(%s): %v", authorityNS, err)
+		}
+		dir := t.TempDir()
+		var cm corev1.ConfigMap
+		if err := fc.Get(ctx, client.ObjectKey{Namespace: authorityNS, Name: spiffe.BundleConfigMapName}, &cm); err != nil {
+			t.Fatalf("Get bundle: %v", err)
+		}
+		bundlePath := writeFile(filepath.Join(dir, "bundle.pem"), []byte(cm.Data[spiffe.BundleDataKey]))
+		svids := make(map[string][2]string, len(names))
+		for _, sa := range names {
+			var sec corev1.Secret
+			if err := fc.Get(ctx, client.ObjectKey{Namespace: authorityNS, Name: sa + "-svid"}, &sec); err != nil {
+				t.Fatalf("Get svid %s: %v", sa, err)
+			}
+			svids[sa] = [2]string{
+				writeFile(filepath.Join(dir, sa+".pem"), sec.Data[spiffe.SVIDCertDataKey]),
+				writeFile(filepath.Join(dir, sa+".key"), sec.Data[spiffe.SVIDKeyDataKey]),
+			}
+		}
+		return bundlePath, svids
+	}
+
+	bundle, svids := writeCreds("ao-system", "ao", "ao-cli", "other")
+	_, untrustedSVIDs := writeCreds("untrusted", "ao-cli")
+	const (
+		serverID = "spiffe://cluster.local/ns/ao-system/sa/ao"
+		clientID = "spiffe://cluster.local/ns/ao-system/sa/ao-cli"
+	)
+
+	sessionStore := session.NewFileStore(t.TempDir())
+	if err := sessionStore.NewSession(ctx, "demomtls", session.Metadata{Toolset: "basic"}); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	srv, err := sessionapi.NewServer(sessionapi.ServerOptions{
+		Store:          sessionStore,
+		DefaultToolset: "basic",
+		KubeClient:     fake.NewClientBuilder().WithScheme(scheme).Build(),
+		Namespace:      session.DefaultNamespace,
+		HarnessFactory: func(_ string) (*session.Harness, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	grpcServer, err := newSessionGRPCServer(spiffeTLSOptions{TLSOptions: spiffe.TLSOptions{
+		CertFile: svids["ao"][0], KeyFile: svids["ao"][1], BundleFile: bundle, AllowedIDs: []string{clientID},
+	}})
+	if err != nil {
+		t.Fatalf("newSessionGRPCServer: %v", err)
+	}
+	sessionv1.RegisterSessionServiceServer(grpcServer, srv)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer func() { _ = lis.Close() }()
+	go func() { _ = grpcServer.Serve(lis) }()
+	defer grpcServer.Stop()
+
+	runList := func(args ...string) (string, error) {
+		callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		cmd := newSessionListCommand()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		cmd.SetArgs(append([]string{"--server", lis.Addr().String()}, args...))
+		err := cmd.ExecuteContext(callCtx)
+		return buf.String(), err
+	}
+
+	t.Run("authorized mTLS client via flags", func(t *testing.T) {
+		out, err := runList("--spiffe-cert-file", svids["ao-cli"][0], "--spiffe-key-file", svids["ao-cli"][1], "--spiffe-bundle-file", bundle, "--spiffe-allowed-id", serverID)
+		if err != nil || !strings.Contains(out, "demomtls") {
+			t.Fatalf("ListSessions = (%q, %v), want demomtls and nil err", out, err)
+		}
+	})
+
+	t.Run("authorized mTLS client via env vars", func(t *testing.T) {
+		t.Setenv("AO_SPIFFE_CERT_FILE", svids["ao-cli"][0])
+		t.Setenv("AO_SPIFFE_KEY_FILE", svids["ao-cli"][1])
+		t.Setenv("AO_SPIFFE_BUNDLE_FILE", bundle)
+		t.Setenv("AO_SPIFFE_ALLOWED_IDS", serverID)
+		out, err := runList()
+		if err != nil || !strings.Contains(out, "demomtls") {
+			t.Fatalf("env ListSessions = (%q, %v), want demomtls and nil err", out, err)
+		}
+	})
+
+	rejectCases := []struct {
+		name string
+		args []string
+	}{
+		{"unauthenticated plaintext client", nil},
+		{"unauthorized SPIFFE ID", []string{"--spiffe-cert-file", svids["other"][0], "--spiffe-key-file", svids["other"][1], "--spiffe-bundle-file", bundle, "--spiffe-allowed-id", serverID}},
+		{"untrusted CA", []string{"--spiffe-cert-file", untrustedSVIDs["ao-cli"][0], "--spiffe-key-file", untrustedSVIDs["ao-cli"][1], "--spiffe-bundle-file", bundle, "--spiffe-allowed-id", serverID}},
+		{"partial SPIFFE flags", []string{"--spiffe-cert-file", svids["ao-cli"][0]}},
+	}
+	for _, tc := range rejectCases {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			if _, err := runList(tc.args...); err == nil {
+				t.Fatalf("expected %s to be rejected", tc.name)
+			}
+		})
+	}
+
+	t.Run("rejects partial serve SPIFFE config", func(t *testing.T) {
+		opts := serveOptions{insecureNoAuth: true}
+		opts.spiffeTLS.CertFile = svids["ao"][0]
+		if err := opts.Validate(); err == nil {
+			t.Fatal("expected serveOptions.Validate to fail on partial SPIFFE TLS flags")
 		}
 	})
 }

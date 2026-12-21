@@ -67,6 +67,7 @@ type serveOptions struct {
 	orchestrator run.OrchestratorOptions
 	portal       portal.Options
 	github       auth.GitHubOptions
+	spiffeTLS    spiffeTLSOptions
 }
 
 func (opts *serveOptions) InitDefaults() {
@@ -75,6 +76,7 @@ func (opts *serveOptions) InitDefaults() {
 	opts.orchestrator.InitDefaults()
 	opts.portal.InitDefaults()
 	opts.github.InitDefaults()
+	opts.spiffeTLS.initDefaults()
 }
 
 func (opts *serveOptions) Validate() error {
@@ -88,6 +90,11 @@ func (opts *serveOptions) Validate() error {
 		sessionKey := os.Getenv("AO_SESSION_KEY")
 		if len(sessionKey) < auth.MinKeyLength {
 			return fmt.Errorf("AO_SESSION_KEY is missing or shorter than %d bytes", auth.MinKeyLength)
+		}
+	}
+	if opts.spiffeTLS.enabled() {
+		if _, err := opts.spiffeTLS.serverTLSConfig(); err != nil {
+			return fmt.Errorf("invalid SPIFFE mTLS configuration: %w", err)
 		}
 	}
 	return nil
@@ -234,6 +241,7 @@ func newServeCommandWithOptions(opts *serveOptions) *cobra.Command {
 	})
 	opts.portal.AddFlags(cmd.Flags())
 	opts.github.AddFlags(cmd.Flags())
+	opts.spiffeTLS.addFlags(cmd.Flags(), "client")
 
 	return cmd
 }
@@ -467,10 +475,13 @@ func runServe(ctx context.Context, opts serveOptions) error {
 		}
 	}()
 
-	grpcServer := grpc.NewServer()
+	grpcServer, err := newSessionGRPCServer(opts.spiffeTLS)
+	if err != nil {
+		return err
+	}
 	sessionv1.RegisterSessionServiceServer(grpcServer, srv)
 
-	log.Info("session server listening", "listen", opts.listen, "stateDir", stateDir)
+	log.Info("session server listening", "listen", opts.listen, "stateDir", stateDir, "mtls", opts.spiffeTLS.enabled())
 
 	var httpListener net.Listener
 	var httpServer *http.Server
