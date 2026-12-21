@@ -103,11 +103,11 @@ The listen address defaults to `127.0.0.1:8081`, configurable via `--listen` or 
 
 ### gRPC SPIFFE mTLS
 
-In Kubernetes, `k8s/ao.yaml` defines the `ao-spiffe-credentials` Job under a dedicated least-privilege ServiceAccount in `ao-system`. The Job runs `ao spiffe-credentials` to create or renew three resources in `ao-system`:
+In Kubernetes, `k8s/ao.yaml` defines the `ao-spiffe-credentials` Job under a dedicated least-privilege ServiceAccount in `ao-system`. The Job runs `ao spiffe-credentials` to manage three resources in `ao-system`:
 
-- The `spiffe-authority` Secret holds the cluster trust authority keypair, and only `ao-spiffe-credentials` has RBAC permission to read it.
-- The `ao-svid` Secret holds the server X.509-SVID for `spiffe://cluster.local/ns/ao-system/sa/ao`.
-- The `spiffe-bundle` ConfigMap holds the PEM trust bundle.
+- The `spiffe-authority` Secret holds the cluster trust authority keypair. The command creates or validates this Secret and never updates or renews it. Only `ao-spiffe-credentials` has RBAC permission to read it.
+- The `ao-svid` Secret holds the server X.509-SVID for `spiffe://cluster.local/ns/ao-system/sa/ao`. The command creates this Secret if it is missing and renews it when it drifts or nears expiration.
+- The `spiffe-bundle` ConfigMap holds the PEM trust bundle. The command creates this ConfigMap if it is missing and updates it if it drifts.
 
 The `ao` Deployment mounts `ao-svid` at `/var/run/secrets/spiffe/svid` and `spiffe-bundle` at `/var/run/secrets/spiffe/bundle`. It reads `AO_SPIFFE_CERT_FILE`, `AO_SPIFFE_KEY_FILE`, and `AO_SPIFFE_BUNDLE_FILE` from `ao-config`. By default the server accepts client SVIDs in the `cluster.local` trust domain. Restrict accepted clients with `--spiffe-allowed-id` or `AO_SPIFFE_ALLOWED_IDS`, or override the trust domain with `--spiffe-trust-domain` or `AO_SPIFFE_TRUST_DOMAIN`.
 
@@ -147,7 +147,7 @@ With `ao serve` running, use the `ao session` client subcommands (all take `--se
    ```
    If the session does not exist, `ao session send` creates it automatically. Tool progress and errors stream as they arrive, and the final assistant reply is printed last.
 
-   *Note on System Prompt Visibility*: The first `SendMessage` on a new session initializes the system prompt and streams it to the client as a `MessageAppended` event. This is expected behavior for an admin CLI inspecting the session history, but when authentication and non-admin clients are introduced in later milestones, streaming of the internal system prompt may be restricted or filtered based on client authorization.
+   *Note on System Prompt Visibility*: The first `SendMessage` on a new session initializes the system prompt and streams it to the client as a `MessageAppended` event. This behavior suits an admin CLI inspecting the session history. Future per-client authorization for non-admin clients may restrict or filter internal system prompt events based on the authenticated client identity.
 
 3. **Inspect session messages**:
    ```bash
