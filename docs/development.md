@@ -74,15 +74,17 @@ Installs all cluster infrastructure and prerequisites needed by `auto-optimizer`
    - Deploys control plane manifests in `k8s/ao.yaml` and the custom resource definitions in `k8s/crds/`:
      - `ServiceAccount` `ao` in `ao-system`.
      - `Role` and `RoleBinding` in `ao-sandboxes` granting access to `sandboxes`, `pods`, `events`, `persistentvolumeclaims`, `heroruns`, `sessions`, and `sessionmessages`, without `pods/exec` or `pods/portforward`.
-     - `ConfigMap` `ao-config` in `ao-system` setting server and sandbox configuration.
+     - `ServiceAccount`, `Role`, `RoleBinding`, and `Job` named `ao-spiffe-credentials` in `ao-system`. The Job runs `ao spiffe-credentials` to create or validate the `spiffe-authority` Secret, create or renew the `ao-svid` Secret, and create or update the `spiffe-bundle` ConfigMap.
+     - `ConfigMap` `ao-config` in `ao-system` setting server, SPIFFE credential path, and sandbox configuration.
      - `PersistentVolumeClaim` `ao-state` in `ao-system` for state directory persistence.
-     - `Deployment` `ao` in `ao-system` running `ao serve` with a `PersistentVolumeClaim` state volume and read-only root filesystem.
+     - `Deployment` `ao` in `ao-system` running `ao serve` with the `ao-state` `PersistentVolumeClaim`, read-only `ao-svid` and `spiffe-bundle` mounts, and a read-only root filesystem.
      - `Service` `ao` ClusterIP on port 8080 named `http` and port 8081 named `grpc`.
    - Copies the `service-portal-controller-ca` Secret from `service-portal-system` into `ao-system` when it exists.
    - Builds container images (`ao`, `geminicli-toolbox`, `sandbox-go`, and `sandboxd`) with `ap build` and loads them into kind or pushes them to `IMAGE_PREFIX`.
-   - Runs `ap deploy` to apply manifests with image tags replaced.
-   - On kind, patches `deployment/ao` with `--insecure-no-auth` and `--workspace-storage-class=objectfs-exclusive-local`. It sets `OPENAI_MODEL=fake-eliza`, `SANDBOX_IMAGE=${IMAGE_PREFIX}/geminicli-toolbox:${IMAGE_TAG}`, and `SANDBOXD_IMAGE=${IMAGE_PREFIX}/sandboxd:${IMAGE_TAG}` in `ao-config` by default. When `service-portal-controller-ca` exists in `service-portal-system` and `PORTAL_CONTROLLER_ADDR` is unset, it also sets `PORTAL_CONTROLLER_ADDR=service-portal-controller.service-portal-system.svc:8443`.
-   - Waits for the `heroruns`, `sessions`, and `sessionmessages` CRDs to be established. On kind or when `ao-web-auth` exists in `ao-system`, it also waits for `deployment/ao` to roll out. On non-kind clusters without `ao-web-auth`, it logs a warning and skips the rollout wait.
+   - Deletes any prior `ao-spiffe-credentials` Job in `ao-system` and runs `ap deploy` to apply manifests with image tags replaced.
+   - On kind, patches `deployment/ao` with `--insecure-no-auth` and `--workspace-storage-class=objectfs-exclusive-local`. It sets `OPENAI_MODEL=fake-eliza`, `SANDBOX_IMAGE=${IMAGE_PREFIX}/geminicli-toolbox:${IMAGE_TAG}`, and `SANDBOXD_IMAGE=${IMAGE_PREFIX}/sandboxd:${IMAGE_TAG}` in `ao-config` by default. It also omits the `AO_SPIFFE_*` keys from `ao-config` so local gRPC clients connect without mutual TLS. When `service-portal-controller-ca` exists in `service-portal-system` and `PORTAL_CONTROLLER_ADDR` is unset, it also sets `PORTAL_CONTROLLER_ADDR=service-portal-controller.service-portal-system.svc:8443`.
+   - On non-kind clusters, keeps `AO_SPIFFE_CERT_FILE`, `AO_SPIFFE_KEY_FILE`, and `AO_SPIFFE_BUNDLE_FILE` in `ao-config` so `ao serve` enforces gRPC SPIFFE mutual TLS.
+   - Waits for the `heroruns`, `sessions`, and `sessionmessages` CRDs to be established and waits for `job/ao-spiffe-credentials` in `ao-system` to complete. On kind or when `ao-web-auth` exists in `ao-system`, it also waits for `deployment/ao` to roll out. On non-kind clusters without `ao-web-auth`, it logs a warning and skips the rollout wait.
 
 #### Interacting with the In-Cluster Control Plane
 
@@ -94,11 +96,13 @@ After `deploy-to-kube` completes, port-forward the `ao` service to your machine:
 kubectl -n ao-system port-forward svc/ao 8081:8081
 ```
 
-In another terminal, use `ao session send` to send a prompt to the in-cluster server:
+In another terminal, use `ao session send` to send a prompt to the in-cluster server on a local `kind` cluster:
 
 ```bash
 ao session send demo "run: uname -a"
 ```
+
+That command works without TLS flags on `kind` because `deploy-to-kube` configures the server with `--insecure-no-auth` and omits `AO_SPIFFE_*` from `ao-config`. On non-kind clusters, `ao serve` requires SPIFFE mutual TLS on port 8081. See [gRPC SPIFFE mTLS](sessions.md#grpc-spiffe-mtls) and [Deploying to a Real Cluster](#deploying-to-a-real-cluster) for the client credential flags.
 
 The command streams events from the server and outputs the assistant's reply. You can verify the sandbox created by the server in the sandbox namespace:
 
@@ -213,15 +217,36 @@ To deploy `auto-optimizer` to a real cluster (such as Google Kubernetes Engine):
    gcloud artifacts docker images list ${IMAGE_PREFIX}
    ```
 
-5. Port-forward the in-cluster service to your workstation:
+5. Issue a SPIFFE client SVID for your CLI because non-kind deployments require SPIFFE mutual TLS on the gRPC port:
+   ```bash
+   ao spiffe-credentials \
+     --authority-namespace=ao-system \
+     --identity=namespace=ao-system,service-account=ao-cli
+   ```
+   That command creates Kubernetes Secret `ao-system/ao-cli-svid` with keys `svid.pem` and `svid_key.pem`. It also ensures ConfigMap `ao-system/spiffe-bundle` with key `bundle.pem`. It does not write local files. Extract those keys to local files before running a local gRPC client:
+   ```bash
+   mkdir -p -m 700 /tmp/ao-cli-spiffe
+   kubectl -n ao-system get secret ao-cli-svid -o jsonpath='{.data.svid\.pem}' | base64 -d > /tmp/ao-cli-spiffe/svid.pem
+   kubectl -n ao-system get secret ao-cli-svid -o jsonpath='{.data.svid_key\.pem}' | base64 -d > /tmp/ao-cli-spiffe/svid_key.pem
+   chmod 600 /tmp/ao-cli-spiffe/svid_key.pem
+   kubectl -n ao-system get configmap spiffe-bundle -o jsonpath='{.data.bundle\.pem}' > /tmp/ao-cli-spiffe/bundle.pem
+   ```
+   See [gRPC SPIFFE mTLS](sessions.md#grpc-spiffe-mtls) for server trust-domain and client allowlist options.
+
+6. Port-forward the in-cluster service to your workstation:
    ```bash
    kubectl -n ao-system port-forward svc/ao 8081:8081
    ```
 
-6. Send a request to verify the server and sandbox:
+7. Send a request with your SPIFFE client credentials to verify the server and sandbox:
    ```bash
-   ao session send demo "run: uname -a"
+   ao session send demo "run: uname -a" \
+     --spiffe-cert-file /tmp/ao-cli-spiffe/svid.pem \
+     --spiffe-key-file /tmp/ao-cli-spiffe/svid_key.pem \
+     --spiffe-bundle-file /tmp/ao-cli-spiffe/bundle.pem \
+     --spiffe-allowed-id spiffe://cluster.local/ns/ao-system/sa/ao
    ```
+   You can also supply these settings with the `AO_SPIFFE_CERT_FILE`, `AO_SPIFFE_KEY_FILE`, `AO_SPIFFE_BUNDLE_FILE`, and `AO_SPIFFE_ALLOWED_IDS` environment variables.
 
 > **Note on Session Persistence:** State now survives `ao` pod restarts on the PersistentVolumeClaim. ObjectFS (epic #33) is what makes it survive node loss and allows more than one replica.
 
