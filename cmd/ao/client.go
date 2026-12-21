@@ -26,7 +26,6 @@ import (
 
 	"github.com/spf13/cobra"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	sessionv1 "github.com/gke-labs/auto-optimizer/api/session/v1"
@@ -47,15 +46,15 @@ func closeConnection(ctx context.Context, conn *grpc.ClientConn) {
 }
 
 func newSessionListCommand() *cobra.Command {
-	var serverAddr string
+	var clientOpts serverClientOptions
 
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List all agent sessions on the server",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			conn, err := grpc.NewClient(serverAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			conn, err := clientOpts.dial()
 			if err != nil {
-				return fmt.Errorf("connecting to server %s: %w", serverAddr, err)
+				return err
 			}
 			defer closeConnection(cmd.Context(), conn)
 
@@ -65,7 +64,7 @@ func newSessionListCommand() *cobra.Command {
 				return fmt.Errorf("listing sessions: %w", err)
 			}
 
-			w := tabwriter.NewWriter(os.Stdout, 0, 8, 2, ' ', 0)
+			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 8, 2, ' ', 0)
 			if _, err := fmt.Fprintln(w, "NAME\tTOOLSET\tPARENT\tCREATED\tMESSAGES"); err != nil {
 				return err
 			}
@@ -82,12 +81,12 @@ func newSessionListCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&serverAddr, "server", defaultServerAddress(), "gRPC server address")
+	clientOpts.addFlags(cmd.Flags())
 	return cmd
 }
 
 func newSessionGetCommand() *cobra.Command {
-	var serverAddr string
+	var clientOpts serverClientOptions
 	var jsonOutput bool
 
 	cmd := &cobra.Command{
@@ -97,9 +96,9 @@ func newSessionGetCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
 
-			conn, err := grpc.NewClient(serverAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			conn, err := clientOpts.dial()
 			if err != nil {
-				return fmt.Errorf("connecting to server %s: %w", serverAddr, err)
+				return err
 			}
 			defer closeConnection(cmd.Context(), conn)
 
@@ -137,13 +136,13 @@ func newSessionGetCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&serverAddr, "server", defaultServerAddress(), "gRPC server address")
+	clientOpts.addFlags(cmd.Flags())
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output messages as JSON")
 	return cmd
 }
 
 func newSessionSendCommand() *cobra.Command {
-	var serverAddr string
+	var clientOpts serverClientOptions
 
 	cmd := &cobra.Command{
 		Use:   "send <name> <text>",
@@ -153,9 +152,9 @@ func newSessionSendCommand() *cobra.Command {
 			name := args[0]
 			text := args[1]
 
-			conn, err := grpc.NewClient(serverAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			conn, err := clientOpts.dial()
 			if err != nil {
-				return fmt.Errorf("connecting to server %s: %w", serverAddr, err)
+				return err
 			}
 			defer closeConnection(cmd.Context(), conn)
 
@@ -215,7 +214,7 @@ func newSessionSendCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&serverAddr, "server", defaultServerAddress(), "gRPC server address")
+	clientOpts.addFlags(cmd.Flags())
 	return cmd
 }
 
@@ -229,16 +228,16 @@ func newRepoCommand() *cobra.Command {
 }
 
 func newRepoListCommand() *cobra.Command {
-	var serverAddr string
+	var clientOpts serverClientOptions
 	var jsonOutput bool
 
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List all registered repositories",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			conn, err := grpc.NewClient(serverAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			conn, err := clientOpts.dial()
 			if err != nil {
-				return fmt.Errorf("connecting to server %s: %w", serverAddr, err)
+				return err
 			}
 			defer closeConnection(cmd.Context(), conn)
 
@@ -276,7 +275,7 @@ func newRepoListCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&serverAddr, "server", defaultServerAddress(), "gRPC server address")
+	clientOpts.addFlags(cmd.Flags())
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output repositories as JSON")
 	return cmd
 }
@@ -291,7 +290,7 @@ func newGoalCommand() *cobra.Command {
 }
 
 func newGoalListCommand() *cobra.Command {
-	var serverAddr string
+	var clientOpts serverClientOptions
 	var repoURL string
 	var jsonOutput bool
 
@@ -303,9 +302,9 @@ func newGoalListCommand() *cobra.Command {
 				return errors.New("--repo flag is required")
 			}
 
-			conn, err := grpc.NewClient(serverAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			conn, err := clientOpts.dial()
 			if err != nil {
-				return fmt.Errorf("connecting to server %s: %w", serverAddr, err)
+				return err
 			}
 			defer closeConnection(cmd.Context(), conn)
 
@@ -338,7 +337,7 @@ func newGoalListCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&serverAddr, "server", defaultServerAddress(), "gRPC server address")
+	clientOpts.addFlags(cmd.Flags())
 	cmd.Flags().StringVar(&repoURL, "repo", "", "Repository URL (required)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output goals as JSON")
 	if err := cmd.MarkFlagRequired("repo"); err != nil {
@@ -358,7 +357,7 @@ func newRunCommand() *cobra.Command {
 }
 
 func newRunListCommand() *cobra.Command {
-	var serverAddr string
+	var clientOpts serverClientOptions
 	var repoURL string
 	var jsonOutput bool
 
@@ -370,9 +369,9 @@ func newRunListCommand() *cobra.Command {
 				return errors.New("--repo flag is required")
 			}
 
-			conn, err := grpc.NewClient(serverAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			conn, err := clientOpts.dial()
 			if err != nil {
-				return fmt.Errorf("connecting to server %s: %w", serverAddr, err)
+				return err
 			}
 			defer closeConnection(cmd.Context(), conn)
 
@@ -407,7 +406,7 @@ func newRunListCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&serverAddr, "server", defaultServerAddress(), "gRPC server address")
+	clientOpts.addFlags(cmd.Flags())
 	cmd.Flags().StringVar(&repoURL, "repo", "", "Repository URL (required)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output runs as JSON")
 	if err := cmd.MarkFlagRequired("repo"); err != nil {
@@ -417,7 +416,7 @@ func newRunListCommand() *cobra.Command {
 }
 
 func newRunGetCommand() *cobra.Command {
-	var serverAddr string
+	var clientOpts serverClientOptions
 	var jsonOutput bool
 
 	cmd := &cobra.Command{
@@ -427,9 +426,9 @@ func newRunGetCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			runID := args[0]
 
-			conn, err := grpc.NewClient(serverAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			conn, err := clientOpts.dial()
 			if err != nil {
-				return fmt.Errorf("connecting to server %s: %w", serverAddr, err)
+				return err
 			}
 			defer closeConnection(cmd.Context(), conn)
 
@@ -532,7 +531,7 @@ func newRunGetCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&serverAddr, "server", defaultServerAddress(), "gRPC server address")
+	clientOpts.addFlags(cmd.Flags())
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output run as JSON")
 	return cmd
 }

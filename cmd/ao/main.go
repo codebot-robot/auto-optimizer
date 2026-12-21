@@ -69,6 +69,7 @@ func newRootCommand() *cobra.Command {
 	rootCmd.AddCommand(newRepoCommand())
 	rootCmd.AddCommand(newGoalCommand())
 	rootCmd.AddCommand(newRunCommand())
+	rootCmd.AddCommand(newSPIFFECredentialsCommand())
 	return rootCmd
 }
 
