@@ -372,6 +372,8 @@ func (s *Session) AddMessages(ctx context.Context, messages ...llm.Message) erro
 // PodInfo holds cached metadata for the Kubernetes pod backing a [Sandbox].
 // [Sandbox] publishes immutable snapshots so concurrent readers never block
 // gRPC connection setup.
+//
+// +immutable
 type PodInfo struct {
 	// Name holds the Kubernetes pod name backing the sandbox.
 	Name string
