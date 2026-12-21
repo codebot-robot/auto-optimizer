@@ -27,12 +27,13 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/tools"
 )
 
-// SandboxOwner manages a single active Sandbox resource that can be shared across
-// one or more sessions. It holds the active Sandbox state, knows how to create
-// and prepare one, and replaces a dead Sandbox under a mutex lock.
+// SandboxOwner manages a single active [Sandbox] shared across one or more
+// sessions. It tracks the active sandbox, provisions and prepares replacements
+// on demand, and serializes lifecycle operations with a mutex.
 //
-// The lock is held while a Sandbox is created, awaited and prepared, which can take
-// minutes. That is acceptable, because every session of the run needs the Sandbox.
+// SandboxOwner holds its mutex while it creates, awaits, and prepares a
+// sandbox. That wait can take minutes, which is acceptable because every
+// session in the run needs that sandbox before executing tools.
 type SandboxOwner struct {
 	mu sync.Mutex
 
@@ -44,7 +45,8 @@ type SandboxOwner struct {
 	extendLifecycle bool
 }
 
-// NewSandboxOwner creates a SandboxOwner with the given harness.
+// NewSandboxOwner returns a [SandboxOwner] backed by h with lifecycle extension
+// enabled by default.
 func NewSandboxOwner(h *Harness) *SandboxOwner {
 	return &SandboxOwner{
 		harness:         h,
@@ -52,21 +54,24 @@ func NewSandboxOwner(h *Harness) *SandboxOwner {
 	}
 }
 
-// ActiveSandbox returns the current active sandbox, or nil if none is provisioned.
+// ActiveSandbox returns the currently bound [Sandbox], or nil when no sandbox
+// is active.
 func (o *SandboxOwner) ActiveSandbox() *Sandbox {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.activeSandbox
 }
 
-// SetActiveSandbox binds an existing sandbox to this owner.
+// SetActiveSandbox binds sb as the active [Sandbox] for o. Passing nil clears
+// the active sandbox reference without closing or deleting it.
 func (o *SandboxOwner) SetActiveSandbox(sb *Sandbox) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.activeSandbox = sb
 }
 
-// SetCreateSandboxOptions configures the options used when creating a sandbox on demand.
+// SetCreateSandboxOptions stores a copy of opts for on-demand sandbox creation
+// and updates lifecycle extension to match opts.ExtendLifecycle.
 func (o *SandboxOwner) SetCreateSandboxOptions(opts CreateSandboxOptions) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -74,23 +79,28 @@ func (o *SandboxOwner) SetCreateSandboxOptions(opts CreateSandboxOptions) {
 	o.extendLifecycle = opts.ExtendLifecycle
 }
 
-// SetSandboxPreparer configures the preparation step executed on a ready sandbox
-// before any tool call runs in it.
+// SetSandboxPreparer configures fn to run on each newly ready [Sandbox] before
+// tool calls execute in it. A configured preparer takes precedence over any
+// restorer set with [SandboxOwner.SetSandboxRestorer].
 func (o *SandboxOwner) SetSandboxPreparer(fn func(ctx context.Context, sb *Sandbox) error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.prepareSandbox = fn
 }
 
-// SetSandboxRestorer configures the restoration step executed on a ready sandbox
-// when no preparer is configured (e.g. restoring filesystem for standalone sessions).
+// SetSandboxRestorer configures fn to restore state into a newly ready
+// [Sandbox] when the owner has no preparer and the sandbox options omit a
+// workspace claim. [SandboxOwner.EnsureSandbox] logs restorer errors and
+// continues with the fresh sandbox.
 func (o *SandboxOwner) SetSandboxRestorer(fn func(ctx context.Context, sb *Sandbox) error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.restoreSandbox = fn
 }
 
-// ExtendLifecycle extends the sandbox shutdown time if lifecycle extension is enabled.
+// ExtendLifecycle sets the active sandbox shutdown deadline to
+// [SandboxInactivityTimeout] from now. It returns nil when lifecycle extension
+// is disabled or no sandbox is active.
 func (o *SandboxOwner) ExtendLifecycle(ctx context.Context) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -100,14 +110,16 @@ func (o *SandboxOwner) ExtendLifecycle(ctx context.Context) error {
 	return o.activeSandbox.ExtendLifecycle(ctx, SandboxInactivityTimeout)
 }
 
-// ExtendLifecycleEnabled reports whether sandbox lifecycle extension is enabled.
+// ExtendLifecycleEnabled reports whether o extends the active sandbox shutdown
+// deadline on demand.
 func (o *SandboxOwner) ExtendLifecycleEnabled() bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.extendLifecycle
 }
 
-// HasWorkspaceClaim reports whether the sandbox options name a workspace claim.
+// HasWorkspaceClaim reports whether the configured [CreateSandboxOptions] name
+// a workspace claim.
 func (o *SandboxOwner) HasWorkspaceClaim() bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -118,18 +130,27 @@ func (o *SandboxOwner) hasWorkspaceClaimLocked() bool {
 	return o.sandboxOpts != nil && o.sandboxOpts.WorkspaceClaimName != ""
 }
 
-// EnsureSandbox returns the running sandbox, creating and preparing it if it does not
-// yet exist or was cleaned up due to inactivity.
+// EnsureSandbox returns a ready [tools.Sandbox] for tool execution. When the
+// backing [Harness] configures a sandbox override, EnsureSandbox returns that
+// override immediately. When an active sandbox exists and lifecycle extension
+// is enabled, EnsureSandbox extends its deadline and drops it if Kubernetes
+// reports it not found. When no active sandbox remains, EnsureSandbox creates a
+// new sandbox, waits for readiness, and runs the configured preparer or
+// restorer. If waiting or preparation fails, EnsureSandbox deletes the new
+// sandbox before returning the error.
 func (o *SandboxOwner) EnsureSandbox(ctx context.Context) (tools.Sandbox, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.ensureSandboxLocked(ctx)
 }
 
-// ReplaceDead drops the dead sandbox and replaces it under lock with a newly created
-// and prepared sandbox. If another concurrent caller has already replaced the dead sandbox,
-// the existing replacement is returned without creating another.
-// If the given sandbox is not dead and has not been replaced, it returns (dead, false, nil).
+// ReplaceDead replaces a dead [Sandbox] under the owner mutex and reports
+// whether it returned a replacement. When another caller already replaced dead
+// with a live active sandbox, ReplaceDead returns that replacement and true
+// without creating another. When dead is a [Sandbox] that does not appear dead
+// in Kubernetes, ReplaceDead returns dead, false, and nil so callers can treat
+// the failure as an ordinary tool error. Otherwise ReplaceDead drops dead,
+// provisions a replacement sandbox, and returns the replacement with true.
 func (o *SandboxOwner) ReplaceDead(ctx context.Context, dead tools.Sandbox) (tools.Sandbox, bool, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -155,7 +176,10 @@ func (o *SandboxOwner) ReplaceDead(ctx context.Context, dead tools.Sandbox) (too
 	return newSb, true, nil
 }
 
-// DropDeadSandbox closes and releases a sandbox that has died or expired.
+// DropDeadSandbox closes dead, deletes its Kubernetes Sandbox resource,
+// releases it from the sandbox client, and clears the active sandbox reference
+// when it matches. When dead is nil or not a [Sandbox], DropDeadSandbox targets
+// the current active sandbox instead.
 func (o *SandboxOwner) DropDeadSandbox(ctx context.Context, dead tools.Sandbox) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
