@@ -28,25 +28,33 @@ import (
 
 var _ tools.Tool = &CreatePullRequestCommentTool{}
 
-// CreatePullRequestCommentFunc posts a top-level pull request comment or an
-// inline review reply in the session's repository.
+// CreatePullRequestCommentFunc posts a comment on a pull request in the
+// session's repository. It posts a top-level comment when replyTo is zero and
+// replies to the matching inline review comment when replyTo is positive.
 type CreatePullRequestCommentFunc func(ctx context.Context, number int, body string, replyTo int64) (*forge.PullRequestComment, error)
 
-// CreatePullRequestCommentTool posts comments on pull requests through the control plane.
+// CreatePullRequestCommentTool posts top-level comments or inline review
+// replies on pull requests through the control plane.
 type CreatePullRequestCommentTool struct {
 	create CreatePullRequestCommentFunc
 
-	Number  int    `json:"number"`
-	Body    string `json:"body"`
-	ReplyTo int64  `json:"reply_to"`
+	// Number is the positive pull request number in the session's repository.
+	Number int `json:"number"`
+	// Body is the non-empty comment text to post.
+	Body string `json:"body"`
+	// ReplyTo is the inline review comment ID to reply to. Leave it zero to
+	// post a top-level pull request comment.
+	ReplyTo int64 `json:"reply_to"`
 }
 
-// NewCreatePullRequestCommentTool returns a new CreatePullRequestCommentTool instance.
+// NewCreatePullRequestCommentTool returns a CreatePullRequestCommentTool that
+// posts comments through create.
 func NewCreatePullRequestCommentTool(create CreatePullRequestCommentFunc) *CreatePullRequestCommentTool {
 	return &CreatePullRequestCommentTool{create: create}
 }
 
-// Schema implements tools.Tool.
+// Schema returns the LLM tool definition for the create_pull_request_comment
+// tool.
 func (t *CreatePullRequestCommentTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -76,7 +84,11 @@ func (t *CreatePullRequestCommentTool) Schema() llm.Tool {
 	}
 }
 
-// Run implements tools.Tool.
+// Run clears the input fields for reuse, validates Number, Body, and ReplyTo,
+// and calls the configured [CreatePullRequestCommentFunc]. It returns the
+// created comment ID and a confirmation message as JSON. Run returns an error
+// when the session belongs to no run, Number is not positive, Body is blank,
+// ReplyTo is negative, or the callback returns no comment.
 func (t *CreatePullRequestCommentTool) Run(ctx context.Context, _ tools.Sandbox) (llm.Message, error) {
 	number, body, replyTo := t.Number, t.Body, t.ReplyTo
 	t.Number, t.Body, t.ReplyTo = 0, "", 0

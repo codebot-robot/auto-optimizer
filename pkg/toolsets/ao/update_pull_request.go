@@ -27,23 +27,34 @@ import (
 
 var _ tools.Tool = &UpdatePullRequestTool{}
 
-// UpdatePullRequestRequest holds the parameters for an update_pull_request call.
+// UpdatePullRequestRequest holds the validated parameters that
+// [UpdatePullRequestTool] passes to an [UpdatePullRequestFunc].
 type UpdatePullRequestRequest struct {
+	// Number is the positive pull request number to update.
 	Number int
-	Title  *string
-	Body   *string
+	// Title is the optional replacement pull request title. Leave it nil to
+	// keep the existing title.
+	Title *string
+	// Body is the optional replacement pull request description. Leave it nil
+	// to keep the existing body.
+	Body *string
 }
 
-// UpdatePullRequestResult holds the updated pull request metadata returned by the control plane.
+// UpdatePullRequestResult holds the updated pull request metadata that an
+// [UpdatePullRequestFunc] returns after pushing commits.
 type UpdatePullRequestResult struct {
-	Number  int
-	URL     string
-	Branch  string
+	// Number is the pull request number that the control plane updated.
+	Number int
+	// URL is the web URL of the pull request.
+	URL string
+	// Branch is the remote git branch that the control plane pushed.
+	Branch string
+	// HeadSHA is the latest commit SHA on the updated branch.
 	HeadSHA string
 }
 
-// UpdatePullRequestFunc pushes commits from sandbox onto an existing pull request
-// branch and optionally updates its title or body.
+// UpdatePullRequestFunc pushes commits from sandbox onto an existing pull
+// request branch and optionally updates its title or body.
 type UpdatePullRequestFunc func(ctx context.Context, sandbox tools.Sandbox, req UpdatePullRequestRequest) (*UpdatePullRequestResult, error)
 
 // UpdatePullRequestTool pushes follow-up or rebased commits onto an existing
@@ -51,19 +62,26 @@ type UpdatePullRequestFunc func(ctx context.Context, sandbox tools.Sandbox, req 
 type UpdatePullRequestTool struct {
 	update UpdatePullRequestFunc
 
-	Number int     `json:"number"`
-	Title  *string `json:"title,omitempty"`
-	Body   *string `json:"body,omitempty"`
+	// Number is the positive pull request number in the session's repository.
+	Number int `json:"number"`
+	// Title is the optional new pull request title. Leave it nil to keep the
+	// existing title.
+	Title *string `json:"title,omitempty"`
+	// Body is the optional new pull request description. Leave it nil to keep
+	// the existing body.
+	Body *string `json:"body,omitempty"`
 }
 
-// NewUpdatePullRequestTool returns a new UpdatePullRequestTool instance.
+// NewUpdatePullRequestTool returns an UpdatePullRequestTool that updates pull
+// requests through update.
 func NewUpdatePullRequestTool(update UpdatePullRequestFunc) *UpdatePullRequestTool {
 	return &UpdatePullRequestTool{update: update}
 }
 
-// UnmarshalJSON decodes tool arguments into a zero-initialized struct so
-// omitted optional fields from prior calls are cleared while preserving fields
-// across dead-sandbox retries of Run.
+// UnmarshalJSON decodes tool arguments into a fresh struct and overwrites
+// Number, Title, and Body. Overwriting every field clears omitted optional
+// arguments from prior calls while preserving the decoded values across
+// dead-sandbox retries of [UpdatePullRequestTool.Run].
 func (t *UpdatePullRequestTool) UnmarshalJSON(data []byte) error {
 	type args struct {
 		Number int     `json:"number"`
@@ -80,7 +98,7 @@ func (t *UpdatePullRequestTool) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Schema implements tools.Tool.
+// Schema returns the LLM tool definition for the update_pull_request tool.
 func (t *UpdatePullRequestTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -112,7 +130,12 @@ func (t *UpdatePullRequestTool) Schema() llm.Tool {
 	}
 }
 
-// Run implements tools.Tool.
+// Run validates Number and Title, checks that the sandbox git working tree has
+// no uncommitted changes, and calls the configured [UpdatePullRequestFunc]. It
+// returns a confirmation message naming the updated pull request. Run returns
+// an error when the session belongs to no run, Number is not positive, a
+// non-nil Title is blank, the working tree is dirty, or the callback returns no
+// result.
 func (t *UpdatePullRequestTool) Run(ctx context.Context, sandbox tools.Sandbox) (llm.Message, error) {
 	req := UpdatePullRequestRequest{
 		Number: t.Number,
