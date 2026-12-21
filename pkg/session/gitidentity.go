@@ -25,15 +25,20 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/tools"
 )
 
-// DefaultGitAuthor is the default author identity configured as git user.name and user.email in each run's sandbox.
+// DefaultGitAuthor is the default RFC 5322 author identity that [GitOptions]
+// configures as git user.name and user.email in each run's sandbox.
 const DefaultGitAuthor = "auto-optimizer <auto-optimizer@users.noreply.github.com>"
 
-// GitOptions configures git identity and settings for sandbox operations.
+// GitOptions configures git identity settings for sandbox repositories.
 type GitOptions struct {
+	// Author is the RFC 5322 identity that [Sandbox.ConfigureGitIdentity]
+	// writes to git user.name and user.email in each run's sandbox.
+	// Call [GitOptions.InitDefaults] to fall back to [DefaultGitAuthor].
 	Author string
 }
 
-// InitDefaults fills zero-valued fields with default constants.
+// InitDefaults populates an empty [GitOptions.Author] with [DefaultGitAuthor].
+// It is a no-op when o is nil.
 func (o *GitOptions) InitDefaults() {
 	if o == nil {
 		return
@@ -43,13 +48,15 @@ func (o *GitOptions) InitDefaults() {
 	}
 }
 
-// AddFlags binds git flags to fs.
+// AddFlags calls [GitOptions.InitDefaults] and binds the --git-author flag on
+// fs.
 func (o *GitOptions) AddFlags(fs *pflag.FlagSet) {
 	o.InitDefaults()
 	fs.StringVar(&o.Author, "git-author", o.Author, "Identity configured as git user.name and user.email in each run's sandbox, as `Name <email>`")
 }
 
-// Validate verifies that the git options are valid.
+// Validate checks that o is non-nil and that [GitOptions.Author] parses as a
+// valid RFC 5322 address with [mail.ParseAddress].
 func (o *GitOptions) Validate() error {
 	if o == nil {
 		return errors.New("git options are required")
@@ -60,8 +67,10 @@ func (o *GitOptions) Validate() error {
 	return nil
 }
 
-// ConfigureGitIdentity configures user.name and user.email in the sandbox repository.
-// If repoDir is empty, it defaults to "/workspace/repo".
+// ConfigureGitIdentity sets git user.name and user.email in repoDir inside s
+// from the RFC 5322 author string.
+// When author omits a display name, it uses the email address for user.name.
+// When repoDir is empty, it defaults to /workspace/repo.
 func (s *Sandbox) ConfigureGitIdentity(ctx context.Context, repoDir, author string) error {
 	addr, err := mail.ParseAddress(author)
 	if err != nil {
