@@ -12,7 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package sessioncontroller implements the controller-runtime reconciler for Session resources.
+// Package sessioncontroller implements the Kubernetes controller that reconciles
+// Session custom resources.
+//
+// The controller runs an LLM agent loop for each session using a transcript
+// store and an optional sandbox. It coordinates child sessions, inter-session
+// messages, shared turn budgets, pull request operations, and pull request
+// waits across a run.
 package sessioncontroller
 
 import (
@@ -73,26 +79,102 @@ const (
 	managedPRHeadPrefix   = "auto-optimizer/"
 )
 
-// Options configures a Session Reconciler.
+// Options configures a [Reconciler] for Session custom resources.
 type Options struct {
-	Client                client.Client
-	SessionStore          session.Store
-	StateStore            state.Store
-	HarnessFactory        func(toolset string) (*session.Harness, error)
-	SandboxOwnerFor       func(ctx context.Context, obj *herorunv1alpha1.Session) (*session.SandboxOwner, error)
-	OpenPullRequest       func(ctx context.Context, obj *herorunv1alpha1.Session, req ao.OpenPullRequestRequest) (*ao.OpenPullRequestResult, error)
-	ForgeFor              func(repoURL string) (forge.Forge, error)
-	PRPoller              *forge.PRPoller
-	PRPollInterval        time.Duration
-	DefaultToolset        string
-	DefaultMaxTurns       int
-	DefaultMaxDepth       int
+	// Client reads and updates Session and SessionMessage custom resources.
+	// It also reads HeroRun custom resources when updating pull requests.
+	// [NewReconciler] requires a non-nil Client.
+	Client client.Client
+
+	// SessionStore persists and loads session transcripts and metadata.
+	// [NewReconciler] requires a non-nil SessionStore.
+	SessionStore session.Store
+
+	// StateStore verifies repository registration for runs, stores verification
+	// logs, and appends run events.
+	// Appended events record child session starts as session_started,
+	// verification outcomes as verify_passed or verify_failed, branch pushes
+	// as branch_pushed, and pull request updates as pull_request_updated.
+	// Leave StateStore nil to skip repository checks, verification log storage,
+	// and event logging.
+	StateStore state.Store
+
+	// HarnessFactory constructs a session harness for the requested toolset name.
+	// [NewReconciler] requires a non-nil HarnessFactory.
+	HarnessFactory func(toolset string) (*session.Harness, error)
+
+	// SandboxOwnerFor returns the shared sandbox owner for a session belonging
+	// to a run.
+	// When SandboxOwnerFor is nil or returns nil, the reconciler uses the
+	// sandbox fields on the Session spec.
+	SandboxOwnerFor func(ctx context.Context, obj *herorunv1alpha1.Session) (*session.SandboxOwner, error)
+
+	// OpenPullRequest opens a pull request inline for run sessions that allow
+	// pull requests while keeping the session running.
+	// When OpenPullRequest is nil or the session has no RunID,
+	// open_pull_request ends the session with
+	// [session.ErrPullRequestRequested].
+	OpenPullRequest func(ctx context.Context, obj *herorunv1alpha1.Session, req ao.OpenPullRequestRequest) (*ao.OpenPullRequestResult, error)
+
+	// ForgeFor resolves the [forge.Forge] for a repository URL.
+	// When ForgeFor is non-nil, the reconciler enables pull request inspection
+	// and commenting tools for run sessions.
+	// It also enables the pull request update tool when AllowPullRequest is
+	// true on the Session spec.
+	ForgeFor func(repoURL string) (forge.Forge, error)
+
+	// PRPoller polls the forge for pull request updates and wakes waiting
+	// sessions.
+	// Leave PRPoller nil to skip watching pull requests for waiting sessions.
+	PRPoller *forge.PRPoller
+
+	// PRPollInterval sets the fallback requeue interval for sessions waiting on
+	// pull requests.
+	// Non-positive values default to [forge.PRPoller.PollInterval] when PRPoller
+	// is non-nil or to [forge.DefaultPRPollInterval] otherwise.
+	PRPollInterval time.Duration
+
+	// DefaultToolset names the toolset to use when a Session spec leaves Toolset
+	// empty.
+	DefaultToolset string
+
+	// DefaultMaxTurns sets the turn limit when a Session spec leaves MaxTurns
+	// zero.
+	// Zero defers to the harness default.
+	// Negative values disable the turn limit.
+	DefaultMaxTurns int
+
+	// DefaultMaxDepth limits child session nesting when a Session spec leaves
+	// MaxDepth non-positive.
+	// Non-positive values default to 3.
+	DefaultMaxDepth int
+
+	// SessionRotationTokens populates the rotation token ceiling in
+	// get_context_size and list_sessions tool results.
+	// Non-positive values omit the rotation ceiling from those results.
 	SessionRotationTokens int64
-	MaxConcurrent         int
-	GitAuthor             string
-	VerifyTimeout         time.Duration
-	Clock                 func() time.Time
-	EstimateCost          func(model string, messages []llm.Message) float64
+
+	// MaxConcurrent sets the maximum number of concurrent reconciliations.
+	// Non-positive values default to 4.
+	MaxConcurrent int
+
+	// GitAuthor names the expected git identity for verifying commit authors
+	// and committers when exporting pull request updates.
+	// Leave GitAuthor empty to skip author verification.
+	GitAuthor string
+
+	// VerifyTimeout bounds goal verify commands during pull request updates.
+	// Non-positive values default to 10 minutes.
+	VerifyTimeout time.Duration
+
+	// Clock returns the current time for timestamps, deadlines, wait schedules,
+	// and retry windows.
+	// A nil Clock defaults to [time.Now].
+	Clock func() time.Time
+
+	// EstimateCost estimates the LLM spend in USD for a session transcript.
+	// Leave EstimateCost nil to skip cost reporting on Session status.
+	EstimateCost func(model string, messages []llm.Message) float64
 }
 
 type prWatchKey struct {
@@ -105,7 +187,11 @@ type llmRetryState struct {
 	firstFailure time.Time
 }
 
-// Reconciler watches Session custom resources and drives each session's LLM loop.
+// Reconciler reconciles Session custom resources and drives each session's LLM loop.
+// It manages lifecycle transitions, delivers inter-session messages, and enforces
+// shared run turn budgets.
+// It also retries transient LLM errors and cancels descendant sessions when a
+// parent terminates.
 type Reconciler struct {
 	opts Options
 
@@ -134,7 +220,10 @@ const (
 	runRetry
 )
 
-// NewReconciler validates opts and constructs a Session Reconciler.
+// NewReconciler validates opts, applies defaults, and constructs a [Reconciler].
+// It returns an error when Client, SessionStore, or HarnessFactory is nil.
+// When opts.PRPoller is non-nil, NewReconciler subscribes to pull request updates
+// so waiting sessions wake promptly.
 func NewReconciler(opts Options) (*Reconciler, error) {
 	if opts.Client == nil || opts.SessionStore == nil || opts.HarnessFactory == nil {
 		return nil, errors.New("client, session store, and harness factory are required")
@@ -172,7 +261,11 @@ func NewReconciler(opts Options) (*Reconciler, error) {
 	return r, nil
 }
 
-// SetupWithManager registers the Session reconciler with mgr.
+// SetupWithManager registers the reconciler and its resource watches with mgr.
+// It watches Session resources, owned child Session terminal transitions and
+// deletions, owned SessionMessage resources, and pull request update events
+// from PRPoller.
+// It configures controller concurrency from [Options.MaxConcurrent].
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&herorunv1alpha1.Session{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
