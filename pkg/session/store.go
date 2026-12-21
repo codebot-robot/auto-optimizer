@@ -32,45 +32,44 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 )
 
-// ErrNotFound is returned (wrapped) by Store.LoadSession when no session
-// with the given ID has been persisted.
+// ErrNotFound reports that a requested session does not exist in a [Store].
+// [Store.LoadSession] wraps ErrNotFound so callers can distinguish a missing
+// session from a storage or decoding error with [errors.Is].
 var ErrNotFound = errors.New("session not found")
 
-// Metadata describes a session beyond its message history: where it came
-// from and how it runs. It is written once, when the session is created.
+// Metadata describes a session's lineage, toolset, and run association outside
+// its message history. A [Store] writes Metadata once when it creates the
+// session.
 type Metadata struct {
-	// Ancestors holds the full chain of ancestor session names, from the
-	// top-level session down to the parent. A session's depth is the length
-	// of this chain. For sessions written before this field was recorded
-	// (which have only Parent), Ancestors is empty; their depth is reported
-	// as 1 if Parent is set, or 0 if Parent is empty.
+	// Ancestors lists ancestor session names in order from the top-level
+	// session down to the direct parent. Legacy sessions recorded before this
+	// field existed leave Ancestors empty and rely on Parent to determine depth.
 	Ancestors []string `json:"ancestors,omitempty"`
 
-	// Parent is the name of the session that created this one, or "" for a
-	// top-level session (one started by a user rather than by another
-	// session).
+	// Parent names the session that started this child session. Top-level
+	// sessions leave Parent empty.
 	Parent string `json:"parent,omitempty"`
 
-	// Toolset is the name of the toolset (tools + system prompt) the session
-	// runs with, so that a resumed session gets the tools its history was
-	// recorded against.
+	// Toolset names the toolset that defines the tools and system prompt for
+	// this session. Persisting it lets a resumed session run with the same
+	// tools its transcript recorded.
 	Toolset string `json:"toolset,omitempty"`
 
-	// Repo is the repository the session belongs to, if it was created for a run.
+	// Repo identifies the repository that owns this session when a run created
+	// it. Standalone sessions leave Repo empty.
 	Repo string `json:"repo,omitempty"`
 
-	// RunID is the run ID the session belongs to, if it was created for a run.
+	// RunID identifies the run that owns this session when a run created it.
+	// Standalone sessions leave RunID empty.
 	RunID string `json:"runId,omitempty"`
 
-	// CreatedAt is when the session was created.
+	// CreatedAt records the creation timestamp of the session.
 	CreatedAt time.Time `json:"createdAt"`
 }
 
-// Depth returns the session's depth in the session tree.
-// For top-level sessions, depth is 0. For child sessions with Ancestors,
-// depth is len(Ancestors). For sessions written before Ancestors was
-// recorded (which have only Parent), depth is reported as 1 if Parent
-// is set, or 0 if Parent is empty.
+// Depth returns the session's nesting depth in the session tree. It returns
+// len(m.Ancestors) when Ancestors is non-empty. When Ancestors is empty, it
+// returns 1 if Parent is non-empty and 0 otherwise.
 func (m Metadata) Depth() int {
 	if len(m.Ancestors) > 0 {
 		return len(m.Ancestors)
@@ -81,9 +80,9 @@ func (m Metadata) Depth() int {
 	return 0
 }
 
-// Child returns metadata for a child session whose parent is parent.
-// The child derives its run ID, repository, and ancestor chain from m:
-// the same run, the same repository, and the parent's ancestor chain plus parent.
+// Child returns [Metadata] for a new child session whose direct parent is
+// parent. The child inherits Repo and RunID from m and appends parent to a
+// cloned copy of m.Ancestors.
 func (m Metadata) Child(parent string) Metadata {
 	return Metadata{
 		Ancestors: append(slices.Clone(m.Ancestors), parent),
@@ -93,15 +92,24 @@ func (m Metadata) Child(parent string) Metadata {
 	}
 }
 
-// SessionSummary describes a session's metadata and message count.
+// SessionSummary summarizes a persisted session's name, metadata, and message
+// count.
 type SessionSummary struct {
-	Name         string
-	Metadata     Metadata
+	// Name is the unique session identifier.
+	Name string
+
+	// Metadata holds the session's persisted [Metadata], or the zero value when
+	// unavailable.
+	Metadata Metadata
+
+	// MessageCount is the number of persisted messages in the session
+	// transcript.
 	MessageCount int
 }
 
-// ListRunSessions returns all sessions in the store belonging to runID,
-// ordered by depth, creation time, and name.
+// ListRunSessions loads all sessions from store that belong to runID. It sorts
+// matching [SessionSummary] entries by ascending depth, creation time, and
+// name.
 func ListRunSessions(ctx context.Context, store Store, runID string) ([]SessionSummary, error) {
 	all, err := store.ListSessions(ctx)
 	if err != nil {
@@ -128,34 +136,35 @@ func ListRunSessions(ctx context.Context, store Store, runID string) ([]SessionS
 	return result, nil
 }
 
-// Store defines the interface for chat session persistence.
+// Store persists chat session metadata and message histories.
 type Store interface {
-	// NewSession creates a new session with the given ID and metadata.
-	// It returns an error if a session with the given ID already exists.
+	// NewSession creates a session with sessionID and writes metadata. It
+	// returns an error when a session with sessionID already exists.
 	NewSession(ctx context.Context, sessionID string, metadata Metadata) error
 
-	// LoadSession retrieves all messages and metadata for the given session ID.
-	// If the session does not exist, it returns an error wrapping
-	// ErrNotFound, so callers can tell "new session" from "typo" apart.
-	// If the session has messages but no stored metadata (e.g. a session
-	// recorded before metadata existed), an empty Metadata is returned.
+	// LoadSession returns all messages and [Metadata] stored for sessionID. It
+	// returns an error wrapping [ErrNotFound] when the session does not exist.
+	// When messages exist without a metadata record, LoadSession returns an
+	// empty [Metadata] alongside the messages.
 	LoadSession(ctx context.Context, sessionID string) ([]llm.Message, *Metadata, error)
 
-	// AppendMessages appends a set of messages to the session's history.
+	// AppendMessages appends messages to the history of sessionID.
 	AppendMessages(ctx context.Context, sessionID string, messages ...llm.Message) error
 
-	// ListSessions lists all known sessions and their metadata summaries.
+	// ListSessions returns summaries for all sessions stored in the backend.
 	ListSessions(ctx context.Context) ([]SessionSummary, error)
 }
 
-// FileStore is a JSONL implementation of the Store interface.
+// FileStore implements [Store] by storing each session under its own directory
+// inside a base directory. It stores session metadata in metadata.json and
+// appends transcript messages as JSONL records in sessions/latest.jsonl.
 type FileStore struct {
 	basedir string
 }
 
 var _ Store = &FileStore{}
 
-// NewFileStore creates a new FileStore with the given base directory.
+// NewFileStore returns a [FileStore] rooted at dir.
 func NewFileStore(dir string) *FileStore {
 	return &FileStore{
 		basedir: dir,
@@ -206,8 +215,10 @@ func (s *FileStore) loadMetadata(ctx context.Context, sessionID string) (*Metada
 	return &metadata, nil
 }
 
-// NewSession creates a new session and writes its metadata file atomically. It
-// returns an error if a session with the given ID already exists.
+// NewSession validates sessionID, ensures the session directory exists, and
+// publishes metadata.json exclusively so concurrent callers cannot overwrite an
+// existing session. It returns an error when sessionID is invalid or when
+// metadata.json or sessions/latest.jsonl already exists.
 func (s *FileStore) NewSession(ctx context.Context, sessionID string, metadata Metadata) error {
 	log := scoped.Log(ctx)
 
@@ -243,7 +254,12 @@ func (s *FileStore) NewSession(ctx context.Context, sessionID string, metadata M
 	return nil
 }
 
-// LoadSession reads all messages and metadata from the session store.
+// LoadSession validates sessionID and reads both metadata.json and
+// sessions/latest.jsonl. When metadata.json exists without a message file yet,
+// LoadSession returns a nil message slice and the loaded [Metadata]. When a
+// message file exists without metadata.json, LoadSession returns the messages
+// and an empty [Metadata]. When neither file exists, LoadSession returns an
+// error wrapping [ErrNotFound].
 func (s *FileStore) LoadSession(ctx context.Context, sessionID string) ([]llm.Message, *Metadata, error) {
 	log := scoped.Log(ctx)
 
@@ -277,10 +293,12 @@ func (s *FileStore) LoadSession(ctx context.Context, sessionID string) ([]llm.Me
 	return messages, metadata, nil
 }
 
-// AppendMessages marshals and appends a set of messages to the session file.
-// Each append writes a leading newline followed by newline-delimited JSON records.
-// This ensures any trailing fragment from an interrupted previous append is closed
-// off and skipped on subsequent reads.
+// AppendMessages validates sessionID, appends messages to
+// sessions/latest.jsonl, and syncs the file to disk. When messages is empty,
+// AppendMessages returns nil after validation without modifying the filesystem.
+// Each write starts with a leading newline before the JSONL records so any
+// trailing fragment from an interrupted earlier write terminates cleanly for
+// [jsonl.Read] to skip.
 func (s *FileStore) AppendMessages(ctx context.Context, sessionID string, messages ...llm.Message) error {
 	log := scoped.Log(ctx)
 
@@ -328,7 +346,11 @@ func (s *FileStore) AppendMessages(ctx context.Context, sessionID string, messag
 	return nil
 }
 
-// ListSessions scans the store directory and returns summaries for all valid sessions.
+// ListSessions scans the base directory and returns a [SessionSummary] for each
+// subdirectory with a valid session name, sorted by ascending creation time and
+// name. It returns nil and no error when the base directory does not exist.
+// ListSessions logs metadata or message-count errors at verbosity 2 and leaves
+// the affected summary fields at their zero values.
 func (s *FileStore) ListSessions(ctx context.Context) ([]SessionSummary, error) {
 	log := scoped.Log(ctx)
 
@@ -384,7 +406,9 @@ func (s *FileStore) ListSessions(ctx context.Context) ([]SessionSummary, error) 
 	return summaries, nil
 }
 
-// CountMessages counts the number of persisted messages in a session.
+// CountMessages validates sessionID and returns the number of readable messages
+// in sessions/latest.jsonl. It returns 0 and no error when the message file
+// does not exist.
 func (s *FileStore) CountMessages(ctx context.Context, sessionID string) (int, error) {
 	if err := ValidateSessionName(sessionID); err != nil {
 		return 0, err
