@@ -15,10 +15,15 @@
 package spiffe_test
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -26,58 +31,81 @@ import (
 	"time"
 
 	"github.com/gke-labs/auto-optimizer/spiffe"
-	corev1 "k8s.io/api/core/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
+
+type testCA struct {
+	cert      *x509.Certificate
+	key       *ecdsa.PrivateKey
+	bundlePEM []byte
+}
 
 type credFiles struct {
 	cert, key, bundle string
 }
 
 func (c credFiles) opts(trustDomain string, allowed ...string) spiffe.TLSOptions {
-	return spiffe.TLSOptions{
-		CertFile:    c.cert,
-		KeyFile:     c.key,
-		BundleFile:  c.bundle,
-		TrustDomain: trustDomain,
-		AllowedIDs:  allowed,
-	}
+	return spiffe.TLSOptions{CertFile: c.cert, KeyFile: c.key, BundleFile: c.bundle, TrustDomain: trustDomain, AllowedIDs: allowed}
 }
 
-func issueCredFiles(t *testing.T, accounts ...string) map[string]credFiles {
+func newTestCA(t *testing.T) *testCA {
 	t.Helper()
-	ids := make([]spiffe.Identity, len(accounts))
-	for i, sa := range accounts {
-		ids[i] = spiffe.Identity{Namespace: "ao-system", ServiceAccount: sa}
+	now := time.Now()
+	certPEM, keyPEM := makeSelfSignedCA(t, now.Add(-time.Hour), now.Add(time.Hour), true)
+	keyBlock, _ := pem.Decode(keyPEM)
+	key, err := x509.ParseECPrivateKey(keyBlock.Bytes)
+	if err != nil {
+		t.Fatalf("parse CA key: %v", err)
 	}
-	kubeClient := newFakeClient(t, interceptor.Funcs{})
-	if err := spiffe.EnsureCredentials(t.Context(), kubeClient, spiffe.Options{
-		AuthorityNamespace: "ao-system",
-		Now:                time.Now,
-		Identities:         ids,
-	}); err != nil {
-		t.Fatalf("EnsureCredentials: %v", err)
-	}
+	return &testCA{cert: parseCert(t, certPEM), key: key, bundlePEM: certPEM}
+}
 
+func (ca *testCA) issue(t *testing.T, spiffeURI string, mutate func(*x509.Certificate)) credFiles {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+	}
+	if spiffeURI != "" {
+		tmpl.URIs = []*url.URL{mustParseURI(t, spiffeURI)}
+	}
+	if mutate != nil {
+		mutate(tmpl)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	keyBytes, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
 	dir := t.TempDir()
-	out := make(map[string]credFiles, len(accounts))
-	for _, sa := range accounts {
-		var secret corev1.Secret
-		mustGet(t, kubeClient, "ao-system", sa+"-svid", &secret)
-		var bundle corev1.ConfigMap
-		mustGet(t, kubeClient, "ao-system", spiffe.BundleConfigMapName, &bundle)
-
-		cf := credFiles{
-			cert:   filepath.Join(dir, sa+"-svid.pem"),
-			key:    filepath.Join(dir, sa+"-svid_key.pem"),
-			bundle: filepath.Join(dir, sa+"-bundle.pem"),
-		}
-		writeTestFile(t, cf.cert, secret.Data[spiffe.SVIDCertDataKey])
-		writeTestFile(t, cf.key, secret.Data[spiffe.SVIDKeyDataKey])
-		writeTestFile(t, cf.bundle, []byte(bundle.Data[spiffe.BundleDataKey]))
-		out[sa] = cf
+	cf := credFiles{
+		cert:   filepath.Join(dir, "svid.pem"),
+		key:    filepath.Join(dir, "svid_key.pem"),
+		bundle: filepath.Join(dir, "bundle.pem"),
 	}
-	return out
+	writeTestFile(t, cf.cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	writeTestFile(t, cf.key, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes}))
+	writeTestFile(t, cf.bundle, ca.bundlePEM)
+	return cf
+}
+
+func mustParseURI(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("parse URI %q: %v", raw, err)
+	}
+	return u
 }
 
 func writeTestFile(t *testing.T, path string, data []byte) {
@@ -127,40 +155,70 @@ func TestMTLSHandshake(t *testing.T) {
 		otherID  = "spiffe://cluster.local/ns/ao-system/sa/other"
 	)
 
-	creds := issueCredFiles(t, "ao", "ao-cli", "other")
-	otherCA := issueCredFiles(t, "ao", "ao-cli")
+	ca, otherCA := newTestCA(t), newTestCA(t)
+	srvCreds := ca.issue(t, serverID, nil)
+	cliCreds := ca.issue(t, clientID, nil)
+	otherCreds := ca.issue(t, otherID, nil)
+	otherCASrv := otherCA.issue(t, serverID, nil)
+	otherCACli := otherCA.issue(t, clientID, nil)
 
-	srvCfg := mustTLSConfig(t, spiffe.ServerTLSConfig, creds["ao"].opts("", clientID))
-	cliCfg := mustTLSConfig(t, spiffe.ClientTLSConfig, creds["ao-cli"].opts("", serverID))
-
-	bundlePEM, err := os.ReadFile(creds["ao"].bundle)
-	if err != nil {
-		t.Fatalf("read bundle: %v", err)
+	srvCfg := mustTLSConfig(t, spiffe.ServerTLSConfig, srvCreds.opts("", clientID))
+	cliCfg := mustTLSConfig(t, spiffe.ClientTLSConfig, cliCreds.opts("", serverID))
+	if !srvCfg.SessionTicketsDisabled {
+		t.Fatal("expected server SessionTicketsDisabled to be true")
 	}
-	roots := x509.NewCertPool()
-	roots.AppendCertsFromPEM(bundlePEM)
 
-	untrustedClient := credFiles{cert: otherCA["ao-cli"].cert, key: otherCA["ao-cli"].key, bundle: creds["ao-cli"].bundle}
-	untrustedServer := credFiles{cert: otherCA["ao"].cert, key: otherCA["ao"].key, bundle: creds["ao"].bundle}
+	tdSrv := mustTLSConfig(t, spiffe.ServerTLSConfig, srvCreds.opts(spiffe.TrustDomain))
+	tdCli := mustTLSConfig(t, spiffe.ClientTLSConfig, otherCreds.opts(spiffe.TrustDomain))
 
-	cases := []struct {
+	type handshakeCase struct {
 		name      string
 		serverCfg *tls.Config
 		clientCfg *tls.Config
 		wantOK    bool
-	}{
+	}
+	cases := []handshakeCase{
 		{"authorized exact SPIFFE IDs", srvCfg, cliCfg, true},
-		{
-			"authorized trust domain",
-			mustTLSConfig(t, spiffe.ServerTLSConfig, creds["ao"].opts(spiffe.TrustDomain)),
-			mustTLSConfig(t, spiffe.ClientTLSConfig, creds["other"].opts(spiffe.TrustDomain)),
-			true,
-		},
-		{"missing client cert", srvCfg, &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, ServerName: "ao"}, false},
-		{"untrusted CA client", srvCfg, mustTLSConfig(t, spiffe.ClientTLSConfig, untrustedClient.opts("", serverID)), false},
-		{"untrusted CA server", mustTLSConfig(t, spiffe.ServerTLSConfig, untrustedServer.opts("", clientID)), cliCfg, false},
-		{"unauthorized client SPIFFE ID", srvCfg, mustTLSConfig(t, spiffe.ClientTLSConfig, creds["other"].opts("", serverID)), false},
-		{"unauthorized server SPIFFE ID", srvCfg, mustTLSConfig(t, spiffe.ClientTLSConfig, creds["ao-cli"].opts("", otherID)), false},
+		{"authorized trust domain", tdSrv, tdCli, true},
+		{"missing client cert", srvCfg, &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true}, false},
+		{"untrusted CA client", srvCfg, mustTLSConfig(t, spiffe.ClientTLSConfig, credFiles{otherCACli.cert, otherCACli.key, cliCreds.bundle}.opts("", serverID)), false},
+		{"untrusted CA server", mustTLSConfig(t, spiffe.ServerTLSConfig, credFiles{otherCASrv.cert, otherCASrv.key, srvCreds.bundle}.opts("", clientID)), cliCfg, false},
+		{"unauthorized client SPIFFE ID", srvCfg, mustTLSConfig(t, spiffe.ClientTLSConfig, otherCreds.opts("", serverID)), false},
+		{"unauthorized server SPIFFE ID", srvCfg, mustTLSConfig(t, spiffe.ClientTLSConfig, cliCreds.opts("", otherID)), false},
+		{"expired client cert", tdSrv, mustTLSConfig(t, spiffe.ClientTLSConfig, ca.issue(t, clientID, func(c *x509.Certificate) {
+			c.NotBefore, c.NotAfter = time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour)
+		}).opts(spiffe.TrustDomain)), false},
+		{"expired server cert", mustTLSConfig(t, spiffe.ServerTLSConfig, ca.issue(t, serverID, func(c *x509.Certificate) {
+			c.NotBefore, c.NotAfter = time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour)
+		}).opts(spiffe.TrustDomain)), tdCli, false},
+		{"CA cert as client leaf", tdSrv, mustTLSConfig(t, spiffe.ClientTLSConfig, ca.issue(t, clientID, func(c *x509.Certificate) {
+			c.IsCA, c.KeyUsage = true, x509.KeyUsageCertSign|x509.KeyUsageDigitalSignature
+		}).opts(spiffe.TrustDomain)), false},
+		{"CA cert as server leaf", mustTLSConfig(t, spiffe.ServerTLSConfig, ca.issue(t, serverID, func(c *x509.Certificate) {
+			c.IsCA, c.KeyUsage = true, x509.KeyUsageCertSign|x509.KeyUsageDigitalSignature
+		}).opts(spiffe.TrustDomain)), tdCli, false},
+		{"missing URI SAN", tdSrv, mustTLSConfig(t, spiffe.ClientTLSConfig, ca.issue(t, "", nil).opts(spiffe.TrustDomain)), false},
+		{"multiple URI SANs", tdSrv, mustTLSConfig(t, spiffe.ClientTLSConfig, ca.issue(t, clientID, func(c *x509.Certificate) {
+			c.URIs = append(c.URIs, mustParseURI(t, otherID))
+		}).opts(spiffe.TrustDomain)), false},
+		{"wrong EKU client", tdSrv, mustTLSConfig(t, spiffe.ClientTLSConfig, ca.issue(t, clientID, func(c *x509.Certificate) {
+			c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+		}).opts(spiffe.TrustDomain)), false},
+		{"wrong EKU server", mustTLSConfig(t, spiffe.ServerTLSConfig, ca.issue(t, serverID, func(c *x509.Certificate) {
+			c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+		}).opts(spiffe.TrustDomain)), tdCli, false},
+	}
+
+	for _, badURI := range []string{
+		"https://cluster.local/ns/ao-system/sa/ao-cli",
+		"spiffe://cluster.local/ns/ao-system/sa/ao-cli?x=1",
+		"spiffe://cluster.local/ns/ao-system/sa/ao-cli#frag",
+		"spiffe://cluster.local:8443/ns/ao-system/sa/ao-cli",
+		"spiffe://user@cluster.local/ns/ao-system/sa/ao-cli",
+	} {
+		cases = append(cases, handshakeCase{
+			"invalid URI " + badURI, tdSrv, mustTLSConfig(t, spiffe.ClientTLSConfig, ca.issue(t, badURI, nil).opts(spiffe.TrustDomain)), false,
+		})
 	}
 
 	for _, tc := range cases {
@@ -179,43 +237,58 @@ func TestMTLSHandshake(t *testing.T) {
 		})
 	}
 
-	t.Run("reloads rotated SVIDs and bundle from disk", func(t *testing.T) {
+	t.Run("reloads rotated SVIDs and fails closed on corrupt reload", func(t *testing.T) {
 		ss1, cs1, sErr, cErr := runMTLSHandshake(srvCfg, cliCfg)
 		if sErr != nil || cErr != nil {
 			t.Fatalf("initial handshake failed: server=%v client=%v", sErr, cErr)
 		}
-		for _, sa := range []string{"ao", "ao-cli"} {
-			for _, pair := range [][2]string{
-				{otherCA[sa].cert, creds[sa].cert},
-				{otherCA[sa].key, creds[sa].key},
-				{otherCA[sa].bundle, creds[sa].bundle},
-			} {
-				data, err := os.ReadFile(pair[0])
-				if err != nil {
-					t.Fatalf("read %s: %v", pair[0], err)
-				}
-				writeTestFile(t, pair[1], data)
+		for _, pair := range [][2]string{
+			{otherCASrv.cert, srvCreds.cert}, {otherCASrv.key, srvCreds.key}, {otherCASrv.bundle, srvCreds.bundle},
+			{otherCACli.cert, cliCreds.cert}, {otherCACli.key, cliCreds.key}, {otherCACli.bundle, cliCreds.bundle},
+		} {
+			data, err := os.ReadFile(pair[0])
+			if err != nil {
+				t.Fatalf("read %s: %v", pair[0], err)
 			}
+			writeTestFile(t, pair[1], data)
 		}
 		ss2, cs2, sErr, cErr := runMTLSHandshake(srvCfg, cliCfg)
 		if sErr != nil || cErr != nil {
 			t.Fatalf("post-rotation handshake failed: server=%v client=%v", sErr, cErr)
 		}
-		if ss2.PeerCertificates[0].SerialNumber.Cmp(ss1.PeerCertificates[0].SerialNumber) == 0 {
-			t.Error("server did not observe rotated client SVID")
+		if ss2.PeerCertificates[0].SerialNumber.Cmp(ss1.PeerCertificates[0].SerialNumber) == 0 ||
+			cs2.PeerCertificates[0].SerialNumber.Cmp(cs1.PeerCertificates[0].SerialNumber) == 0 {
+			t.Fatal("expected rotated SVID serial numbers on both sides")
 		}
-		if cs2.PeerCertificates[0].SerialNumber.Cmp(cs1.PeerCertificates[0].SerialNumber) == 0 {
-			t.Error("client did not observe rotated server SVID")
+
+		// Corrupting the trust bundle with trailing malformed PEM must fail closed.
+		corruptBundle := append(append([]byte(nil), otherCA.bundlePEM...), []byte("\nnot-valid-pem\n")...)
+		writeTestFile(t, cliCreds.bundle, corruptBundle)
+		if _, _, sErr, cErr := runMTLSHandshake(srvCfg, cliCfg); sErr == nil || cErr == nil {
+			t.Fatalf("expected corrupt client bundle reload to fail, got server=%v client=%v", sErr, cErr)
+		}
+		writeTestFile(t, cliCreds.bundle, otherCA.bundlePEM)
+
+		// Mismatched server cert and key on disk must fail closed.
+		otherCertPEM, err := os.ReadFile(otherCreds.cert)
+		if err != nil {
+			t.Fatalf("read cert: %v", err)
+		}
+		writeTestFile(t, srvCreds.cert, otherCertPEM)
+		if _, _, sErr, cErr := runMTLSHandshake(srvCfg, cliCfg); sErr == nil || cErr == nil {
+			t.Fatalf("expected mismatched server keypair reload to fail, got server=%v client=%v", sErr, cErr)
 		}
 	})
 
-	t.Run("rejects invalid options", func(t *testing.T) {
-		missing := credFiles{cert: filepath.Join(t.TempDir(), "missing.pem"), key: creds["ao"].key, bundle: creds["ao"].bundle}
+	t.Run("rejects invalid options and partially corrupt bundle", func(t *testing.T) {
+		badBundle := filepath.Join(t.TempDir(), "bad-bundle.pem")
+		writeTestFile(t, badBundle, append(append([]byte(nil), ca.bundlePEM...), []byte("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n")...))
 		invalid := []spiffe.TLSOptions{
-			creds["ao"].opts(""),
-			creds["ao"].opts("", "spiffe://cluster.local"),
-			creds["ao"].opts("other.local", clientID),
-			missing.opts(spiffe.TrustDomain),
+			otherCreds.opts(""),
+			otherCreds.opts("", "spiffe://cluster.local"),
+			otherCreds.opts("other.local", clientID),
+			credFiles{filepath.Join(t.TempDir(), "missing.pem"), otherCreds.key, otherCreds.bundle}.opts(spiffe.TrustDomain),
+			credFiles{otherCreds.cert, otherCreds.key, badBundle}.opts(spiffe.TrustDomain),
 		}
 		for _, opts := range invalid {
 			if _, err := spiffe.ServerTLSConfig(opts); err == nil {

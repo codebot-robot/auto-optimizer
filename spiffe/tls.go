@@ -15,8 +15,10 @@
 package spiffe
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/url"
@@ -47,30 +49,32 @@ type TLSOptions struct {
 // policy in opts. It validates the credential files immediately and reloads the
 // server SVID and trust bundle from disk on each handshake.
 func ServerTLSConfig(opts TLSOptions) (*tls.Config, error) {
-	policy, err := prepareTLS(opts)
+	loader, policy, err := prepareTLS(opts)
 	if err != nil {
 		return nil, err
 	}
 
-	base := &tls.Config{
-		MinVersion: tls.VersionTLS13,
-		ClientAuth: tls.RequireAndVerifyClientCert,
-	}
-	base.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
-		cert, roots, err := loadMaterial(opts.CertFile, opts.KeyFile, opts.BundleFile)
-		if err != nil {
-			return nil, err
-		}
-		cfg := base.Clone()
-		cfg.GetConfigForClient = nil
-		cfg.Certificates = []tls.Certificate{cert}
-		cfg.ClientCAs = roots
-		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
-			return verifyPeer(cs.PeerCertificates, roots, x509.ExtKeyUsageClientAuth, policy)
-		}
-		return cfg, nil
-	}
-	return base, nil
+	return &tls.Config{
+		MinVersion:             tls.VersionTLS13,
+		ClientAuth:             tls.RequireAndVerifyClientCert,
+		SessionTicketsDisabled: true,
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			cert, roots, err := loader.load()
+			if err != nil {
+				return nil, err
+			}
+			return &tls.Config{
+				MinVersion:             tls.VersionTLS13,
+				ClientAuth:             tls.RequireAndVerifyClientCert,
+				SessionTicketsDisabled: true,
+				Certificates:           []tls.Certificate{cert},
+				ClientCAs:              roots,
+				VerifyConnection: func(cs tls.ConnectionState) error {
+					return verifyPeer(cs.PeerCertificates, roots, x509.ExtKeyUsageClientAuth, policy)
+				},
+			}, nil
+		},
+	}, nil
 }
 
 // ClientTLSConfig returns a TLS 1.3 client configuration that presents the
@@ -78,7 +82,7 @@ func ServerTLSConfig(opts TLSOptions) (*tls.Config, error) {
 // bundle and peer policy in opts. It validates the credential files immediately
 // and reloads the client SVID and trust bundle from disk on each handshake.
 func ClientTLSConfig(opts TLSOptions) (*tls.Config, error) {
-	policy, err := prepareTLS(opts)
+	loader, policy, err := prepareTLS(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -90,14 +94,14 @@ func ClientTLSConfig(opts TLSOptions) (*tls.Config, error) {
 		// static RootCAs.
 		InsecureSkipVerify: true,
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			cert, err := tls.LoadX509KeyPair(opts.CertFile, opts.KeyFile)
+			cert, err := loader.loadKeyPair()
 			if err != nil {
-				return nil, fmt.Errorf("loading client SVID: %w", err)
+				return nil, err
 			}
 			return &cert, nil
 		},
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			roots, err := loadTrustBundle(opts.BundleFile)
+			roots, err := loader.loadBundle()
 			if err != nil {
 				return err
 			}
@@ -111,17 +115,21 @@ type peerPolicy struct {
 	allowedIDs  map[string]struct{}
 }
 
-func prepareTLS(opts TLSOptions) (peerPolicy, error) {
+type credLoader struct {
+	certFile, keyFile, bundleFile string
+}
+
+func prepareTLS(opts TLSOptions) (credLoader, peerPolicy, error) {
 	if opts.CertFile == "" || opts.KeyFile == "" || opts.BundleFile == "" {
-		return peerPolicy{}, errors.New("cert, key, and bundle file paths are required")
+		return credLoader{}, peerPolicy{}, errors.New("cert, key, and bundle file paths are required")
 	}
 	if opts.TrustDomain != "" {
 		if err := validateTrustDomain(opts.TrustDomain); err != nil {
-			return peerPolicy{}, err
+			return credLoader{}, peerPolicy{}, err
 		}
 	}
 	if len(opts.AllowedIDs) == 0 && opts.TrustDomain == "" {
-		return peerPolicy{}, errors.New("at least one allowed SPIFFE ID or a trust domain is required")
+		return credLoader{}, peerPolicy{}, errors.New("at least one allowed SPIFFE ID or a trust domain is required")
 	}
 
 	var allowed map[string]struct{}
@@ -130,18 +138,20 @@ func prepareTLS(opts TLSOptions) (peerPolicy, error) {
 		for _, raw := range opts.AllowedIDs {
 			u, err := url.Parse(raw)
 			if err != nil || validateWorkloadSPIFFEID(u) != nil || u.String() != raw {
-				return peerPolicy{}, fmt.Errorf("invalid allowed SPIFFE ID %q", raw)
+				return credLoader{}, peerPolicy{}, fmt.Errorf("invalid allowed SPIFFE ID %q", raw)
 			}
 			if opts.TrustDomain != "" && u.Host != opts.TrustDomain {
-				return peerPolicy{}, fmt.Errorf("allowed SPIFFE ID %q does not belong to trust domain %q", raw, opts.TrustDomain)
+				return credLoader{}, peerPolicy{}, fmt.Errorf("allowed SPIFFE ID %q does not belong to trust domain %q", raw, opts.TrustDomain)
 			}
 			allowed[raw] = struct{}{}
 		}
 	}
-	if _, _, err := loadMaterial(opts.CertFile, opts.KeyFile, opts.BundleFile); err != nil {
-		return peerPolicy{}, err
+
+	loader := credLoader{certFile: opts.CertFile, keyFile: opts.KeyFile, bundleFile: opts.BundleFile}
+	if _, _, err := loader.load(); err != nil {
+		return credLoader{}, peerPolicy{}, err
 	}
-	return peerPolicy{trustDomain: opts.TrustDomain, allowedIDs: allowed}, nil
+	return loader, peerPolicy{trustDomain: opts.TrustDomain, allowedIDs: allowed}, nil
 }
 
 func (p peerPolicy) authorize(id *url.URL) error {
@@ -203,26 +213,64 @@ func validateWorkloadSPIFFEID(u *url.URL) error {
 	return nil
 }
 
-func loadMaterial(certFile, keyFile, bundleFile string) (tls.Certificate, *x509.CertPool, error) {
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+func (l credLoader) load() (tls.Certificate, *x509.CertPool, error) {
+	cert, err := l.loadKeyPair()
 	if err != nil {
-		return tls.Certificate{}, nil, fmt.Errorf("loading SVID keypair: %w", err)
+		return tls.Certificate{}, nil, err
 	}
-	roots, err := loadTrustBundle(bundleFile)
+	roots, err := l.loadBundle()
 	if err != nil {
 		return tls.Certificate{}, nil, err
 	}
 	return cert, roots, nil
 }
 
+func (l credLoader) loadKeyPair() (tls.Certificate, error) {
+	cert, err := tls.LoadX509KeyPair(l.certFile, l.keyFile)
+	if err != nil {
+		// Retry once in case a volume symlink flip or file rotation occurred
+		// between reading the certificate and private key files.
+		cert, err = tls.LoadX509KeyPair(l.certFile, l.keyFile)
+	}
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("loading SVID keypair: %w", err)
+	}
+	return cert, nil
+}
+
+func (l credLoader) loadBundle() (*x509.CertPool, error) {
+	roots, err := loadTrustBundle(l.bundleFile)
+	if err != nil {
+		roots, err = loadTrustBundle(l.bundleFile)
+	}
+	return roots, err
+}
+
 func loadTrustBundle(path string) (*x509.CertPool, error) {
-	bundlePEM, err := os.ReadFile(path)
+	rest, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("reading trust bundle %q: %w", path, err)
 	}
 	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(bundlePEM) {
-		return nil, fmt.Errorf("trust bundle %q contains no valid PEM certificates", path)
+	count := 0
+	for {
+		rest = bytes.TrimSpace(rest)
+		if len(rest) == 0 {
+			if count == 0 {
+				return nil, fmt.Errorf("trust bundle %q contains no certificates", path)
+			}
+			return roots, nil
+		}
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil || block.Type != "CERTIFICATE" {
+			return nil, fmt.Errorf("trust bundle %q contains invalid or non-CERTIFICATE PEM data", path)
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parsing certificate in trust bundle %q: %w", path, err)
+		}
+		roots.AddCert(cert)
+		count++
 	}
-	return roots, nil
 }
