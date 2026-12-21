@@ -88,19 +88,19 @@ type stubExecSandbox struct {
 	stdout, stderr string
 	exitCode       int
 	err            error
-	onExec         func()
+	afterWrite     func()
 }
 
 func (s *stubExecSandbox) ExecCommand(_ context.Context, opts tools.ExecCommandOptions) (*tools.ExecCommandResult, error) {
-	if s.onExec != nil {
-		s.onExec()
-	}
 	res := &tools.ExecCommandResult{ExitCode: s.exitCode}
 	if err := writeStream(opts.Stdout, s.stdout, &res.Stdout); err != nil {
 		return nil, err
 	}
 	if err := writeStream(opts.Stderr, s.stderr, &res.Stderr); err != nil {
 		return nil, err
+	}
+	if s.afterWrite != nil {
+		s.afterWrite()
 	}
 	return res, s.err
 }
@@ -185,13 +185,25 @@ func TestToolboxToolsEndToEnd(t *testing.T) {
 func TestRunToolboxOutputBounds(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("TMPDIR", tmpDir)
-	countTmp := func(t *testing.T) int {
+	inspectTmp := func(t *testing.T) (count int, stdoutSize, stderrSize int64) {
 		t.Helper()
 		entries, err := os.ReadDir(tmpDir)
 		if err != nil {
 			t.Fatalf("ReadDir(%q): %v", tmpDir, err)
 		}
-		return len(entries)
+		for _, entry := range entries {
+			info, err := entry.Info()
+			if err != nil {
+				t.Fatalf("Info(%q): %v", entry.Name(), err)
+			}
+			switch {
+			case strings.HasPrefix(entry.Name(), "ao-toolbox-stdout-"):
+				stdoutSize = info.Size()
+			case strings.HasPrefix(entry.Name(), "ao-toolbox-stderr-"):
+				stderrSize = info.Size()
+			}
+		}
+		return len(entries), stdoutSize, stderrSize
 	}
 	notice := fmt.Sprintf("\n[Output truncated at %d bytes]", maxShellOutputSize)
 	execErr := errors.New("sandbox exec failed")
@@ -215,13 +227,20 @@ func TestRunToolboxOutputBounds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sb := tc.sb
 			var filesDuringExec int
-			sb.onExec = func() { filesDuringExec = countTmp(t) }
+			var stdoutSize, stderrSize int64
+			sb.afterWrite = func() {
+				filesDuringExec, stdoutSize, stderrSize = inspectTmp(t)
+			}
 			msg, err := runToolbox(t.Context(), &sb, toolbox.ReadFileToolName, &ReadFileTool{})
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("runToolbox error = %v, want %v", err, tc.wantErr)
 			}
-			if after := countTmp(t); filesDuringExec != 2 || after != 0 {
+			after, _, _ := inspectTmp(t)
+			if filesDuringExec != 2 || after != 0 {
 				t.Errorf("temp files during/after exec = %d/%d, want 2/0", filesDuringExec, after)
+			}
+			if stdoutSize != int64(len(sb.stdout)) || stderrSize != int64(len(sb.stderr)) {
+				t.Errorf("spooled file sizes stdout/stderr = %d/%d, want %d/%d", stdoutSize, stderrSize, len(sb.stdout), len(sb.stderr))
 			}
 			if tc.wantErr == nil && *msg.Content != tc.wantContent {
 				t.Errorf("content length = %d, want %d", len(*msg.Content), len(tc.wantContent))
