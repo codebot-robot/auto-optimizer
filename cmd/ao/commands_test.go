@@ -17,6 +17,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -1314,4 +1316,99 @@ func TestServeNetworkServices(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewWebHTTPServer(t *testing.T) {
+	startServer := func(t *testing.T, srv *http.Server) string {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		runDone := make(chan error, 1)
+		go func() { runDone <- service.HTTPServer(srv, ln).Run(ctx) }()
+		t.Cleanup(func() {
+			cancel()
+			if err := <-runDone; err != nil {
+				t.Errorf("HTTP server Run() = %v, want nil", err)
+			}
+			_ = ln.Close()
+		})
+		return ln.Addr().String()
+	}
+
+	t.Run("sets positive ordered timeouts", func(t *testing.T) {
+		srv := newWebHTTPServer(http.NewServeMux())
+		if srv.ReadHeaderTimeout <= 0 {
+			t.Errorf("ReadHeaderTimeout = %v, want > 0", srv.ReadHeaderTimeout)
+		}
+		if srv.ReadTimeout < srv.ReadHeaderTimeout {
+			t.Errorf("ReadTimeout = %v, want >= ReadHeaderTimeout (%v)", srv.ReadTimeout, srv.ReadHeaderTimeout)
+		}
+		if srv.WriteTimeout < srv.ReadTimeout {
+			t.Errorf("WriteTimeout = %v, want >= ReadTimeout (%v)", srv.WriteTimeout, srv.ReadTimeout)
+		}
+		if srv.IdleTimeout <= 0 {
+			t.Errorf("IdleTimeout = %v, want > 0", srv.IdleTimeout)
+		}
+	})
+
+	t.Run("serves normal requests", func(t *testing.T) {
+		srv := newWebHTTPServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "ok")
+		}))
+		addr := startServer(t, srv)
+
+		client := &http.Client{Timeout: 5 * time.Second}
+		defer client.CloseIdleConnections()
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr, nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext: %v", err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET failed: %v", err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("reading response body: %v", readErr)
+		}
+		if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+			t.Fatalf("GET response = (%d, %q), want (200, %q)", resp.StatusCode, string(body), "ok")
+		}
+	})
+
+	t.Run("closes connections with incomplete request headers", func(t *testing.T) {
+		srv := newWebHTTPServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		srv.ReadHeaderTimeout = 20 * time.Millisecond
+		addr := startServer(t, srv)
+
+		conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+		if err != nil {
+			t.Fatalf("net.DialTimeout: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\n"); err != nil {
+			t.Fatalf("writing incomplete header: %v", err)
+		}
+		if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		var buf [1]byte
+		n, err := conn.Read(buf[:])
+		if err == nil {
+			t.Fatalf("conn.Read returned %d byte(s) with nil error; want stalled connection to close", n)
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			t.Fatalf("stalled connection remained open until client read deadline: %v", err)
+		}
+	})
 }

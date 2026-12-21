@@ -503,7 +503,7 @@ func runServe(ctx context.Context, opts serveOptions) error {
 				log.V(2).Info("failed to close HTTP listener", "error", closeErr)
 			}
 		}()
-		httpServer = &http.Server{Handler: handler}
+		httpServer = newWebHTTPServer(handler)
 		log.Info("web UI listening", "http", opts.http)
 	}
 
@@ -519,6 +519,26 @@ func runServe(ctx context.Context, opts serveOptions) error {
 	svcMgr.Add("session-api", srv)
 
 	return svcMgr.Run(ctx)
+}
+
+const (
+	webReadHeaderTimeout = 10 * time.Second
+	webReadTimeout       = 30 * time.Second
+	webWriteTimeout      = 60 * time.Second
+	webIdleTimeout       = 120 * time.Second
+)
+
+// newWebHTTPServer configures the web UI HTTP server with explicit timeouts so
+// stalled clients and idle connections cannot hold server resources
+// indefinitely.
+func newWebHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: webReadHeaderTimeout,
+		ReadTimeout:       webReadTimeout,
+		WriteTimeout:      webWriteTimeout,
+		IdleTimeout:       webIdleTimeout,
+	}
 }
 
 func serveGRPC(grpcServer *grpc.Server, listener net.Listener) service.Func {
